@@ -1,0 +1,104 @@
+import { afterAll, describe, expect, it } from "vitest";
+import { drizzleAdapter } from "../../src/drizzle/index";
+import { auditTable } from "../../src/drizzle/schema";
+import { DEFAULT_REDACT_KEYS, opentrail } from "../../src/index";
+import { makeEvent, runAdapterTests } from "../../src/test-utils/index";
+import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
+
+const open: TestDatabase[] = [];
+afterAll(async () => {
+  for (const d of open) await d.close();
+});
+
+for (const target of testDatabases) {
+  let tdb: TestDatabase | undefined;
+  const table = auditTable(target.provider);
+  const ready = async () => {
+    if (!tdb) {
+      tdb = await openDatabase(target);
+      open.push(tdb);
+      await tdb.createTables({ auditEvent: table, renamed: auditTable(target.provider, "team_audit") });
+    }
+    return tdb;
+  };
+
+  runAdapterTests(async () => drizzleAdapter((await ready()).db), {
+    name: `drizzle on ${target.name}`,
+    reset: async () => (await ready()).truncate([table, auditTable(target.provider, "team_audit")]),
+  });
+
+  describe(`drizzleAdapter on ${target.name}`, () => {
+    it("writes inside the caller's transaction and rolls back with it", async (t) => {
+      const { db, syncTransactions } = await ready();
+      if (syncTransactions) t.skip();
+      const adapter = drizzleAdapter(db);
+      const kept = makeEvent();
+      const dropped = makeEvent();
+      await db.transaction(async (tx: unknown) => {
+        await adapter.insert([kept], { tx });
+      });
+      await db
+        .transaction(async (tx: unknown) => {
+          await adapter.insert([dropped], { tx });
+          throw new Error("roll back");
+        })
+        .catch(() => {});
+      expect(await adapter.get(kept.id)).not.toBeNull();
+      expect(await adapter.get(dropped.id)).toBeNull();
+    });
+
+    it("uses a custom table name", async () => {
+      const { db } = await ready();
+      const adapter = drizzleAdapter(db, { tableName: "team_audit" });
+      const event = makeEvent();
+      await adapter.insert([event]);
+      expect(await adapter.get(event.id)).toEqual(event);
+      expect(await drizzleAdapter(db).get(event.id)).toBeNull();
+    });
+
+    it("works end to end with opentrail()", async () => {
+      const { db } = await ready();
+      const audit = opentrail({ database: drizzleAdapter(db, { provider: target.provider }) });
+      const logged = await audit.log({
+        action: "invoice.updated",
+        actor: { type: "user", id: "user_1", name: "Abebe" },
+        target: { type: "invoice", id: "inv_1" },
+        changes: { price: { before: 100, after: 120 }, password: { before: "a", after: "b" } },
+      });
+      const { events } = await audit.query({ target: { type: "invoice", id: "inv_1" } });
+      expect(events[0]?.id).toBe(logged?.id);
+      expect(events[0]?.changes).toEqual({
+        price: { before: 100, after: 120 },
+        password: { before: "[REDACTED]", after: "[REDACTED]" },
+      });
+    });
+
+    it("never lets a default-redacted key reach the database", async () => {
+      const { db } = await ready();
+      const audit = opentrail({ database: drizzleAdapter(db, { provider: target.provider }) });
+      // Each key in its usual spellings, at the top and nested in metadata.
+      const spellings = (k: string) => [k, k.toLowerCase(), k.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)];
+      const secrets = Object.fromEntries(DEFAULT_REDACT_KEYS.flatMap(spellings).map((k) => [k, `leak-${k}`]));
+      await audit.log({
+        action: "user.updated",
+        target: { type: "user", id: "u_safety" },
+        changes: Object.fromEntries(Object.entries(secrets).map(([k, v]) => [k, { before: v, after: `${v}-2` }])),
+        metadata: { request: { headers: secrets, body: [{ nested: secrets }] } },
+      });
+      const rows = await db.select().from(table);
+      expect(rows.length).toBeGreaterThan(0);
+      expect(JSON.stringify(rows)).not.toContain("leak-");
+    });
+
+    it("rejects a provider that doesn't match the database", async () => {
+      const { db } = await ready();
+      const other = target.provider === "pg" ? "mysql" : "pg";
+      expect(() => drizzleAdapter(db, { provider: other })).toThrow(/provider/);
+    });
+
+    it("rejects an unsafe table name", async () => {
+      const { db } = await ready();
+      expect(() => drizzleAdapter(db, { tableName: 'x"; drop table y' })).toThrow(/table name/);
+    });
+  });
+}

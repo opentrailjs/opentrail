@@ -1,0 +1,379 @@
+import { describe, expect, it, vi } from "vitest";
+import { defineActions } from "../../src/actions";
+import { memoryAdapter } from "../../src/adapters/memory";
+import type { Authorize, FeedResponse, HandlerQuery } from "../../src/handler";
+import { type OpentrailOptions, opentrail } from "../../src/opentrail";
+import type { OpentrailPlugin } from "../../src/plugin";
+
+const actions = defineActions({
+  "invoice.updated": { target: "invoice", message: "{actor} updated invoice {target}" },
+  "invoice.paid": { target: "invoice" },
+});
+
+function setup(options: Partial<OpentrailOptions> = {}) {
+  const logger = { warn: vi.fn() };
+  const audit = opentrail({ database: memoryAdapter(), actions, logger, ...options });
+  return { audit, logger };
+}
+
+async function seed(audit: ReturnType<typeof setup>["audit"]) {
+  const alice = { type: "user" as const, id: "u_alice", name: "Alice" };
+  const bob = { type: "user" as const, id: "u_bob", name: "Bob" };
+  await audit.log({
+    action: "invoice.updated",
+    actor: alice,
+    target: { type: "invoice", id: "1" },
+    organizationId: "org_a",
+  });
+  await audit.log({
+    action: "invoice.paid",
+    actor: alice,
+    target: { type: "invoice", id: "1" },
+    organizationId: "org_a",
+  });
+  await audit.log({
+    action: "invoice.updated",
+    actor: bob,
+    target: { type: "invoice", id: "2" },
+    organizationId: "org_b",
+  });
+  await audit.log({ action: "report.generated", organizationId: "org_b" });
+}
+
+const get = (path: string, init?: RequestInit) => new Request(`https://app.example${path}`, init);
+
+describe("audit.handler without authorize", () => {
+  it("refuses every request with 403 and warns once", async () => {
+    const { audit, logger } = setup();
+    await seed(audit);
+    for (const path of ["/api/audit/feed", "/api/audit/feed?organizationId=org_a"]) {
+      const res = await audit.handler(get(path));
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ error: { code: "FORBIDDEN", message: expect.any(String) } });
+    }
+    const event = (await audit.query()).events[0];
+    expect((await audit.handler(get(`/api/audit/events/${event?.id}`))).status).toBe(403);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, null, undefined])("refuses when authorize returns %s", async (result) => {
+    const { audit } = setup({ authorize: () => result });
+    expect((await audit.handler(get("/api/audit/feed"))).status).toBe(403);
+  });
+});
+
+describe("GET /feed", () => {
+  it("returns events newest first, with cache disabled and the wording for their actions", async () => {
+    const { audit } = setup({ authorize: () => true });
+    await seed(audit);
+    const res = await audit.handler(get("/api/audit/feed"));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const body = (await res.json()) as FeedResponse;
+    expect(body.events.map((e) => e.action)).toEqual([
+      "report.generated",
+      "invoice.updated",
+      "invoice.paid",
+      "invoice.updated",
+    ]);
+    expect(typeof body.events[0]?.occurredAt).toBe("string");
+    expect(body.actions).toEqual({
+      "invoice.updated": { target: "invoice", message: "{actor} updated invoice {target}" },
+      "invoice.paid": { target: "invoice" },
+    });
+    expect(body.nextCursor).toBeUndefined();
+  });
+
+  it("passes the parsed query to authorize and applies the filters", async () => {
+    const seen: HandlerQuery[] = [];
+    const { audit } = setup({
+      authorize: (_req, q) => {
+        seen.push(q);
+        return true;
+      },
+    });
+    await seed(audit);
+    const res = await audit.handler(
+      get(
+        "/api/audit/feed?targetType=invoice&targetId=1&actorId=u_alice&action=invoice.paid&action=invoice.updated&limit=1",
+      ),
+    );
+    const body = (await res.json()) as FeedResponse;
+    expect(seen[0]).toMatchObject({
+      endpoint: "feed",
+      target: { type: "invoice", id: "1" },
+      actor: { id: "u_alice" },
+      action: ["invoice.paid", "invoice.updated"],
+      limit: 1,
+    });
+    expect(body.events.map((e) => e.action)).toEqual(["invoice.paid"]);
+    expect(body.nextCursor).toEqual(expect.any(String));
+
+    const next = await audit.handler(
+      get(`/api/audit/feed?targetType=invoice&targetId=1&limit=1&cursor=${encodeURIComponent(body.nextCursor ?? "")}`),
+    );
+    expect(((await next.json()) as FeedResponse).events.map((e) => e.action)).toEqual(["invoice.updated"]);
+  });
+
+  it("forces the organization authorize returns, whatever the request asks for", async () => {
+    const { audit } = setup({ authorize: () => ({ organizationId: "org_a" }) });
+    await seed(audit);
+    for (const path of ["/api/audit/feed", "/api/audit/feed?organizationId=org_b"]) {
+      const body = (await (await audit.handler(get(path))).json()) as FeedResponse;
+      expect(body.events).toHaveLength(2);
+      expect(body.events.every((e) => e.organizationId === "org_a")).toBe(true);
+    }
+  });
+
+  it.each([
+    ["undefined", undefined],
+    ["null", null],
+    ["an empty string", ""],
+  ])("refuses an organizationId that is %s, instead of reading every organization", async (_, organizationId) => {
+    // The usual bug: `return { organizationId: session.activeOrganizationId }`
+    // for a user who has no active organization yet.
+    const { audit } = setup({ authorize: () => ({ organizationId }) });
+    await seed(audit);
+    const res = await audit.handler(get("/api/audit/feed"));
+    expect(res.status).toBe(403);
+    const all = await audit.query();
+    const event = all.events[0];
+    expect((await audit.handler(get(`/api/audit/events/${event?.id}`))).status).toBe(403);
+  });
+
+  it("still allows everything for true or an empty object", async () => {
+    for (const result of [true, {}]) {
+      const { audit } = setup({ authorize: () => result });
+      await seed(audit);
+      const body = (await (await audit.handler(get("/api/audit/feed"))).json()) as FeedResponse;
+      expect(body.events).toHaveLength(4);
+    }
+  });
+
+  it("lets authorize decide from the request and the query", async () => {
+    const authorize: Authorize = (req, q) => {
+      const user = req.headers.get("x-user");
+      if (!user) return false;
+      return q.actor?.id === user;
+    };
+    const { audit } = setup({ authorize });
+    await seed(audit);
+    expect((await audit.handler(get("/api/audit/feed?actorId=u_bob"))).status).toBe(403);
+    expect(
+      (await audit.handler(get("/api/audit/feed?actorId=u_bob", { headers: { "x-user": "u_alice" } }))).status,
+    ).toBe(403);
+    const ok = await audit.handler(get("/api/audit/feed?actorId=u_alice", { headers: { "x-user": "u_alice" } }));
+    expect(((await ok.json()) as FeedResponse).events).toHaveLength(2);
+  });
+
+  it.each([
+    ["targetType=invoice", "targetType and targetId"],
+    ["limit=ten", "limit"],
+    ["limit=0", "limit"],
+    ["from=yesterday", "from"],
+    ["actorType=robot&actorId=x", "actorType"],
+    ["actorType=user", "actorType needs actorId"],
+    ["cursor=not-a-cursor", "cursor"],
+  ])("answers 400 for %s", async (qs, message) => {
+    const { audit } = setup({ authorize: () => true });
+    const res = await audit.handler(get(`/api/audit/feed?${qs}`));
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: { message: string } };
+    expect(body.error.message).toContain(message);
+  });
+
+  it("caps the page at 100 events", async () => {
+    const { audit } = setup({ authorize: () => true });
+    await audit.logMany(Array.from({ length: 105 }, () => ({ action: "report.generated" })));
+    const body = (await (await audit.handler(get("/api/audit/feed?limit=500"))).json()) as FeedResponse;
+    expect(body.events).toHaveLength(100);
+  });
+
+  it("only allows GET", async () => {
+    const { audit } = setup({ authorize: () => true });
+    const res = await audit.handler(get("/api/audit/feed", { method: "POST" }));
+    expect(res.status).toBe(405);
+    expect(res.headers.get("allow")).toBe("GET");
+  });
+});
+
+describe("GET /events/:id", () => {
+  it("returns one event, and 404 when it is outside the forced organization", async () => {
+    const { audit } = setup({ authorize: () => ({ organizationId: "org_a" }) });
+    await seed(audit);
+    const all = await audit.query();
+    const inA = all.events.find((e) => e.organizationId === "org_a");
+    const inB = all.events.find((e) => e.organizationId === "org_b");
+    const res = await audit.handler(get(`/api/audit/events/${inA?.id}`));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { event: { id: string } };
+    expect(body.event.id).toBe(inA?.id);
+    expect((await audit.handler(get(`/api/audit/events/${inB?.id}`))).status).toBe(404);
+    expect((await audit.handler(get("/api/audit/events/nope"))).status).toBe(404);
+  });
+
+  it("tells authorize which event is asked for", async () => {
+    const authorize = vi.fn(() => true);
+    const { audit } = setup({ authorize });
+    const event = await audit.log({ action: "report.generated" });
+    await audit.handler(get(`/api/audit/events/${event?.id}`));
+    expect(authorize).toHaveBeenCalledWith(
+      expect.any(Request),
+      expect.objectContaining({ endpoint: "event", eventId: event?.id }),
+    );
+  });
+});
+
+describe("routing", () => {
+  it("serves a custom base path and answers 404 outside it", async () => {
+    const { audit } = setup({ authorize: () => true, basePath: "/internal/activity/" });
+    expect((await audit.handler(get("/internal/activity/feed"))).status).toBe(200);
+    expect((await audit.handler(get("/internal/activity/feed/"))).status).toBe(200);
+    expect((await audit.handler(get("/api/audit/feed"))).status).toBe(404);
+    expect((await audit.handler(get("/internal/activity/unknown"))).status).toBe(404);
+  });
+
+  it("serves at the root when basePath is empty", async () => {
+    const { audit } = setup({ authorize: () => true, basePath: "" });
+    expect((await audit.handler(get("/feed"))).status).toBe(200);
+  });
+
+  it("answers 500 without details when authorize throws", async () => {
+    const { audit, logger } = setup({
+      authorize: () => {
+        throw new Error("session store down");
+      },
+    });
+    const res = await audit.handler(get("/api/audit/feed"));
+    expect(res.status).toBe(500);
+    expect(JSON.stringify(await res.json())).not.toContain("session store");
+    expect(logger.warn).toHaveBeenCalled();
+  });
+});
+
+describe("plugin endpoints", () => {
+  const counts: OpentrailPlugin = {
+    id: "counts",
+    endpoints: {
+      countByAction: {
+        path: "/counts/:action",
+        async handler({ params, queryEvents }) {
+          const { events } = await queryEvents({ action: params.action as string, limit: 100 });
+          return { action: params.action, count: events.length };
+        },
+      },
+      ping: { method: "POST", path: "/ping", handler: () => new Response("pong") },
+    },
+  };
+
+  it("pass authorize first and read inside the forced organization", async () => {
+    const authorize = vi.fn<Authorize>(() => ({ organizationId: "org_a" }));
+    const { audit } = setup({ authorize, plugins: [counts] });
+    await seed(audit);
+    const res = await audit.handler(get("/api/audit/counts/invoice.updated"));
+    expect(await res.json()).toEqual({ action: "invoice.updated", count: 1 });
+    expect(authorize).toHaveBeenCalledWith(
+      expect.any(Request),
+      expect.objectContaining({ endpoint: "countByAction", params: { action: "invoice.updated" } }),
+    );
+  });
+
+  it("are refused without authorize and keep their method", async () => {
+    const { audit } = setup({ plugins: [counts] });
+    expect((await audit.handler(get("/api/audit/counts/invoice.updated"))).status).toBe(403);
+    const withAuth = setup({ authorize: () => true, plugins: [counts] }).audit;
+    expect((await withAuth.handler(get("/api/audit/ping"))).status).toBe(405);
+    const pong = await withAuth.handler(get("/api/audit/ping", { method: "POST" }));
+    expect(await pong.text()).toBe("pong");
+  });
+});
+
+describe("per-user limit", () => {
+  it("forces every feed read to the actor authorize returns, whatever the request asks for", async () => {
+    const { audit } = setup({ authorize: () => ({ actorId: "u_alice" }) });
+    await seed(audit);
+    for (const path of [
+      "/api/audit/feed",
+      "/api/audit/feed?actorId=u_bob",
+      "/api/audit/feed?targetType=invoice&targetId=2",
+    ]) {
+      const body = (await (await audit.handler(get(path))).json()) as FeedResponse;
+      expect(body.events.every((e) => e.actor.id === "u_alice")).toBe(true);
+    }
+    const all = (await (await audit.handler(get("/api/audit/feed"))).json()) as FeedResponse;
+    expect(all.events).toHaveLength(2);
+    const otherInvoice = (await (
+      await audit.handler(get("/api/audit/feed?targetType=invoice&targetId=2"))
+    ).json()) as FeedResponse;
+    expect(otherInvoice.events).toHaveLength(0);
+  });
+
+  it("matches the actor type too when authorize returns one", async () => {
+    const { audit } = setup({ authorize: () => ({ actorId: "billing", actorType: "system" }) });
+    await audit.log({ action: "report.generated", actor: { type: "system", id: "billing" } });
+    await audit.log({ action: "report.generated", actor: { type: "user", id: "billing" } });
+    const body = (await (await audit.handler(get("/api/audit/feed"))).json()) as FeedResponse;
+    expect(body.events).toHaveLength(1);
+    expect(body.events[0]?.actor.type).toBe("system");
+  });
+
+  it("combines with the organization limit", async () => {
+    const { audit } = setup({ authorize: () => ({ organizationId: "org_b", actorId: "u_alice" }) });
+    await seed(audit);
+    await audit.log({ action: "invoice.paid", actor: { type: "user", id: "u_alice" }, organizationId: "org_b" });
+    const body = (await (await audit.handler(get("/api/audit/feed"))).json()) as FeedResponse;
+    expect(body.events).toHaveLength(1);
+    expect(body.events[0]).toMatchObject({ organizationId: "org_b", actor: { id: "u_alice" } });
+  });
+
+  it.each([
+    ["undefined", undefined],
+    ["null", null],
+    ["an empty string", ""],
+  ])("refuses an actorId that is %s, instead of reading everyone's events", async (_, actorId) => {
+    // The usual bug: `return { actorId: session?.user.id }` for a signed-out visitor.
+    const { audit } = setup({ authorize: () => ({ actorId }) });
+    await seed(audit);
+    expect((await audit.handler(get("/api/audit/feed"))).status).toBe(403);
+    const event = (await audit.query()).events[0];
+    expect((await audit.handler(get(`/api/audit/events/${event?.id}`))).status).toBe(403);
+  });
+
+  it("answers 500 for an actorType without an actorId, or one that isn't known", async () => {
+    for (const result of [{ actorType: "user" as const }, { actorId: "u_alice", actorType: "robot" as "user" }]) {
+      const { audit, logger } = setup({ authorize: () => result });
+      await seed(audit);
+      expect((await audit.handler(get("/api/audit/feed"))).status).toBe(500);
+      expect(logger.warn).toHaveBeenCalled();
+    }
+  });
+
+  it("answers 404 for someone else's event", async () => {
+    const { audit } = setup({ authorize: () => ({ actorId: "u_alice" }) });
+    await seed(audit);
+    const all = await audit.query();
+    const mine = all.events.find((e) => e.actor.id === "u_alice");
+    const theirs = all.events.find((e) => e.actor.id === "u_bob");
+    expect((await audit.handler(get(`/api/audit/events/${mine?.id}`))).status).toBe(200);
+    expect((await audit.handler(get(`/api/audit/events/${theirs?.id}`))).status).toBe(404);
+  });
+
+  it("keeps plugin endpoints inside the limit", async () => {
+    const plugin: OpentrailPlugin = {
+      id: "mine",
+      endpoints: {
+        count: {
+          path: "/count",
+          async handler({ queryEvents, scope }) {
+            const { events } = await queryEvents({ actor: { id: "u_bob" }, limit: 100 });
+            return { count: events.length, scope };
+          },
+        },
+      },
+    };
+    const { audit } = setup({ authorize: () => ({ actorId: "u_alice", actorType: "user" }), plugins: [plugin] });
+    await seed(audit);
+    const body = await (await audit.handler(get("/api/audit/count"))).json();
+    expect(body).toEqual({ count: 2, scope: { actor: { id: "u_alice", type: "user" } } });
+  });
+});

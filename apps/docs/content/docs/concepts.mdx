@@ -1,0 +1,120 @@
+---
+title: Concepts
+description: The event, actions, context, redaction, querying and errors.
+icon: Boxes
+---
+
+## The event
+
+Opentrail stores one kind of record, and never changes or deletes it:
+
+```ts
+interface AuditEvent {
+  id: string; // UUIDv7: sorts by time, used as the cursor
+  occurredAt: Date;
+  action: string; // "invoice.updated"
+  outcome: "success" | "failure";
+  actor: { type: "user" | "system" | "api_key" | "agent"; id: string; name?: string; onBehalfOf?: string };
+  target?: { type: string; id: string; name?: string };
+  changes?: Record<string, { before: unknown; after: unknown }>;
+  context?: { ip?: string; userAgent?: string; requestId?: string; source?: string };
+  organizationId?: string; // the tenant: every query can be scoped by it
+  metadata?: Record<string, unknown>;
+  schemaVersion: 1;
+}
+```
+
+Names (`actor.name`, `target.name`) are kept as they were when the event happened, so the log still reads right after someone renames an invoice or a user changes their name.
+
+## Actions
+
+An action is `resource.verb`, lower case, past tense: `invoice.updated`, `user.signed_in`, `report.exported`. Declare the ones you use to get autocomplete and type checks:
+
+```ts
+const actions = defineActions({
+  "invoice.sent": { target: "invoice", message: "{actor} sent invoice {target}" },
+  "report.exported": {},
+});
+
+const audit = opentrail({ database, actions });
+
+audit.log({ action: "invoice.sent", target: { type: "invoice", id } }); // ok
+audit.log({ action: "invoice.sent", target: { type: "customer", id } }); // type error
+```
+
+- `target` fixes the target type for that action.
+- `message` is the sentence the feed shows. It can use `{actor}`, `{target}`, `{targetType}` and `{metadata.key}`.
+- Undeclared actions are still accepted unless you set `strictActions: true`.
+
+## Logging
+
+```ts
+await audit.log({ action: "report.exported", metadata: { format: "csv" } });
+await audit.logMany([event1, event2]); // one insert
+```
+
+Fields you leave out come from the current context. The actor defaults to the context actor, then to `{ type: "system", id: "system" }`.
+
+## Context
+
+Set the actor, organization and request details once, and every `log()` inside picks them up, including the events `withAudit` and the Better Auth plugin write:
+
+```ts
+await audit.withContext(
+  { actor: { type: "user", id: user.id, name: user.name }, organizationId: org.id, ip, requestId },
+  () => handleRequest(),
+);
+```
+
+Context uses AsyncLocalStorage, so it follows `await` and works in Node, Bun, Deno, Next.js and Cloudflare Workers (with the `nodejs_als` or `nodejs_compat` flag). The [framework helpers](/docs/frameworks) set it for you.
+
+## Redaction
+
+Before any event is written, Opentrail replaces sensitive values with `"[REDACTED]"`, at any depth in `changes` and `metadata`. It always runs, after every plugin, so nothing can turn it off by accident.
+
+These keys are hidden by default: `password`, `passwd`, `pwd`, `token`, `jwt`, `secret`, `apiKey`, `privateKey`, `authorization`, `cookie`, `otp`, `cardNumber`, `cvv`, `cvc`. A key matches when its words contain one of these, so `accessToken`, `api_key`, `X-Api-Key`, `passwordHash` and `newpassword` are all hidden, while `tokenizer` and `author` are not.
+
+Add your own keys, for every event or for one target type:
+
+```ts
+opentrail({
+  // ...
+  redact: {
+    keys: ["taxId", { key: "salary", mode: "hash" }],
+    tables: { customer: ["phone"] },
+    hashKey: process.env.OPENTRAIL_HASH_KEY, // at least 16 characters
+  },
+});
+```
+
+`mode: "hash"` stores a hash instead of the value, so the feed can still show that a salary changed without showing it. Set `hashKey` so the hash is keyed: without it, anyone with the log could guess a short value by hashing candidates.
+
+## Querying
+
+```ts
+const { events, nextCursor } = await audit.query({
+  target: { type: "invoice", id },
+  organizationId: org.id,
+  action: ["invoice.updated", "invoice.sent"],
+  from: new Date("2026-01-01"),
+  limit: 50, // 1 to 100
+});
+
+const next = await audit.query({ target: { type: "invoice", id }, cursor: nextCursor });
+const one = await audit.get(eventId);
+```
+
+Events come newest first. Filter by target, actor, action, organization and time.
+
+## Errors and transactions
+
+An audit write should not take your app down, so by default a failed write logs a warning and the request goes on. Two ways to make it strict:
+
+- `onError: "throw"` on `opentrail()` makes every failed write throw.
+- `audit.log(event, { tx })` writes in your transaction. The event commits or rolls back with the change, and a failed write throws.
+
+If you need a complete log for compliance, write in the transaction. `withAudit` and `opentrailExtension` do this for you inside a transaction.
+
+## IP addresses
+
+`ip: "truncate"` drops the last part of each address (`203.0.113.7` becomes `203.0.113.0`), and `ip: "off"` drops it entirely. The default keeps it as given.

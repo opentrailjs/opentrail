@@ -1,0 +1,668 @@
+import {
+  and,
+  type Column,
+  entityKind,
+  eq,
+  getTableColumns,
+  getTableName,
+  inArray,
+  is,
+  or,
+  Param,
+  SQL,
+  type Table,
+} from "drizzle-orm";
+import { getTableConfig as mysqlTableConfig } from "drizzle-orm/mysql-core";
+import { getTableConfig as pgTableConfig } from "drizzle-orm/pg-core";
+import { getTableConfig as sqliteTableConfig } from "drizzle-orm/sqlite-core";
+import { type Changes, type LogInput, type Opentrail, OpentrailError } from "../index";
+import { type AnyDrizzle, detectProvider } from "./dialect";
+import type { DrizzleProvider } from "./schema";
+
+type Row = Record<string, unknown>;
+
+export interface CaptureTableOptions {
+  /**
+   * The event target type, e.g. `"invoice"`. Defaults to the table name in
+   * singular form (`invoices` becomes `invoice`). Actions are
+   * `<target>.created`, `<target>.updated` and `<target>.deleted`.
+   */
+  target?: string;
+  /** Fields that are never recorded, by their key in the Drizzle table, e.g. `["updatedAt"]`. */
+  ignore?: string[];
+  /** A display name for the target, taken from the row, e.g. `(row) => row.number`. */
+  name?: (row: Row) => string | null | undefined;
+}
+
+export interface WithAuditOptions {
+  /** Tables to capture, by database table name. `true` uses the defaults. */
+  tables: Record<string, true | CaptureTableOptions>;
+  /**
+   * The most rows one statement records with values. Above it, Opentrail records
+   * one summary event with the filter and row count. Default 100.
+   */
+  maxRows?: number;
+}
+
+interface TableInfo {
+  table: Table;
+  name: string;
+  target: string;
+  ignore: Set<string>;
+  label: CaptureTableOptions["name"];
+  /** Primary key columns with their key in the table object. */
+  pk: { key: string; column: Column }[];
+  /** A single auto-increment primary key (MySQL) or integer primary key (SQLite). */
+  autoId: boolean;
+}
+
+interface Scope {
+  /** The unwrapped database or transaction that built the query. */
+  raw: AnyDrizzle;
+  inTx: boolean;
+}
+
+interface Shared {
+  provider: DrizzleProvider;
+  audit: Opentrail<AnyDrizzle>;
+  maxRows: number;
+  tables: Map<string, TableInfo | null>;
+  options: WithAuditOptions;
+}
+
+const CAPTURED = Symbol.for("opentrail.captured");
+const EXEC_METHODS = new Set(["execute", "run", "all", "get", "values"]);
+const SEGMENT_PATTERN = /^[a-z][a-z0-9_]*$/;
+
+/** `invoices` -> `invoice`, `categories` -> `category`, `lineItems` -> `line_item`. */
+export function singularTarget(tableName: string): string {
+  let s = tableName
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, "_");
+  if (s.endsWith("ies") && s.length > 4) s = `${s.slice(0, -3)}y`;
+  else if (/(ss|x|ch|sh)es$/.test(s)) s = s.slice(0, -2);
+  else if (s.endsWith("s") && !/(ss|us|is)$/.test(s) && s.length > 1) s = s.slice(0, -1);
+  if (!/^[a-z]/.test(s)) s = `t_${s}`;
+  return s;
+}
+
+function tableConfig(provider: DrizzleProvider, table: Table) {
+  switch (provider) {
+    case "pg":
+      return pgTableConfig(table as AnyDrizzle);
+    case "mysql":
+      return mysqlTableConfig(table as AnyDrizzle);
+    case "sqlite":
+      return sqliteTableConfig(table as AnyDrizzle);
+  }
+}
+
+function describeTable(shared: Shared, table: Table): TableInfo | null {
+  const name = getTableName(table);
+  if (shared.tables.has(name)) return shared.tables.get(name) ?? null;
+  const opts = shared.options.tables[name];
+  if (!opts) {
+    shared.tables.set(name, null);
+    return null;
+  }
+  const o: CaptureTableOptions = opts === true ? {} : opts;
+  const target = o.target ?? singularTarget(name);
+  if (!SEGMENT_PATTERN.test(target)) {
+    throw new OpentrailError(
+      "CONFIG",
+      `Invalid target "${target}" for table "${name}". Use lower case letters, digits and _.`,
+    );
+  }
+  const columns = getTableColumns(table) as Record<string, Column>;
+  // Composite keys come back as copies of the columns (on Postgres), so match them by name.
+  const byName = new Map<string, { key: string; column: Column }>();
+  for (const [key, column] of Object.entries(columns)) byName.set(column.name, { key, column });
+  let pkNames = Object.values(columns)
+    .filter((c) => c.primary)
+    .map((c) => c.name);
+  if (pkNames.length === 0) {
+    const composite = tableConfig(shared.provider, table).primaryKeys[0];
+    if (composite) pkNames = (composite.columns as Column[]).map((c) => c.name);
+  }
+  const pk = pkNames.map((n) => byName.get(n)).filter((p) => p !== undefined);
+  if (pk.length === 0 || pk.length !== pkNames.length) {
+    throw new OpentrailError("CONFIG", `Table "${name}" has no primary key, so Opentrail can't tell its rows apart.`);
+  }
+  const only = pk.length === 1 ? (pk[0]?.column as AnyDrizzle) : undefined;
+  const autoId =
+    only !== undefined &&
+    ((shared.provider === "mysql" && only.autoIncrement === true) ||
+      (shared.provider === "sqlite" && only.columnType === "SQLiteInteger"));
+  const info: TableInfo = {
+    table,
+    name,
+    target,
+    ignore: new Set(o.ignore ?? []),
+    label: o.name,
+    pk,
+    autoId,
+  };
+  shared.tables.set(name, info);
+  return info;
+}
+
+// ---------- values and diffs ----------
+
+function toBase64(bytes: Uint8Array): string {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s);
+}
+
+/** Makes a value JSON-safe and comparable. */
+function normalize(value: unknown): unknown {
+  if (value === undefined || value === null) return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  if (typeof value === "bigint") return value.toString();
+  if (value instanceof Uint8Array) return `base64:${toBase64(value)}`;
+  if (Array.isArray(value)) return value.map(normalize);
+  if (typeof value === "object") {
+    const out: Row = {};
+    for (const [k, v] of Object.entries(value as Row)) out[k] = normalize(v);
+    return out;
+  }
+  return value;
+}
+
+function stableString(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableString).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const keys = Object.keys(value as Row).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${stableString((value as Row)[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+function diff(info: TableInfo, before: Row | null, after: Row | null): Changes {
+  const changes: Changes = {};
+  const keys = new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})]);
+  for (const key of keys) {
+    if (info.ignore.has(key)) continue;
+    const b = normalize(before?.[key]);
+    const a = normalize(after?.[key]);
+    if (stableString(a) === stableString(b)) continue;
+    changes[key] = { before: b, after: a };
+  }
+  return changes;
+}
+
+function pkValues(info: TableInfo, row: Row): unknown[] {
+  return info.pk.map((p) => row[p.key]);
+}
+
+function pkString(values: unknown[]): string {
+  return values.map((v) => String(normalize(v))).join(":");
+}
+
+// ---------- reading rows ----------
+
+function pkFilter(info: TableInfo, keys: unknown[][]): SQL | undefined {
+  const [first] = info.pk;
+  if (info.pk.length === 1 && first) {
+    return inArray(
+      first.column,
+      keys.map((k) => k[0]),
+    );
+  }
+  return or(...keys.map((k) => and(...info.pk.map((p, i) => eq(p.column, k[i])))));
+}
+
+async function selectRows(
+  shared: Shared,
+  scope: Scope,
+  info: TableInfo,
+  where: SQL | undefined,
+  opts: { limit?: number; orderBy?: unknown[]; lock?: boolean } = {},
+): Promise<Row[]> {
+  let q = scope.raw.select().from(info.table);
+  if (where) q = q.where(where);
+  if (opts.orderBy && opts.orderBy.length > 0) q = q.orderBy(...opts.orderBy);
+  if (opts.limit !== undefined) q = q.limit(opts.limit);
+  if (opts.lock && scope.inTx && shared.provider !== "sqlite") q = q.for("update");
+  return (await q) as Row[];
+}
+
+async function rowsByPk(shared: Shared, scope: Scope, info: TableInfo, keys: unknown[][], lock = false) {
+  const map = new Map<string, Row>();
+  if (keys.length === 0) return map;
+  const rows = await selectRows(shared, scope, info, pkFilter(info, keys), { lock });
+  for (const row of rows) map.set(pkString(pkValues(info, row)), row);
+  return map;
+}
+
+// ---------- events ----------
+
+type Verb = "created" | "updated" | "deleted";
+
+function rowEvent(info: TableInfo, verb: Verb, row: Row, changes: Changes): LogInput<AnyDrizzle, string> {
+  const target: { type: string; id: string; name?: string } = { type: info.target, id: pkString(pkValues(info, row)) };
+  const label = info.label?.(row);
+  if (label !== undefined && label !== null && label !== "") target.name = String(label);
+  return { action: `${info.target}.${verb}`, target, changes };
+}
+
+function summaryEvent(
+  info: TableInfo,
+  verb: Verb,
+  rows: number | undefined,
+  filter: string | undefined,
+  reason: string,
+): LogInput<AnyDrizzle, string> {
+  const metadata: Record<string, unknown> = { summary: true, table: info.name, reason };
+  if (rows !== undefined) metadata.rows = rows;
+  if (filter !== undefined) metadata.filter = filter;
+  return { action: `${info.target}.${verb}`, metadata };
+}
+
+async function writeEvents(shared: Shared, scope: Scope, events: LogInput<AnyDrizzle, string>[]): Promise<void> {
+  if (events.length === 0) return;
+  await shared.audit.logMany(events, scope.inTx ? { tx: scope.raw } : undefined);
+}
+
+/** Rows touched, read from the result of whichever driver ran the query. */
+function affectedRows(result: AnyDrizzle): number | undefined {
+  if (Array.isArray(result)) {
+    const header = result[0];
+    if (header && typeof header === "object" && typeof header.affectedRows === "number") return header.affectedRows;
+    if (typeof (result as AnyDrizzle).count === "number") return (result as AnyDrizzle).count;
+    return result.length;
+  }
+  if (!result || typeof result !== "object") return undefined;
+  for (const key of ["rowCount", "affectedRows", "rowsAffected", "changes", "count", "numAffectedRows"]) {
+    const v = result[key];
+    if (typeof v === "number") return v;
+    if (typeof v === "bigint") return Number(v);
+  }
+  return undefined;
+}
+
+function filterText(builder: AnyDrizzle, where: SQL | undefined): string {
+  if (!where) return "all rows";
+  try {
+    return builder.dialect.sqlToQuery(where).sql as string;
+  } catch {
+    return "unknown";
+  }
+}
+
+// ---------- update and delete ----------
+
+async function captureChange(
+  shared: Shared,
+  scope: Scope,
+  info: TableInfo,
+  kind: "update" | "delete",
+  builder: AnyDrizzle,
+  run: () => Promise<unknown>,
+): Promise<unknown> {
+  const cfg = builder.config;
+  const verb: Verb = kind === "update" ? "updated" : "deleted";
+  const where: SQL | undefined = cfg.where;
+  if ((cfg.withList?.length ?? 0) > 0 || cfg.from || (cfg.joins?.length ?? 0) > 0) {
+    const result = await run();
+    await writeEvents(shared, scope, [
+      summaryEvent(info, verb, affectedRows(result), filterText(builder, where), "uses a join or a WITH clause"),
+    ]);
+    return result;
+  }
+  const limit = Math.min(typeof cfg.limit === "number" ? cfg.limit : Number.POSITIVE_INFINITY, shared.maxRows + 1);
+  const before = await selectRows(shared, scope, info, where, { limit, orderBy: cfg.orderBy, lock: true });
+  if (before.length > shared.maxRows) {
+    const result = await run();
+    await writeEvents(shared, scope, [
+      summaryEvent(info, verb, affectedRows(result), filterText(builder, where), `more than ${shared.maxRows} rows`),
+    ]);
+    return result;
+  }
+  const result = await run();
+  if (before.length === 0) return result;
+
+  const events: LogInput<AnyDrizzle, string>[] = [];
+  if (kind === "delete") {
+    const still = await rowsByPk(
+      shared,
+      scope,
+      info,
+      before.map((r) => pkValues(info, r)),
+    );
+    for (const row of before) {
+      if (still.has(pkString(pkValues(info, row)))) continue;
+      events.push(rowEvent(info, "deleted", row, diff(info, row, null)));
+    }
+  } else {
+    const after = await rowsByPk(
+      shared,
+      scope,
+      info,
+      before.map((r) => pkValues(info, r)),
+    );
+    let missing = 0;
+    for (const row of before) {
+      const next = after.get(pkString(pkValues(info, row)));
+      if (!next) {
+        missing++;
+        continue;
+      }
+      const changes = diff(info, row, next);
+      if (Object.keys(changes).length > 0) events.push(rowEvent(info, "updated", next, changes));
+    }
+    if (missing > 0) {
+      events.push(
+        summaryEvent(info, "updated", missing, filterText(builder, where), "primary key changed or row removed"),
+      );
+    }
+  }
+  await writeEvents(shared, scope, events);
+  return result;
+}
+
+// ---------- insert ----------
+
+function paramValue(value: unknown): { known: boolean; value?: unknown } {
+  if (is(value, Param)) {
+    const v = (value as Param).value;
+    return v === undefined || v === null || is(v, SQL) ? { known: false } : { known: true, value: v };
+  }
+  return { known: false };
+}
+
+/** Reads primary keys from the rows a `returning()` gave back, wherever the caller put them. */
+function keysFromReturning(info: TableInfo, cfg: AnyDrizzle, result: unknown): unknown[][] | undefined {
+  if (!Array.isArray(result) || !Array.isArray(cfg.returning)) return undefined;
+  const paths = info.pk.map((p) => {
+    const found = (cfg.returning as { path: string[]; field: unknown }[]).find((f) => f.field === p.column);
+    return found?.path;
+  });
+  if (paths.some((p) => p === undefined)) return undefined;
+  const keys: unknown[][] = [];
+  for (const row of result) {
+    const key = (paths as string[][]).map((path) => path.reduce<AnyDrizzle>((o, k) => o?.[k], row));
+    if (key.some((v) => v === undefined || v === null)) return undefined;
+    keys.push(key);
+  }
+  return keys;
+}
+
+/** Ids handed out by an auto-increment column, from MySQL's insertId or SQLite's lastInsertRowid. */
+function keysFromAutoId(shared: Shared, count: number, result: AnyDrizzle): unknown[][] | undefined {
+  const header = Array.isArray(result) ? result[0] : result;
+  if (!header || typeof header !== "object") return undefined;
+  if (shared.provider === "mysql") {
+    const first = Number(header.insertId);
+    if (!Number.isSafeInteger(first) || first <= 0) return undefined;
+    return Array.from({ length: count }, (_, i) => [first + i]);
+  }
+  if (shared.provider === "sqlite") {
+    const last = Number(header.lastInsertRowid);
+    if (!Number.isSafeInteger(last) || last <= 0) return undefined;
+    const rows = affectedRows(header);
+    if (rows !== count) return undefined;
+    return Array.from({ length: count }, (_, i) => [last - count + 1 + i]);
+  }
+  return undefined;
+}
+
+async function captureInsert(
+  shared: Shared,
+  scope: Scope,
+  info: TableInfo,
+  builder: AnyDrizzle,
+  run: () => Promise<unknown>,
+): Promise<unknown> {
+  const cfg = builder.config;
+  const values: Record<string, unknown>[] | undefined = Array.isArray(cfg.values) ? cfg.values : undefined;
+  const summary = async (reason: string, count?: number) => {
+    const result = await run();
+    await writeEvents(shared, scope, [summaryEvent(info, "created", count ?? affectedRows(result), undefined, reason)]);
+    return result;
+  };
+  if (!values || cfg.select || (cfg.withList?.length ?? 0) > 0) return summary("insert from a select or a WITH clause");
+  if (values.length > shared.maxRows) return summary(`more than ${shared.maxRows} rows`, values.length);
+
+  // Fill $defaultFn primary keys now (Drizzle would do it while building the SQL), so we know the ids.
+  for (const row of values) {
+    for (const p of info.pk) {
+      const col = p.column as AnyDrizzle;
+      if (row[p.key] === undefined && typeof col.defaultFn === "function") {
+        const v = col.defaultFn();
+        row[p.key] = is(v, SQL) ? v : new Param(v, p.column);
+      }
+    }
+  }
+  const given = values.map((row) => info.pk.map((p) => paramValue(row[p.key])));
+  const allKnown = given.every((k) => k.every((v) => v.known));
+  const keys = allKnown ? given.map((k) => k.map((v) => v.value)) : undefined;
+  const upsert =
+    shared.provider === "mysql"
+      ? Boolean(cfg.onConflict) || Boolean(cfg.ignore)
+      : Array.isArray(cfg.onConflict)
+        ? cfg.onConflict.length > 0
+        : Boolean(cfg.onConflict);
+
+  if (upsert) {
+    if (!keys) return summary("upsert without the primary key in its values");
+    const before = await rowsByPk(shared, scope, info, keys, true);
+    const result = await run();
+    const after = await rowsByPk(shared, scope, info, keys);
+    const events: LogInput<AnyDrizzle, string>[] = [];
+    const seen = new Set<string>();
+    for (const key of keys) {
+      const id = pkString(key);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const b = before.get(id);
+      const a = after.get(id);
+      if (!a) continue;
+      if (!b) events.push(rowEvent(info, "created", a, diff(info, null, a)));
+      else {
+        const changes = diff(info, b, a);
+        if (Object.keys(changes).length > 0) events.push(rowEvent(info, "updated", a, changes));
+      }
+    }
+    await writeEvents(shared, scope, events);
+    return result;
+  }
+
+  const result = await run();
+  const noneGiven = given.every((k) => k.every((v) => !v.known));
+  const found =
+    keys ??
+    keysFromReturning(info, cfg, result) ??
+    (info.autoId && noneGiven ? keysFromAutoId(shared, values.length, result) : undefined);
+  if (!found) {
+    (shared.audit.options.logger ?? console).warn(
+      `[opentrail] Couldn't tell which rows were inserted into "${info.name}", so only a summary event was recorded. ` +
+        "Add .returning() or set the primary key in the values to record each row.",
+    );
+    await writeEvents(shared, scope, [
+      summaryEvent(info, "created", affectedRows(result) ?? values.length, undefined, "inserted rows not identified"),
+    ]);
+    return result;
+  }
+  const after = await rowsByPk(shared, scope, info, found);
+  const events: LogInput<AnyDrizzle, string>[] = [];
+  for (const key of found) {
+    const row = after.get(pkString(key));
+    if (row) events.push(rowEvent(info, "created", row, diff(info, null, row)));
+  }
+  await writeEvents(shared, scope, events);
+  return result;
+}
+
+// ---------- proxies ----------
+
+function isDrizzleObject(value: unknown): value is object {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as AnyDrizzle).constructor === "function" &&
+    entityKind in (value as AnyDrizzle).constructor
+  );
+}
+
+function wrapBuilder(
+  shared: Shared,
+  scope: Scope,
+  info: TableInfo,
+  kind: "insert" | "update" | "delete",
+  builder: object,
+): object {
+  const capture = (target: AnyDrizzle, run: () => unknown) => {
+    const go = () => Promise.resolve(run());
+    return kind === "insert"
+      ? captureInsert(shared, scope, info, target, go)
+      : captureChange(shared, scope, info, kind, target, go);
+  };
+  const proxy: object = new Proxy(builder, {
+    get(target: AnyDrizzle, prop, receiver) {
+      if (prop === CAPTURED) return true;
+      const value = Reflect.get(target, prop, target);
+      const built = typeof target === "object" && "config" in target;
+      if (built && typeof value === "function") {
+        if (prop === "then") {
+          return (onFulfilled?: AnyDrizzle, onRejected?: AnyDrizzle) =>
+            capture(target, () => new Promise((resolve, reject) => value.call(target, resolve, reject))).then(
+              onFulfilled,
+              onRejected,
+            );
+        }
+        if (prop === "catch") return (onRejected?: AnyDrizzle) => (receiver as AnyDrizzle).then(undefined, onRejected);
+        if (prop === "finally") {
+          return (onFinally?: () => void) =>
+            (receiver as AnyDrizzle).then(
+              (v: unknown) => {
+                onFinally?.();
+                return v;
+              },
+              (e: unknown) => {
+                onFinally?.();
+                throw e;
+              },
+            );
+        }
+        if (typeof prop === "string" && EXEC_METHODS.has(prop)) {
+          return (...args: unknown[]) => {
+            if (prop !== "execute" && scope.raw.resultKind === "sync") {
+              throw new OpentrailError(
+                "CONFIG",
+                `Opentrail records writes to "${info.name}" only when the query is awaited. ` +
+                  `Use \`await db.${kind}(...)\` instead of .${prop}() with a synchronous SQLite driver.`,
+              );
+            }
+            return capture(target, () => value.apply(target, args));
+          };
+        }
+      }
+      if (typeof value === "function") {
+        return (...args: unknown[]) => {
+          const out = value.apply(target, args);
+          if (out === target) return proxy;
+          return isDrizzleObject(out) ? wrapBuilder(shared, scope, info, kind, out) : out;
+        };
+      }
+      return value;
+    },
+  });
+  return proxy;
+}
+
+/** Wraps anything that can start insert, update and delete queries: a db, a transaction, or `db.with(...)`. */
+function wrapSource<T extends object>(shared: Shared, raw: T, inTx: boolean): T {
+  const scope: Scope = { raw, inTx };
+  return new Proxy(raw, {
+    get(target: AnyDrizzle, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== "function") return value;
+      if (prop === "insert" || prop === "update" || prop === "delete") {
+        return (table: Table, ...rest: unknown[]) => {
+          const builder = value.call(target, table, ...rest);
+          const info = describeTable(shared, table);
+          return info ? wrapBuilder(shared, scope, info, prop, builder) : builder;
+        };
+      }
+      if (prop === "transaction") {
+        return (fn: (tx: AnyDrizzle, ...a: unknown[]) => unknown, ...rest: unknown[]) =>
+          value.call(target, (tx: AnyDrizzle, ...a: unknown[]) => fn(wrapSource(shared, tx, true), ...a), ...rest);
+      }
+      if (prop === "with" || prop === "$with") {
+        return (...args: unknown[]) => {
+          const out = value.apply(target, args);
+          return prop === "with" && isDrizzleObject(out) ? wrapWith(shared, out, scope) : out;
+        };
+      }
+      if (prop === "batch") {
+        return (queries: unknown[], ...rest: unknown[]) => {
+          if (Array.isArray(queries) && queries.some((q) => (q as AnyDrizzle)?.[CAPTURED] === true)) {
+            throw new OpentrailError(
+              "CONFIG",
+              "db.batch() can't record changes to captured tables yet. Run those writes with await, or inside db.transaction().",
+            );
+          }
+          return value.call(target, queries, ...rest);
+        };
+      }
+      return value.bind(target);
+    },
+  }) as T;
+}
+
+/** `db.with(cte)` returns a small builder holder; its writes are captured like the db's own. */
+function wrapWith(shared: Shared, holder: object, scope: Scope): object {
+  return new Proxy(holder, {
+    get(target: AnyDrizzle, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== "function") return value;
+      if (prop === "insert" || prop === "update" || prop === "delete") {
+        return (table: Table, ...rest: unknown[]) => {
+          const builder = value.call(target, table, ...rest);
+          const info = describeTable(shared, table);
+          return info ? wrapBuilder(shared, scope, info, prop, builder) : builder;
+        };
+      }
+      return value.bind(target);
+    },
+  });
+}
+
+/**
+ * Records create, update and delete on the listed tables, with before and
+ * after values. Drizzle has no hooks, so this wraps the db object.
+ *
+ * ```ts
+ * export const db = withAudit(drizzle(pool), audit, {
+ *   tables: { invoices: { ignore: ["updatedAt"] }, products: true },
+ * });
+ * ```
+ *
+ * For updates and deletes Opentrail first reads the affected rows with the same
+ * filter, and afterwards reads them again by primary key. Inside
+ * `db.transaction()` both reads, the change and the event share the
+ * transaction (and the rows are locked with `FOR UPDATE` on Postgres and
+ * MySQL), so they commit or roll back together.
+ *
+ * Not recorded: raw SQL (`db.execute`), prepared statements, `db.batch()`,
+ * migrations and changes made outside the app.
+ */
+export function withAudit<TDb extends object>(db: TDb, audit: Opentrail<AnyDrizzle>, options: WithAuditOptions): TDb {
+  const maxRows = options.maxRows ?? 100;
+  if (!Number.isInteger(maxRows) || maxRows < 1) {
+    throw new OpentrailError("CONFIG", "maxRows must be a whole number of at least 1.");
+  }
+  if (!options.tables || Object.keys(options.tables).length === 0) {
+    throw new OpentrailError("CONFIG", "withAudit needs at least one table in `tables`.");
+  }
+  const shared: Shared = {
+    provider: detectProvider(db),
+    audit,
+    maxRows,
+    tables: new Map(),
+    options,
+  };
+  return wrapSource(shared, db, false);
+}

@@ -1,0 +1,71 @@
+---
+title: Prisma
+description: Store events through Prisma 7, and record creates, updates and deletes with their before and after values.
+icon: Database
+---
+
+Works with Prisma 7 on Postgres, MySQL and SQLite, with the `prisma-client` generator and a driver adapter. Tested with node-postgres, PGlite, the MariaDB driver on MySQL, and better-sqlite3.
+
+<Install packages="opentrail" />
+
+## Add the model
+
+<Run command="opentrail generate --adapter prisma --provider pg" />
+
+This writes an `AuditEvent` model (table `audit_event`) to `./audit-model.prisma`. Copy it into `schema.prisma`, or keep the file beside it if your schema is a folder, then run `npx prisma migrate dev`. `--table team_audit` names the table, and `--model` the model.
+
+The table only ever gets inserts and selects. Where your database allows it, give the app's user only `INSERT` and `SELECT` on it.
+
+## Store events
+
+```ts title="lib/audit.ts"
+import { opentrail } from "opentrail";
+import { prismaAdapter } from "opentrail/prisma";
+
+export const audit = opentrail({ database: prismaAdapter(prisma), actions });
+```
+
+`prismaAdapter(prisma, { tableName: "team_audit" })` or `{ model: "TeamAudit" }` uses another model.
+
+Write the event in the same interactive transaction as the change, so both happen or neither does:
+
+```ts
+await prisma.$transaction(async (tx) => {
+  await tx.invoice.update({ where: { id }, data: { amount: 120 } });
+  await audit.log({ action: "invoice.updated", target: { type: "invoice", id } }, { tx });
+});
+```
+
+## Record changes automatically
+
+```ts title="lib/db.ts"
+import { opentrailExtension } from "opentrail/prisma";
+
+export const db = prisma.$extends(
+  opentrailExtension(audit, {
+    models: {
+      Invoice: { ignore: ["updatedAt"], name: (row) => row.number },
+      Customer: true,
+    },
+  }),
+);
+
+await db.invoice.update({ where: { id: "inv_1" }, data: { amount: 120, status: "sent" } });
+// → invoice.updated, target { type: "invoice", id: "inv_1", name: "INV-001" },
+//   changes { amount: { before: 100, after: 120 }, status: { before: "draft", after: "sent" } }
+```
+
+- Only the models you list are recorded, by Prisma model name. The target type is the model name in snake case (`LineItem` becomes `line_item`), or set `target`.
+- Actions are `<target>.created`, `<target>.updated` and `<target>.deleted`, one event per row. Upserts record `created` or `updated`.
+- Rows are named by the model's `@id` or `@@id` (joined with `:`), or failing those its first unique field. Set `id: ["field"]` to choose.
+- Prisma doesn't return old values, so Opentrail reads the rows first with the same `where`. Inside an interactive `$transaction`, that read and the event write happen in the same transaction. Outside one, and in batch `$transaction([...])`, events are written after the change.
+- More than `maxRows` rows (default 100) in one call records one summary event.
+- What the call returns is unchanged, `select` and `omit` included.
+
+Not recorded: raw SQL (`$executeRaw`, `$queryRaw`), nested writes to related models (the parent is recorded), migrations and changes made outside the app.
+
+## Details
+
+- **`createMany` with database-made ids** (autoincrement, `dbgenerated`) can't name the rows, so Opentrail warns and records a summary. Use `createManyAndReturn`, or set the ids.
+- **Row locks:** Prisma has no `SELECT ... FOR UPDATE`, so the read of old values doesn't lock the rows. Two transactions changing the same row at once can both record the same "before" value. Use a serializable transaction where that matters.
+- **Prisma 7 only:** Prisma's runtime no longer exposes primary keys, so Opentrail reads them from the schema the client was generated from. That is internal to Prisma, which is why the supported range is Prisma 7 and it is tested on each release.

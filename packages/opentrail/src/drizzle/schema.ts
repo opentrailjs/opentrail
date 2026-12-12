@@ -1,0 +1,142 @@
+import {
+  datetime,
+  json,
+  index as mysqlIndex,
+  int as mysqlInt,
+  mysqlTable,
+  text as mysqlText,
+  varchar,
+} from "drizzle-orm/mysql-core";
+import { jsonb, index as pgIndex, integer as pgInteger, pgTable, text as pgText, timestamp } from "drizzle-orm/pg-core";
+import {
+  index as sqliteIndex,
+  integer as sqliteInteger,
+  sqliteTable,
+  text as sqliteText,
+} from "drizzle-orm/sqlite-core";
+import type { ActorType, JsonObject, Outcome } from "../index";
+
+/** The databases Opentrail's Drizzle adapter supports. */
+export type DrizzleProvider = "pg" | "mysql" | "sqlite";
+
+/** Index names, shared by the tables below and by the generated schema. */
+export function indexNames(tableName: string) {
+  return {
+    organization: `${tableName}_organization_idx`,
+    target: `${tableName}_target_idx`,
+    actor: `${tableName}_actor_idx`,
+    action: `${tableName}_action_idx`,
+  };
+}
+
+/** The Opentrail event table for Postgres. */
+export function pgAuditTable(tableName = "audit_event") {
+  const idx = indexNames(tableName);
+  return pgTable(
+    tableName,
+    {
+      id: pgText("id").primaryKey(),
+      occurredAt: timestamp("occurred_at", { withTimezone: true, precision: 3, mode: "date" }).notNull(),
+      action: pgText("action").notNull(),
+      outcome: pgText("outcome").$type<Outcome>().notNull(),
+      actorType: pgText("actor_type").$type<ActorType>().notNull(),
+      actorId: pgText("actor_id").notNull(),
+      actorName: pgText("actor_name"),
+      onBehalfOf: pgText("on_behalf_of"),
+      targetType: pgText("target_type"),
+      targetId: pgText("target_id"),
+      targetName: pgText("target_name"),
+      organizationId: pgText("organization_id"),
+      changes: jsonb("changes").$type<JsonObject>(),
+      context: jsonb("context").$type<JsonObject>(),
+      metadata: jsonb("metadata").$type<JsonObject>(),
+      schemaVersion: pgInteger("schema_version").notNull().default(1),
+    },
+    (t) => [
+      pgIndex(idx.organization).on(t.organizationId, t.occurredAt.desc()),
+      pgIndex(idx.target).on(t.targetType, t.targetId, t.occurredAt.desc()),
+      pgIndex(idx.actor).on(t.actorId, t.occurredAt.desc()),
+      pgIndex(idx.action).on(t.action, t.occurredAt.desc()),
+    ],
+  );
+}
+
+/** The Opentrail event table for MySQL. Dates are stored in UTC with milliseconds. */
+export function mysqlAuditTable(tableName = "audit_event") {
+  const idx = indexNames(tableName);
+  return mysqlTable(
+    tableName,
+    {
+      id: varchar("id", { length: 36 }).primaryKey(),
+      occurredAt: datetime("occurred_at", { mode: "date", fsp: 3 }).notNull(),
+      action: varchar("action", { length: 255 }).notNull(),
+      outcome: varchar("outcome", { length: 16 }).$type<Outcome>().notNull(),
+      actorType: varchar("actor_type", { length: 16 }).$type<ActorType>().notNull(),
+      actorId: varchar("actor_id", { length: 255 }).notNull(),
+      actorName: mysqlText("actor_name"),
+      onBehalfOf: varchar("on_behalf_of", { length: 255 }),
+      targetType: varchar("target_type", { length: 255 }),
+      targetId: varchar("target_id", { length: 255 }),
+      targetName: mysqlText("target_name"),
+      organizationId: varchar("organization_id", { length: 255 }),
+      changes: json("changes").$type<JsonObject>(),
+      context: json("context").$type<JsonObject>(),
+      metadata: json("metadata").$type<JsonObject>(),
+      schemaVersion: mysqlInt("schema_version").notNull().default(1),
+    },
+    (t) => [
+      mysqlIndex(idx.organization).on(t.organizationId, t.occurredAt),
+      mysqlIndex(idx.target).on(t.targetType, t.targetId, t.occurredAt),
+      mysqlIndex(idx.actor).on(t.actorId, t.occurredAt),
+      mysqlIndex(idx.action).on(t.action, t.occurredAt),
+    ],
+  );
+}
+
+/** The Opentrail event table for SQLite (including Turso and Cloudflare D1). JSON is stored as text. */
+export function sqliteAuditTable(tableName = "audit_event") {
+  const idx = indexNames(tableName);
+  return sqliteTable(
+    tableName,
+    {
+      id: sqliteText("id").primaryKey(),
+      occurredAt: sqliteInteger("occurred_at", { mode: "timestamp_ms" }).notNull(),
+      action: sqliteText("action").notNull(),
+      outcome: sqliteText("outcome").$type<Outcome>().notNull(),
+      actorType: sqliteText("actor_type").$type<ActorType>().notNull(),
+      actorId: sqliteText("actor_id").notNull(),
+      actorName: sqliteText("actor_name"),
+      onBehalfOf: sqliteText("on_behalf_of"),
+      targetType: sqliteText("target_type"),
+      targetId: sqliteText("target_id"),
+      targetName: sqliteText("target_name"),
+      organizationId: sqliteText("organization_id"),
+      changes: sqliteText("changes", { mode: "json" }).$type<JsonObject>(),
+      context: sqliteText("context", { mode: "json" }).$type<JsonObject>(),
+      metadata: sqliteText("metadata", { mode: "json" }).$type<JsonObject>(),
+      schemaVersion: sqliteInteger("schema_version").notNull().default(1),
+    },
+    (t) => [
+      sqliteIndex(idx.organization).on(t.organizationId, t.occurredAt),
+      sqliteIndex(idx.target).on(t.targetType, t.targetId, t.occurredAt),
+      sqliteIndex(idx.actor).on(t.actorId, t.occurredAt),
+      sqliteIndex(idx.action).on(t.action, t.occurredAt),
+    ],
+  );
+}
+
+export type PgAuditTable = ReturnType<typeof pgAuditTable>;
+export type MysqlAuditTable = ReturnType<typeof mysqlAuditTable>;
+export type SqliteAuditTable = ReturnType<typeof sqliteAuditTable>;
+
+/** The Opentrail event table for a provider. */
+export function auditTable(provider: DrizzleProvider, tableName = "audit_event") {
+  switch (provider) {
+    case "pg":
+      return pgAuditTable(tableName);
+    case "mysql":
+      return mysqlAuditTable(tableName);
+    case "sqlite":
+      return sqliteAuditTable(tableName);
+  }
+}

@@ -1,0 +1,98 @@
+---
+title: Frameworks
+description: Who is acting, in Next.js, Hono and anything that speaks Request and Response.
+icon: Layers
+---
+
+Two things connect Opentrail to a web framework: **context**, so events know who is acting, and **the feed endpoint**, so the browser can read them. The feed endpoint has [its own page](/docs/feed). Both use the standard `Request` and `Response`, so they work in any framework built on them.
+
+## Next.js
+
+### Route handlers
+
+`withOpentrail` runs the handler inside `audit.withContext` with the IP, user agent, request id and the actor you return:
+
+```ts title="app/api/invoices/[id]/route.ts"
+import { withOpentrail } from "opentrail/next";
+import { audit, db } from "@/lib/audit";
+
+export const PATCH = withOpentrail(
+  audit,
+  async (request: Request) => {
+    await db.update(invoices).set(await request.json()).where(eq(invoices.id, id));
+    return Response.json({ ok: true });
+  },
+  {
+    getActor: async (request) => {
+      const user = await getUser(request);
+      return user ? { type: "user", id: user.id, name: user.name } : null;
+    },
+    getOrganizationId: async (request) => (await getUser(request))?.organizationId,
+  },
+);
+```
+
+With Better Auth, `betterAuthContext(auth)` gives you `getActor` and `getOrganizationId`: `withOpentrail(audit, handler, betterAuthContext(auth))`.
+
+### Server actions
+
+Server actions don't receive a `Request`, so read the headers and call `audit.withContext`:
+
+```ts
+"use server";
+import { headersContext } from "opentrail";
+import { headers } from "next/headers";
+
+export async function sendInvoice(id: string) {
+  const user = await requireUser();
+  await audit.withContext(
+    { ...headersContext(await headers()), actor: { type: "user", id: user.id, name: user.name }, organizationId: user.organizationId },
+    () => markSent(id),
+  );
+}
+```
+
+A small helper keeps this to one line per action. The [invoices example](https://github.com/opentrailjs/opentrail/tree/main/examples/next-drizzle-better-auth/lib/session.ts) has one.
+
+### The feed endpoint
+
+```ts title="app/api/audit/[...path]/route.ts"
+import { audit } from "@/lib/audit";
+
+export const GET = (request: Request) => audit.handler(request);
+```
+
+## Hono
+
+```ts
+import { opentrailHono } from "opentrail/hono";
+
+app.use(
+  opentrailHono(audit, {
+    getActor: (c) => (c.get("user") ? { type: "user", id: c.get("user").id } : null),
+    getOrganizationId: (c) => c.get("user")?.organizationId,
+    source: "api",
+  }),
+);
+
+app.get("/api/audit/*", (c) => audit.handler(c.req.raw));
+```
+
+## Anything else
+
+Bun, Deno, Cloudflare Workers, Express with a fetch adapter, jobs and scripts:
+
+```ts
+import { requestContext } from "opentrail";
+
+// A request
+await audit.withContext({ ...requestContext(request), actor }, () => handle(request));
+
+// A background job
+await audit.withContext({ actor: { type: "system", id: "billing-job" } }, () => runBilling());
+
+// The feed: any server that takes a Request and returns a Response
+const response = await audit.handler(request);
+```
+
+On Cloudflare Workers, turn on the `nodejs_als` or `nodejs_compat` compatibility flag for AsyncLocalStorage.

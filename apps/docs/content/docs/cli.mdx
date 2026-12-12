@@ -1,0 +1,22 @@
+---
+title: CLI
+description: Write the audit table for Drizzle or the model for Prisma.
+icon: Terminal
+---
+
+The `opentrail` package comes with a CLI.
+
+<Run command="opentrail generate --adapter drizzle --provider pg" />
+
+For Drizzle it writes the `audit_event` table to `./audit-schema.ts`. Then run `drizzle-kit generate` as usual.
+
+For Prisma (`--adapter prisma`) it writes an `AuditEvent` model to `./audit-model.prisma`. Copy it into your `schema.prisma`, or keep the file beside it if your schema is a folder, and run `prisma migrate dev`.
+
+| Flag             | Default                                       | Meaning                              |
+| ---------------- | --------------------------------------------- | ------------------------------------ |
+| `--adapter`      | `drizzle`                                     | `drizzle` or `prisma`                |
+| `--provider`     |                                               | `pg`, `mysql` or `sqlite`. Required  |
+| `--table`        | `audit_event`                                 | Table name                           |
+| `--model`        | from the table name                           | Prisma model name                    |
+| `--output`, `-o` | `./audit-schema.ts` or `./audit-model.prisma` | File to write, or `-` for stdout     |
+| `--force`        |                                               | Overwrite an existing file           |

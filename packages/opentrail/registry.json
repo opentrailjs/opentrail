@@ -1,0 +1,20 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry.json",
+  "name": "opentrail",
+  "homepage": "https://github.com/opentrailjs/opentrail",
+  "items": [
+    {
+      "name": "activity-feed",
+      "type": "registry:component",
+      "title": "Activity feed",
+      "description": "A recent activity feed for Opentrail audit logs, styled with Tailwind.",
+      "dependencies": ["opentrail"],
+      "files": [
+        {
+          "path": "registry/activity-feed.tsx",
+          "type": "registry:component"
+        }
+      ]
+    }
+  ]
+}

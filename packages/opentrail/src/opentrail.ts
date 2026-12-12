@@ -1,0 +1,372 @@
+import { type ActionMap, isValidActionName } from "./actions";
+import { createContextStore } from "./context";
+import { decodeCursor, encodeCursor } from "./cursor";
+import { OpentrailError } from "./errors";
+import { type Authorize, createHandler, normalizeBasePath } from "./handler";
+import { generateId, isEventId } from "./id";
+import type { Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
+import { createRedactor, type RedactOptions } from "./redact";
+import { truncateIp } from "./request";
+import { fromStoredEvent, toStoredEvent } from "./stored";
+import type {
+  Actor,
+  ActorType,
+  AuditEvent,
+  Changes,
+  EventContext,
+  NormalizedQuery,
+  OpentrailAdapter,
+  Outcome,
+  RequestContext,
+  StoredEvent,
+  Target,
+} from "./types";
+
+export interface OpentrailOptions {
+  /** Where events are stored, e.g. `drizzleAdapter(db)` or `memoryAdapter()`. */
+  database: OpentrailAdapter;
+  /** Declared actions, from `defineActions`. */
+  actions?: ActionMap;
+  /** Reject actions that are not declared. Default `false`. */
+  strictActions?: boolean;
+  /** Keys to redact, added to the default list. Redaction always runs. */
+  redact?: RedactOptions;
+  /** How to keep IP addresses: as given, with the last part dropped, or not at all. Default `"full"`. */
+  ip?: "full" | "truncate" | "off";
+  /** What a failed write does outside a transaction. Default `"warn"`. */
+  onError?: "warn" | "throw";
+  plugins?: readonly OpentrailPlugin[];
+  /** Where warnings go. Default `console`. */
+  logger?: Logger;
+  /**
+   * Decides who may read events through `audit.handler`. Without it, every
+   * request to the handler gets 403.
+   */
+  authorize?: Authorize;
+  /** Where `audit.handler` is mounted. Default `"/api/audit"`. */
+  basePath?: string;
+}
+
+type ActionsOf<O> = O extends { actions: infer A extends ActionMap } ? A : Record<never, never>;
+type StrictOf<O> = O extends { strictActions: true } ? true : false;
+
+/** Declared action names, plus any `resource.verb` string unless `strictActions` is on. */
+export type ActionName<O> = (keyof ActionsOf<O> & string) | (StrictOf<O> extends true ? never : string & {});
+
+type TargetFor<O, A extends string> = A extends keyof ActionsOf<O>
+  ? ActionsOf<O>[A] extends { target: infer T extends string }
+    ? { target: Target<T> }
+    : { target?: Target }
+  : { target?: Target };
+
+/** What `audit.log()` takes. Fields left out come from the current context. */
+export type LogInput<O, A extends string> = {
+  action: A;
+  outcome?: Outcome;
+  /** Defaults to the context actor, then to `{ type: "system", id: "system" }`. */
+  actor?: Actor;
+  changes?: Changes;
+  context?: EventContext;
+  organizationId?: string;
+  metadata?: Record<string, unknown>;
+} & TargetFor<O, A>;
+
+type AnyLogInput<O> =
+  | { [K in keyof ActionsOf<O> & string]: LogInput<O, K> }[keyof ActionsOf<O> & string]
+  | (StrictOf<O> extends true ? never : LogInput<O, string & {}>);
+
+export interface QueryInput<A extends string = string> {
+  target?: { type: string; id: string };
+  actor?: { id: string; type?: ActorType };
+  action?: A | A[];
+  organizationId?: string;
+  /** Inclusive. */
+  from?: Date;
+  /** Exclusive. */
+  to?: Date;
+  /** 1 to 100. Default 50. */
+  limit?: number;
+  cursor?: string;
+}
+
+export interface QueryResult<A extends string = string> {
+  /** Newest first. */
+  events: AuditEvent<A>[];
+  /** Pass back as `cursor` for the next page. */
+  nextCursor?: string;
+}
+
+export interface WriteOptions {
+  /** The caller's transaction. The event commits or rolls back with the change, and a failed write throws. */
+  tx?: unknown;
+}
+
+export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
+  /** Records one event. Returns the stored event, or `null` if a plugin dropped it or the write failed with `onError: "warn"`. */
+  log<A extends ActionName<O>>(event: LogInput<O, A>, opts?: WriteOptions): Promise<AuditEvent<A> | null>;
+  /** Records several events in one insert. */
+  logMany(events: AnyLogInput<O>[], opts?: WriteOptions): Promise<AuditEvent<ActionName<O>>[]>;
+  /** Returns events newest first with a `nextCursor`. */
+  query(q?: QueryInput<ActionName<O>>): Promise<QueryResult<ActionName<O>>>;
+  /** Returns one event, or `null`. */
+  get(id: string): Promise<AuditEvent<ActionName<O>> | null>;
+  /** Runs `fn` with actor, IP and request id set for every event inside it. */
+  withContext<T>(ctx: RequestContext, fn: () => T): T;
+  /** Reads the current context. */
+  context(): RequestContext | undefined;
+  /**
+   * A standard `Request` to `Response` handler for the feed endpoints:
+   * `GET {basePath}/feed` and `GET {basePath}/events/:id`, plus plugin endpoints.
+   * Every request passes `authorize` first; without it, every request gets 403.
+   */
+  handler(request: Request): Promise<Response>;
+  readonly options: O;
+  /** Types only: `typeof audit.$Infer.Event`. */
+  readonly $Infer: { Event: AuditEvent<ActionName<O>>; Action: ActionName<O> };
+}
+
+const SYSTEM_ACTOR: Actor = { type: "system", id: "system" };
+const ACTOR_TYPES: readonly ActorType[] = ["user", "system", "api_key", "agent"];
+const MAX_LIMIT = 100;
+const DEFAULT_LIMIT = 50;
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === "string" && v.length > 0;
+}
+
+function validate(event: AuditEvent, options: OpentrailOptions): void {
+  const fail = (msg: string) => {
+    throw new OpentrailError("VALIDATION", msg);
+  };
+  if (!isEventId(event.id)) fail("Event id must be a UUIDv7.");
+  if (!(event.occurredAt instanceof Date) || Number.isNaN(event.occurredAt.getTime())) fail("Invalid occurredAt.");
+  if (typeof event.action !== "string" || !isValidActionName(event.action)) {
+    fail(`Invalid action "${String(event.action)}". Use resource.verb in lower case, e.g. "invoice.updated".`);
+  }
+  if (options.strictActions && !Object.hasOwn(options.actions ?? {}, event.action)) {
+    fail(`Action "${event.action}" is not declared, and strictActions is on.`);
+  }
+  if (event.outcome !== "success" && event.outcome !== "failure") fail('outcome must be "success" or "failure".');
+  if (!event.actor || !ACTOR_TYPES.includes(event.actor.type))
+    fail(`actor.type must be one of ${ACTOR_TYPES.join(", ")}.`);
+  if (!isNonEmptyString(event.actor.id)) fail("actor.id must be a non-empty string.");
+  if (event.target !== undefined) {
+    if (!isNonEmptyString(event.target.type) || !isNonEmptyString(event.target.id)) {
+      fail("target needs a non-empty type and id.");
+    }
+    const declared = options.actions?.[event.action]?.target;
+    if (declared !== undefined && event.target.type !== declared) {
+      fail(`Action "${event.action}" expects target type "${declared}", got "${event.target.type}".`);
+    }
+  }
+  if (event.organizationId !== undefined && !isNonEmptyString(event.organizationId)) {
+    fail("organizationId must be a non-empty string.");
+  }
+}
+
+function withoutUndefined<T extends object>(obj: T): T | undefined {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) if (v !== undefined) out[k] = v;
+  return Object.keys(out).length > 0 ? (out as T) : undefined;
+}
+
+/**
+ * Creates the audit instance. Make one, export it, and import it wherever
+ * events happen.
+ *
+ * ```ts
+ * export const audit = opentrail({ database: memoryAdapter() });
+ * await audit.log({ action: "invoice.updated", target: { type: "invoice", id: "inv_1" } });
+ * ```
+ */
+export function opentrail<const O extends OpentrailOptions>(options: O): Opentrail<O> {
+  const adapter = options.database;
+  const plugins = options.plugins ?? [];
+  const logger: Logger = options.logger ?? console;
+  const store = createContextStore();
+  const redactor = createRedactor(options.redact);
+  const ipMode = options.ip ?? "full";
+
+  const pluginCtx: OpentrailContext = { options, adapter, context: () => store.get(), logger };
+
+  let initPromise: Promise<void> | undefined;
+  function ensureInit(): Promise<void> {
+    if (!initPromise) {
+      initPromise = (async () => {
+        for (const p of plugins) await p.init?.(pluginCtx);
+      })().catch((cause) => {
+        initPromise = undefined;
+        throw new OpentrailError("PLUGIN", "A plugin failed to start.", { cause });
+      });
+    }
+    return initPromise;
+  }
+
+  function buildEvent(input: LogInput<O, string>): AuditEvent {
+    const ctx = store.get();
+    const { id, ms } = generateId();
+    let ip = input.context?.ip ?? ctx?.ip;
+    if (ip !== undefined && ipMode === "truncate") ip = truncateIp(ip);
+    if (ipMode === "off") ip = undefined;
+    const context = withoutUndefined<EventContext>({
+      ip,
+      userAgent: input.context?.userAgent ?? ctx?.userAgent,
+      requestId: input.context?.requestId ?? ctx?.requestId,
+      source: input.context?.source ?? ctx?.source,
+    });
+    const event: AuditEvent = {
+      id,
+      occurredAt: new Date(ms),
+      action: input.action,
+      outcome: input.outcome ?? "success",
+      actor: { ...(input.actor ?? ctx?.actor ?? SYSTEM_ACTOR) },
+      schemaVersion: 1,
+    };
+    if (input.target) event.target = { ...input.target };
+    if (input.changes) event.changes = input.changes;
+    if (context) event.context = context;
+    const organizationId = input.organizationId ?? ctx?.organizationId;
+    if (organizationId !== undefined) event.organizationId = organizationId;
+    if (input.metadata) event.metadata = input.metadata;
+    return event;
+  }
+
+  /** Before hooks in order, then redaction (always last), then validation. */
+  async function prepare(input: LogInput<O, string>): Promise<StoredEvent | null> {
+    let event: AuditEvent | null = buildEvent(input);
+    for (const p of plugins) {
+      if (!p.hooks?.before || event === null) continue;
+      try {
+        event = await p.hooks.before(event, pluginCtx);
+      } catch (cause) {
+        throw new OpentrailError("PLUGIN", `Plugin "${p.id}" failed in its before hook.`, { cause });
+      }
+    }
+    if (event === null) return null;
+    const table = event.target?.type;
+    if (event.changes) event.changes = await redactor.redactChanges(event.changes, table);
+    if (event.metadata) event.metadata = await redactor.redactValue(event.metadata, table);
+    validate(event, options);
+    return toStoredEvent(event);
+  }
+
+  async function runAfter(stored: StoredEvent[]): Promise<void> {
+    if (stored.length === 0) return;
+    for (const p of plugins) {
+      if (!p.hooks?.after) continue;
+      try {
+        await p.hooks.after(stored, pluginCtx);
+      } catch (error) {
+        logger.warn(`[opentrail] Plugin "${p.id}" failed in its after hook.`, error);
+      }
+    }
+  }
+
+  function handleError(error: unknown, opts: WriteOptions | undefined): void {
+    const err =
+      error instanceof OpentrailError
+        ? error
+        : new OpentrailError("WRITE_FAILED", "Failed to write audit event.", { cause: error });
+    if (opts?.tx !== undefined || options.onError === "throw") throw err;
+    logger.warn(err.message, err.cause ?? "");
+  }
+
+  async function write(inputs: LogInput<O, string>[], opts: WriteOptions | undefined): Promise<StoredEvent[]> {
+    await ensureInit();
+    const stored: StoredEvent[] = [];
+    for (const input of inputs) {
+      const s = await prepare(input);
+      if (s) stored.push(s);
+    }
+    if (stored.length === 0) return [];
+    try {
+      await adapter.insert(stored, opts?.tx !== undefined ? { tx: opts.tx } : undefined);
+    } catch (cause) {
+      throw new OpentrailError("WRITE_FAILED", "Failed to write audit event.", { cause });
+    }
+    await runAfter(stored);
+    return stored;
+  }
+
+  function normalizeQuery(q: QueryInput<string>): NormalizedQuery {
+    const bad = (msg: string): never => {
+      throw new OpentrailError("INVALID_QUERY", msg);
+    };
+    const limit = q.limit ?? DEFAULT_LIMIT;
+    if (!Number.isInteger(limit) || limit < 1) bad("limit must be a whole number of at least 1.");
+    const out: NormalizedQuery = { limit: Math.min(limit, MAX_LIMIT) };
+    if (q.target) {
+      if (!isNonEmptyString(q.target.type) || !isNonEmptyString(q.target.id)) bad("target needs a type and an id.");
+      out.targetType = q.target.type;
+      out.targetId = q.target.id;
+    }
+    if (q.actor) {
+      if (!isNonEmptyString(q.actor.id)) bad("actor needs an id.");
+      out.actorId = q.actor.id;
+      if (q.actor.type !== undefined) out.actorType = q.actor.type;
+    }
+    if (q.action !== undefined) {
+      const actions = Array.isArray(q.action) ? q.action : [q.action];
+      if (actions.length === 0) bad("action list is empty.");
+      out.actions = actions;
+    }
+    if (q.organizationId !== undefined) out.organizationId = q.organizationId;
+    for (const key of ["from", "to"] as const) {
+      const d = q[key];
+      if (d === undefined) continue;
+      if (!(d instanceof Date) || Number.isNaN(d.getTime())) bad(`${key} must be a valid Date.`);
+      out[key] = d;
+    }
+    if (q.cursor !== undefined) out.cursor = decodeCursor(q.cursor);
+    return out;
+  }
+
+  const handler = createHandler({
+    basePath: normalizeBasePath(options.basePath),
+    authorize: options.authorize,
+    actions: options.actions,
+    plugins,
+    pluginCtx,
+    logger,
+    query: async (q) => audit.query(q as QueryInput<ActionName<O>>),
+    get: async (id) => audit.get(id),
+  });
+
+  const audit: Opentrail<O> = {
+    async log(event, opts) {
+      try {
+        const [stored] = await write([event as LogInput<O, string>], opts);
+        return stored ? (fromStoredEvent(stored) as AuditEvent<never>) : null;
+      } catch (error) {
+        handleError(error, opts);
+        return null;
+      }
+    },
+    async logMany(events, opts) {
+      try {
+        const stored = await write(events as LogInput<O, string>[], opts);
+        return stored.map((s) => fromStoredEvent<ActionName<O>>(s));
+      } catch (error) {
+        handleError(error, opts);
+        return [];
+      }
+    },
+    async query(q = {}) {
+      const result = await adapter.query(normalizeQuery(q as QueryInput<string>));
+      const out: QueryResult<ActionName<O>> = { events: result.events.map((e) => fromStoredEvent<ActionName<O>>(e)) };
+      if (result.nextCursor) out.nextCursor = encodeCursor(result.nextCursor);
+      return out;
+    },
+    async get(id) {
+      if (!isEventId(id)) return null;
+      const row = await adapter.get(id);
+      return row ? fromStoredEvent<ActionName<O>>(row) : null;
+    },
+    withContext: (ctx, fn) => store.run(ctx, fn),
+    context: () => store.get(),
+    handler,
+    options,
+    $Infer: {} as Opentrail<O>["$Infer"],
+  };
+  return audit;
+}

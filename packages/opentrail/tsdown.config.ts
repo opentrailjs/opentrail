@@ -1,0 +1,48 @@
+import { defineConfig } from "tsdown";
+
+// Optional peer libraries stay outside the bundle, so an app only installs the
+// ones it uses.
+const peers = [/^node:/, /^drizzle-orm/, /^@prisma\//, /^better-auth/, "react", /^react\//, "vitest"];
+
+export default defineConfig([
+  {
+    // Every server entry is built together, so they share one copy of the core
+    // (one OpentrailError class, one id generator) through common chunks.
+    entry: {
+      index: "src/index.ts",
+      drizzle: "src/drizzle/index.ts",
+      prisma: "src/prisma/index.ts",
+      "better-auth": "src/better-auth/index.ts",
+      hono: "src/hono.ts",
+      next: "src/next.ts",
+      "test-utils": "src/test-utils/index.ts",
+    },
+    format: ["esm", "cjs"],
+    dts: true,
+    sourcemap: true,
+    clean: false,
+    platform: "neutral",
+    external: peers,
+  },
+  {
+    // The React entry imports only types from the core and must start with
+    // "use client" for Next.js, so it is built on its own.
+    entry: { react: "src/react/index.ts" },
+    format: ["esm", "cjs"],
+    dts: true,
+    sourcemap: true,
+    clean: false,
+    platform: "neutral",
+    external: peers,
+    banner: { js: '"use client";' },
+  },
+  {
+    entry: { cli: "src/cli/index.ts" },
+    format: ["esm"],
+    dts: false,
+    sourcemap: true,
+    clean: false,
+    platform: "node",
+    external: peers,
+  },
+]);

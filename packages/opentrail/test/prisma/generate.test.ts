@@ -1,0 +1,69 @@
+import { describe, expect, it } from "vitest";
+import { generatePrismaModel, modelNameFor } from "../../src/prisma/generate";
+import { readModelKeys } from "../../src/prisma/schema";
+
+// The generated model is also the one the adapter tests run against: test/setup/prepare.ts
+// puts it in each test schema and creates the tables from it with `prisma migrate diff`.
+describe("generatePrismaModel", () => {
+  it("names the model after the table", () => {
+    expect(modelNameFor("audit_event")).toBe("AuditEvent");
+    expect(modelNameFor("team_audit_log")).toBe("TeamAuditLog");
+    const source = generatePrismaModel({ provider: "pg", tableName: "audit_log" });
+    expect(source).toContain("model AuditLog {");
+    expect(source).toContain('@@map("audit_log")');
+    expect(source).toContain('@@index([organizationId, occurredAt(sort: Desc)], map: "audit_log_organization_idx")');
+  });
+
+  it("uses each database's column types", () => {
+    expect(generatePrismaModel({ provider: "pg" })).toContain("@db.Timestamptz(3)");
+    expect(generatePrismaModel({ provider: "mysql" })).toContain("@db.VarChar(36)");
+    expect(generatePrismaModel({ provider: "sqlite" })).not.toContain("@db.");
+  });
+
+  it("refuses unsafe names", () => {
+    expect(() => generatePrismaModel({ provider: "pg", tableName: "a-b" })).toThrow(/table name/);
+    expect(() => generatePrismaModel({ provider: "pg", modelName: "1x" })).toThrow(/model name/);
+    // @ts-expect-error an unknown provider
+    expect(() => generatePrismaModel({ provider: "oracle" })).toThrow(/provider/);
+  });
+});
+
+describe("readModelKeys", () => {
+  const schema = `
+// model Fake { id String @id }
+model Invoice {
+  id     String @id @default(cuid()) // the key
+  number String @unique
+  @@map("invoices")
+}
+model LineItem {
+  invoiceId String
+  lineNo    Int
+  @@id(fields: [invoiceId, lineNo])
+}
+model Customer {
+  email String @unique
+  name  String @default("a // b")
+}
+model Pair {
+  a Int
+  b Int
+  @@unique([a, b])
+}
+model Loose {
+  a Int
+}
+`;
+
+  it("finds the primary key, then unique fields", () => {
+    expect(readModelKeys(schema, "Invoice")).toEqual({ id: ["id"], table: "invoices" });
+    expect(readModelKeys(schema, "LineItem")).toEqual({ id: ["invoiceId", "lineNo"], table: "LineItem" });
+    expect(readModelKeys(schema, "Customer")).toEqual({ id: ["email"], table: "Customer" });
+    expect(readModelKeys(schema, "Pair")).toEqual({ id: ["a", "b"], table: "Pair" });
+    expect(readModelKeys(schema, "Loose")).toEqual({ id: [], table: "Loose" });
+  });
+
+  it("ignores models in comments and missing models", () => {
+    expect(readModelKeys(schema, "Fake")).toBeUndefined();
+  });
+});

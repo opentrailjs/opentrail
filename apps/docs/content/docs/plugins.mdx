@@ -1,0 +1,39 @@
+---
+title: Plugins
+description: Change, enrich or drop events before they are written, and react after.
+icon: Plug
+---
+
+For the Better Auth plugin, see [Better Auth](/docs/better-auth).
+
+## Writing a plugin
+
+A plugin is a plain object with an `id` and optional hooks. Plugins run in the order they are listed.
+
+```ts
+import type { OpentrailPlugin } from "opentrail";
+
+export const region = (name: string): OpentrailPlugin => ({
+  id: "region",
+  hooks: {
+    // Change, enrich or drop an event before it is written. Return null to drop it.
+    before: (event) => ({ ...event, metadata: { ...event.metadata, region: name } }),
+    // React after the write, for example to forward events. Errors here are logged, never thrown.
+    after: async (events) => {
+      await forward(events);
+    },
+  },
+});
+
+opentrail({ database, plugins: [region("eu-west")] });
+```
+
+| Field          | What it does                                                                    |
+| -------------- | ------------------------------------------------------------------------------- |
+| `init(ctx)`    | Runs once, before the first event is written                                    |
+| `hooks.before` | Runs before the write, in list order. Return a changed event, or `null` to drop |
+| `hooks.after`  | Runs after the write with the stored events                                     |
+| `endpoints`    | Extra routes served by `audit.handler`. Each one passes `authorize` first       |
+| `schema`       | Extra columns, added to the table by the CLI                                    |
+
+Redaction runs after every `before` hook, so a plugin can't put a secret back into an event.

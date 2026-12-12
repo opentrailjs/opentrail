@@ -1,0 +1,33 @@
+---
+title: Other databases
+description: The memory adapter for tests, and how to write an adapter for another database.
+icon: Puzzle
+---
+
+Opentrail ships adapters for [Drizzle](/docs/drizzle) and [Prisma](/docs/prisma). For anything else, an adapter is short to write.
+
+## The memory adapter
+
+`memoryAdapter()` from `opentrail` keeps events in memory. Use it in tests and scripts.
+
+```ts
+import { memoryAdapter, opentrail } from "opentrail";
+
+const audit = opentrail({ database: memoryAdapter(), actions });
+```
+
+## Writing an adapter
+
+An adapter has three methods: `insert`, `query` and `get`. `createAdapter` handles table names, JSON and dates for databases without those types, and cursor paging, so most adapters are short.
+
+Prove yours with the shared suite, which every built-in adapter passes:
+
+```ts title="my-adapter.test.ts"
+import { runAdapterTests } from "opentrail/test-utils";
+
+runAdapterTests(() => myAdapter(db), { reset: () => db.exec("delete from audit_event") });
+```
+
+`opentrail/test-utils` needs `vitest` in your dev dependencies.
+
+Kysely and MongoDB adapters are on the [roadmap](/docs/roadmap).

@@ -1,0 +1,388 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { type AuditEvent, defineActions, opentrail } from "../../src/index";
+import { opentrailExtension, prismaAdapter } from "../../src/prisma/index";
+import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
+
+// biome-ignore lint/suspicious/noExplicitAny: the tests run the same code against three generated clients.
+type Any = any;
+
+for (const target of testDatabases) {
+  describe(`opentrailExtension on ${target.name}`, () => {
+    const provider = target.provider;
+    let tdb: TestDatabase;
+    let raw: Any;
+    const warn = vi.fn();
+
+    const makeAudit = (options: Record<string, unknown> = {}) =>
+      opentrail({ database: prismaAdapter(raw), logger: { warn }, ...options });
+    let audit: ReturnType<typeof makeAudit>;
+    let db: Any;
+
+    const all = async (): Promise<AuditEvent[]> => (await audit.query({ limit: 100 })).events.reverse();
+    const extend = (a: typeof audit, options: Parameters<typeof opentrailExtension>[1]) =>
+      raw.$extends(opentrailExtension(a, options));
+
+    beforeAll(async () => {
+      tdb = await openDatabase(target);
+      raw = tdb.prisma;
+    });
+    afterAll(() => tdb.close());
+
+    beforeEach(async () => {
+      await tdb.truncate();
+      warn.mockClear();
+      audit = makeAudit();
+      db = extend(audit, {
+        models: {
+          Invoice: { ignore: ["updatedAt"], name: (row) => row.number as string },
+          product: true,
+          LineItem: true,
+          Customer: true,
+        },
+      });
+    });
+
+    const newInvoice = (over: Record<string, unknown> = {}) => ({
+      number: "INV-001",
+      customer: "Abebe",
+      amount: 100,
+      ...over,
+    });
+
+    it("records a created row with its values, id and name", async () => {
+      const created = await db.invoice.create({ data: newInvoice({ notes: { lines: [1, 2] }, price: "12.50" }) });
+      const [event] = await all();
+      expect(event?.action).toBe("invoice.created");
+      expect(event?.actor).toEqual({ type: "system", id: "system" });
+      expect(event?.target).toEqual({ type: "invoice", id: created.id, name: "INV-001" });
+      expect(event?.changes).toEqual({
+        id: { before: null, after: created.id },
+        number: { before: null, after: "INV-001" },
+        customer: { before: null, after: "Abebe" },
+        amount: { before: null, after: 100 },
+        status: { before: null, after: "draft" },
+        notes: { before: null, after: { lines: [1, 2] } },
+        price: { before: null, after: "12.5" },
+      });
+    });
+
+    it("records an update with only the fields that changed", async () => {
+      await raw.invoice.create({ data: { id: "inv_a", ...newInvoice() } });
+      await db.invoice.update({ where: { id: "inv_a" }, data: { amount: 120, status: "sent" } });
+      const [event] = await all();
+      expect(event?.action).toBe("invoice.updated");
+      expect(event?.target).toEqual({ type: "invoice", id: "inv_a", name: "INV-001" });
+      expect(event?.changes).toEqual({
+        amount: { before: 100, after: 120 },
+        status: { before: "draft", after: "sent" },
+      });
+    });
+
+    it("records nothing when an update changes nothing, or only ignored fields", async () => {
+      await raw.invoice.create({ data: { id: "inv_a", ...newInvoice() } });
+      await db.invoice.update({ where: { id: "inv_a" }, data: { amount: 100 } });
+      await db.invoice.update({ where: { id: "inv_a" }, data: { updatedAt: new Date(Date.now() + 5000) } });
+      await db.invoice.updateMany({ where: { id: "missing" }, data: { amount: 5 } });
+      expect(await all()).toEqual([]);
+    });
+
+    it("lets Prisma's own error through when the row to update is missing", async () => {
+      await expect(db.invoice.update({ where: { id: "missing" }, data: { amount: 1 } })).rejects.toThrow();
+      expect(await all()).toEqual([]);
+    });
+
+    it("records a delete with the values the row had", async () => {
+      await raw.invoice.create({ data: { id: "inv_a", ...newInvoice() } });
+      await db.invoice.delete({ where: { id: "inv_a" } });
+      const [event] = await all();
+      expect(event?.action).toBe("invoice.deleted");
+      expect(event?.changes?.amount).toEqual({ before: 100, after: null });
+      expect(event?.changes?.updatedAt).toBeUndefined();
+      expect(await raw.invoice.findMany()).toEqual([]);
+    });
+
+    it("records one event per row for a bulk update and delete", async () => {
+      await raw.invoice.createMany({
+        data: [
+          { id: "inv_a", ...newInvoice() },
+          { id: "inv_b", ...newInvoice({ number: "INV-002" }) },
+          { id: "inv_c", ...newInvoice({ number: "INV-003", customer: "Sara" }) },
+        ],
+      });
+      const result = await db.invoice.updateMany({ where: { customer: "Abebe" }, data: { status: "void" } });
+      expect(result).toEqual({ count: 2 });
+      await db.invoice.deleteMany({ where: { id: { in: ["inv_a", "inv_c"] } } });
+      const found = await all();
+      expect(found.map((e) => `${e.action} ${e.target?.id}`).sort()).toEqual([
+        "invoice.deleted inv_a",
+        "invoice.deleted inv_c",
+        "invoice.updated inv_a",
+        "invoice.updated inv_b",
+      ]);
+    });
+
+    it("records one summary event above maxRows", async () => {
+      db = extend(audit, { models: { Invoice: true }, maxRows: 2 });
+      await raw.invoice.createMany({
+        data: [
+          { id: "inv_a", ...newInvoice() },
+          { id: "inv_b", ...newInvoice() },
+          { id: "inv_c", ...newInvoice() },
+        ],
+      });
+      await db.invoice.updateMany({ where: { customer: "Abebe" }, data: { status: "void" } });
+      const [event, ...rest] = await all();
+      expect(rest).toEqual([]);
+      expect(event?.action).toBe("invoice.updated");
+      expect(event?.target).toBeUndefined();
+      expect(event?.changes).toBeUndefined();
+      expect(event?.metadata).toMatchObject({ summary: true, table: "invoices", model: "Invoice", rows: 3 });
+      expect(String(event?.metadata?.filter)).toContain("customer");
+      expect(String(event?.metadata?.filter)).not.toContain("Abebe");
+    });
+
+    it("records a summary for createMany above maxRows", async () => {
+      db = extend(audit, { models: { Invoice: true }, maxRows: 1 });
+      await db.invoice.createMany({ data: [newInvoice({ id: "inv_a" }), newInvoice({ id: "inv_b" })] });
+      const [event, ...rest] = await all();
+      expect(rest).toEqual([]);
+      expect(event?.metadata).toMatchObject({ summary: true, rows: 2, reason: "more than 1 rows" });
+    });
+
+    it("redacts secret fields", async () => {
+      await db.invoice.create({ data: newInvoice({ apiToken: "tok_live_123" }) });
+      const [event] = await all();
+      expect(event?.changes?.apiToken).toEqual({ before: "[REDACTED]", after: "[REDACTED]" });
+    });
+
+    it("takes the actor and organization from the request context", async () => {
+      await audit.withContext(
+        { actor: { type: "user", id: "user_1", name: "Abebe" }, organizationId: "org_1" },
+        async () => {
+          await db.invoice.create({ data: newInvoice() });
+        },
+      );
+      const [event] = await all();
+      expect(event?.actor).toEqual({ type: "user", id: "user_1", name: "Abebe" });
+      expect(event?.organizationId).toBe("org_1");
+    });
+
+    it("leaves models that are not listed alone", async () => {
+      await db.note.create({ data: { body: "hello" } });
+      await db.note.updateMany({ data: { body: "bye" } });
+      await db.note.deleteMany();
+      expect(await all()).toEqual([]);
+    });
+
+    it("records rows of a model with a composite primary key", async () => {
+      await db.lineItem.createMany({
+        data: [
+          { invoiceId: "inv_a", lineNo: 1, qty: 1 },
+          { invoiceId: "inv_a", lineNo: 2, qty: 1 },
+        ],
+      });
+      await db.lineItem.update({ where: { invoiceId_lineNo: { invoiceId: "inv_a", lineNo: 2 } }, data: { qty: 3 } });
+      const found = await all();
+      expect(found.map((e) => `${e.action} ${e.target?.id}`).sort()).toEqual([
+        "line_item.created inv_a:1",
+        "line_item.created inv_a:2",
+        "line_item.updated inv_a:2",
+      ]);
+    });
+
+    it("tells rows apart by a unique field when the model has no @id", async () => {
+      await db.customer.create({ data: { email: "a@example.com", name: "Abebe" } });
+      await db.customer.update({ where: { email: "a@example.com" }, data: { email: "b@example.com" } });
+      const [created, updated] = await all();
+      expect(created?.target?.id).toBe("a@example.com");
+      expect(updated?.target?.id).toBe("b@example.com");
+      expect(updated?.changes).toEqual({ email: { before: "a@example.com", after: "b@example.com" } });
+    });
+
+    it("gives the caller the same result as without Opentrail, select and omit included", async () => {
+      const created = await db.invoice.create({ data: newInvoice(), select: { number: true } });
+      expect(created).toEqual({ number: "INV-001" });
+      const omitted = await db.invoice.update({
+        where: { number: undefined, id: (await raw.invoice.findFirst()).id },
+        data: { amount: 7 },
+        omit: { id: true, notes: true },
+      });
+      expect(omitted.id).toBeUndefined();
+      expect(omitted.amount).toBe(7);
+      const counted = await db.invoice.deleteMany({ where: { amount: 7 } });
+      expect(counted).toEqual({ count: 1 });
+      expect((await all()).map((e) => e.action)).toEqual(["invoice.created", "invoice.updated", "invoice.deleted"]);
+    });
+
+    it("records auto-increment rows", async () => {
+      const pen = await db.product.create({ data: { name: "Pen", price: 10 } });
+      await db.product.createMany({ data: [{ name: "Ink", price: 5 }] });
+      const [first, second] = await all();
+      expect(first?.action).toBe("product.created");
+      expect(first?.target?.id).toBe(String(pen.id));
+      expect(second?.metadata).toMatchObject({ summary: true, rows: 1, reason: "inserted rows not identified" });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("createManyAndReturn"));
+    });
+
+    it.runIf(provider !== "mysql")("records each row of createManyAndReturn and updateManyAndReturn", async () => {
+      const rows = await db.product.createManyAndReturn({
+        data: [
+          { name: "Pen", price: 10 },
+          { name: "Ink", price: 5 },
+        ],
+        select: { name: true },
+      });
+      expect(rows.map((r: Any) => r.name).sort()).toEqual(["Ink", "Pen"]);
+      expect(Object.keys(rows[0])).toEqual(["name"]);
+      await db.product.updateManyAndReturn({ where: { name: "Pen" }, data: { price: 12 } });
+      const found = await all();
+      expect(found.map((e) => e.action)).toEqual(["product.created", "product.created", "product.updated"]);
+      expect(found[2]?.changes).toEqual({ price: { before: 10, after: 12 } });
+    });
+
+    it("records an upsert as a create or an update", async () => {
+      const upsert = (amount: number) =>
+        db.invoice.upsert({
+          where: { id: "inv_a" },
+          create: { id: "inv_a", ...newInvoice({ amount }) },
+          update: { amount },
+        });
+      await upsert(100);
+      await upsert(150);
+      await upsert(150);
+      const found = await all();
+      expect(found.map((e) => e.action)).toEqual(["invoice.created", "invoice.updated"]);
+      expect(found[1]?.changes).toEqual({ amount: { before: 100, after: 150 } });
+    });
+
+    // Prisma has no skipDuplicates on SQLite.
+    it.runIf(provider !== "sqlite")("skips rows that createMany skipped as duplicates", async () => {
+      await raw.invoice.create({ data: { id: "inv_a", ...newInvoice() } });
+      await db.invoice.createMany({
+        data: [newInvoice({ id: "inv_a" }), newInvoice({ id: "inv_b" })],
+        skipDuplicates: true,
+      });
+      expect((await all()).map((e) => `${e.action} ${e.target?.id}`)).toEqual(["invoice.created inv_b"]);
+    });
+
+    describe("transactions", () => {
+      it("commits the change and its event together", async () => {
+        await db.$transaction(async (tx: Any) => {
+          await tx.invoice.create({ data: { id: "inv_a", ...newInvoice() } });
+          await tx.invoice.update({ where: { id: "inv_a" }, data: { amount: 300 } });
+        });
+        const found = await all();
+        expect(found.map((e) => e.action)).toEqual(["invoice.created", "invoice.updated"]);
+        expect(found[1]?.changes).toEqual({ amount: { before: 100, after: 300 } });
+      });
+
+      it("reads the old values inside the transaction", async () => {
+        await raw.invoice.create({ data: { id: "inv_a", ...newInvoice() } });
+        await db.$transaction(async (tx: Any) => {
+          // Only this transaction can see the first change, so the second read must happen inside it.
+          await tx.invoice.update({ where: { id: "inv_a" }, data: { amount: 200 } });
+          await tx.invoice.update({ where: { id: "inv_a" }, data: { amount: 300 } });
+        });
+        const found = await all();
+        expect(found.map((e) => e.changes?.amount)).toEqual([
+          { before: 100, after: 200 },
+          { before: 200, after: 300 },
+        ]);
+      });
+
+      it("rolls back the event with the change", async () => {
+        await db
+          .$transaction(async (tx: Any) => {
+            await tx.invoice.create({ data: { id: "inv_a", ...newInvoice() } });
+            throw new Error("roll back");
+          })
+          .catch(() => {});
+        expect(await raw.invoice.findMany()).toEqual([]);
+        expect(await all()).toEqual([]);
+      });
+
+      it("rolls back the change when its event can't be written", async () => {
+        const strict = makeAudit({
+          actions: defineActions({ "product.created": { target: "product" } }),
+          strictActions: true,
+        });
+        const strictDb = extend(strict, { models: { Invoice: true } });
+        await expect(
+          strictDb.$transaction(async (tx: Any) => {
+            await tx.invoice.create({ data: newInvoice() });
+          }),
+        ).rejects.toThrow(/not declared/);
+        expect(await raw.invoice.findMany()).toEqual([]);
+      });
+
+      it("captures writes in batch transactions, after they commit", async () => {
+        await raw.invoice.create({ data: { id: "inv_a", ...newInvoice() } });
+        await db.$transaction([
+          db.invoice.update({ where: { id: "inv_a" }, data: { amount: 110 } }),
+          db.invoice.create({ data: { id: "inv_b", ...newInvoice() } }),
+          db.note.create({ data: { body: "not captured" } }),
+        ]);
+        const found = await all();
+        expect(found.map((e) => `${e.action} ${e.target?.id}`).sort()).toEqual([
+          "invoice.created inv_b",
+          "invoice.updated inv_a",
+        ]);
+      });
+    });
+
+    it("warns instead of throwing when the event write fails outside a transaction", async () => {
+      const strict = makeAudit({ actions: defineActions({ "product.created": {} }), strictActions: true });
+      const strictDb = extend(strict, { models: { Invoice: true } });
+      await strictDb.invoice.create({ data: newInvoice() });
+      expect(await raw.invoice.findMany()).toHaveLength(1);
+      expect(warn).toHaveBeenCalled();
+    });
+
+    it("keeps working alongside the app's other extensions", async () => {
+      const withComputed = db.$extends({
+        result: { invoice: { label: { needs: { number: true }, compute: (i: Any) => `#${i.number}` } } },
+      });
+      const created = await withComputed.invoice.create({ data: newInvoice() });
+      expect(created.label).toBe("#INV-001");
+      await withComputed.$transaction(async (tx: Any) => {
+        await tx.invoice.update({ where: { id: created.id }, data: { amount: 101 } });
+      });
+      expect((await all()).map((e) => e.action)).toEqual(["invoice.created", "invoice.updated"]);
+    });
+  });
+}
+
+describe("opentrailExtension options", () => {
+  const target = testDatabases[0];
+  if (!target) throw new Error("No test database");
+  let tdb: TestDatabase;
+  beforeAll(async () => {
+    tdb = await openDatabase(target);
+  });
+  afterAll(() => tdb.close());
+
+  it("refuses bad options", () => {
+    const audit = opentrail({ database: prismaAdapter(tdb.prisma) });
+    expect(() => opentrailExtension(audit, { models: {} })).toThrow(/at least one model/);
+    expect(() => opentrailExtension(audit, { models: { Invoice: true }, maxRows: 0 })).toThrow(/maxRows/);
+    expect(() => tdb.prisma.$extends(opentrailExtension(audit, { models: { Missing: true } }))).toThrow(
+      /no model "Missing"/,
+    );
+    expect(() =>
+      tdb.prisma.$extends(opentrailExtension(audit, { models: { Invoice: { target: "Bad Name" } } })),
+    ).toThrow(/Invalid target/);
+  });
+
+  it("uses the target, id and name it is given", async () => {
+    const audit = opentrail({ database: prismaAdapter(tdb.prisma) });
+    const db = tdb.prisma.$extends(
+      opentrailExtension(audit, {
+        models: { Customer: { target: "client", id: ["email"], name: (r) => String(r.name) } },
+      }),
+    );
+    await db.customer.create({ data: { email: "x@example.com", name: "Sara" } });
+    const { events } = await audit.query({ limit: 10 });
+    expect(events[0]?.action).toBe("client.created");
+    expect(events[0]?.target).toEqual({ type: "client", id: "x@example.com", name: "Sara" });
+  });
+});

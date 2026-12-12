@@ -1,0 +1,17 @@
+import type { Actor, RequestContext } from "./types";
+
+/** The part of an audit instance the framework helpers need. */
+export interface ContextRunner {
+  withContext<T>(ctx: RequestContext, fn: () => T): T;
+}
+
+export type MaybePromise<T> = T | Promise<T>;
+
+export interface HelperOptions<In> {
+  /** Returns the signed-in actor for this request, if any. */
+  getActor?: (input: In) => MaybePromise<Actor | undefined | null>;
+  /** Returns the tenant for this request, if any. */
+  getOrganizationId?: (input: In) => MaybePromise<string | undefined | null>;
+  /** Tag for where events came from, e.g. `"api"` or `"web"`. */
+  source?: string;
+}

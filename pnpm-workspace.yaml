@@ -1,0 +1,10 @@
+packages:
+  - packages/*
+  - examples/*
+  - apps/*
+
+onlyBuiltDependencies:
+  - "@prisma/engines"
+  - better-sqlite3
+  - esbuild
+  - prisma

@@ -1,0 +1,65 @@
+---
+title: React
+description: A "recent activity" feed and record history for React.
+icon: Atom
+---
+
+`opentrail/react` reads from the [feed endpoint](/docs/feed). Works with React 18 and 19, and in Next.js client components.
+
+<Install packages="opentrail react" />
+
+Serve the feed first, with `authorize` set, as [The feed endpoint](/docs/feed) shows.
+
+## Render it
+
+```tsx
+"use client";
+import { ActivityFeed, createOpentrailClient } from "opentrail/react";
+import type { audit } from "@/lib/audit";
+
+const opentrailClient = createOpentrailClient<typeof audit>({ baseURL: "/api/audit" });
+
+// One record's history: "Abebe changed price from 100 to 120"
+<ActivityFeed client={opentrailClient} target={{ type: "invoice", id }} />
+
+// The whole organization: "Abebe changed price on invoice INV-1 from 100 to 120"
+<ActivityFeed client={opentrailClient} organizationId={org.id} limit={20} refreshInterval={30_000} />
+```
+
+The sentence comes from the `message` in `defineActions` when there is one (`"{actor} sent invoice {target}"`, also `{targetType}` and `{metadata.key}`), then built-in wording for the Better Auth events, then a sentence built from the action name. Hidden values read "hidden". To change the wording for one action:
+
+```tsx
+<ActivityFeed
+  client={opentrailClient}
+  messages={{
+    "invoice.sent": (event, { actor }) => (
+      <>
+        {actor} emailed <a href={`/invoices/${event.target?.id}`}>the invoice</a>
+      </>
+    ),
+  }}
+/>;
+```
+
+The markup is plain HTML with `data-opentrail` attributes (`item`, `message`, `actor`, `target`, `time`, `changes`) and `className` props, so you can style it with CSS or Tailwind. `ActivityItem` and `ChangeList` can be used on their own.
+
+## Your own design
+
+`useActivity` is the feed without markup:
+
+```tsx
+const { status, events, actions, error, hasMore, loadMore, refresh } = useActivity({
+  client: opentrailClient,
+  target: { type: "invoice", id },
+});
+
+events.map((event) => <Row key={event.id} text={formatEvent(event, { actions, showTarget: false })} />);
+```
+
+`describeEvent` returns the same sentence in pieces (actor, target, field, value) for styling each one.
+
+## shadcn/ui
+
+The styled feed is in the Opentrail registry. It copies into `components/activity-feed.tsx`, where you can change anything:
+
+<Run command="shadcn@latest add https://opentrailjs.github.io/opentrail/r/activity-feed.json" />

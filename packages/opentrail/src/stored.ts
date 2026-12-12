@@ -1,0 +1,59 @@
+import { OpentrailError } from "./errors";
+import type { AuditEvent, JsonObject, StoredEvent } from "./types";
+
+/** Makes a value JSON-safe the way a database would: Dates become ISO strings. */
+export function toJsonObject(value: Record<string, unknown> | undefined, field: string): JsonObject | null {
+  if (value === undefined) return null;
+  let text: string;
+  try {
+    text = JSON.stringify(value);
+  } catch (cause) {
+    throw new OpentrailError("VALIDATION", `Event field "${field}" can't be stored as JSON.`, { cause });
+  }
+  return JSON.parse(text) as JsonObject;
+}
+
+/** Flattens an event into the columns adapters store. */
+export function toStoredEvent(event: AuditEvent): StoredEvent {
+  return {
+    id: event.id,
+    occurredAt: event.occurredAt,
+    action: event.action,
+    outcome: event.outcome,
+    actorType: event.actor.type,
+    actorId: event.actor.id,
+    actorName: event.actor.name ?? null,
+    onBehalfOf: event.actor.onBehalfOf ?? null,
+    targetType: event.target?.type ?? null,
+    targetId: event.target?.id ?? null,
+    targetName: event.target?.name ?? null,
+    organizationId: event.organizationId ?? null,
+    changes: toJsonObject(event.changes, "changes"),
+    context: toJsonObject(event.context as Record<string, unknown> | undefined, "context"),
+    metadata: toJsonObject(event.metadata, "metadata"),
+    schemaVersion: event.schemaVersion,
+  };
+}
+
+/** Turns a stored row back into an event. */
+export function fromStoredEvent<A extends string = string>(row: StoredEvent): AuditEvent<A> {
+  const event: AuditEvent<A> = {
+    id: row.id,
+    occurredAt: row.occurredAt,
+    action: row.action as A,
+    outcome: row.outcome,
+    actor: { type: row.actorType, id: row.actorId },
+    schemaVersion: 1,
+  };
+  if (row.actorName !== null) event.actor.name = row.actorName;
+  if (row.onBehalfOf !== null) event.actor.onBehalfOf = row.onBehalfOf;
+  if (row.targetType !== null && row.targetId !== null) {
+    event.target = { type: row.targetType, id: row.targetId };
+    if (row.targetName !== null) event.target.name = row.targetName;
+  }
+  if (row.organizationId !== null) event.organizationId = row.organizationId;
+  if (row.changes !== null) event.changes = row.changes as AuditEvent["changes"];
+  if (row.context !== null) event.context = row.context as AuditEvent["context"];
+  if (row.metadata !== null) event.metadata = row.metadata;
+  return event;
+}

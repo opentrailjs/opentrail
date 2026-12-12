@@ -1,0 +1,392 @@
+import type { ActionMap } from "./actions";
+import { OpentrailError } from "./errors";
+import type { Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
+import type { ActorType, AuditEvent } from "./types";
+
+type MaybePromise<T> = T | Promise<T>;
+
+/** What a feed request asks for, parsed from the URL. `authorize` sees this before anything is read. */
+export interface HandlerQuery {
+  /** `"feed"`, `"event"`, or the key of a plugin endpoint. */
+  endpoint: string;
+  target?: { type: string; id: string };
+  actor?: { id: string; type?: ActorType };
+  action?: string[];
+  organizationId?: string;
+  /** Inclusive. */
+  from?: Date;
+  /** Exclusive. */
+  to?: Date;
+  limit?: number;
+  cursor?: string;
+  /** The event asked for, on the `event` endpoint. */
+  eventId?: string;
+  /** Path parameters, on plugin endpoints. */
+  params: Record<string, string>;
+}
+
+/**
+ * What `authorize` returns.
+ * - `false`, `null` or `undefined`: the request gets 403.
+ * - `true` or `{}`: allowed as asked.
+ * - `{ organizationId }`: allowed, and every read is forced into that organization.
+ *   An `organizationId` that is `undefined`, `null` or `""` refuses the request, so a
+ *   user with no active organization never reads every organization's events.
+ * - `{ actorId }`: allowed, and every read is forced to events that actor did, so a
+ *   person only ever sees their own activity. Add `actorType` to match the type too.
+ *   An `actorId` that is `undefined`, `null` or `""` refuses the request, so a signed-out
+ *   visitor never reads everyone's events.
+ *
+ * `organizationId` and `actorId` can be returned together: the read is limited to both.
+ */
+export type AuthorizeResult =
+  | boolean
+  | {
+      organizationId?: string | null | undefined;
+      actorId?: string | null | undefined;
+      actorType?: ActorType | undefined;
+    }
+  | null
+  | undefined;
+
+/**
+ * Decides who may read which events through `audit.handler`. Until the app
+ * sets it, every request gets 403, so one team can't read another team's log
+ * by mistake.
+ */
+export type Authorize = (request: Request, query: HandlerQuery) => MaybePromise<AuthorizeResult>;
+
+/** The scope `authorize` allowed. Endpoints must keep every read inside it. */
+export interface AccessScope {
+  organizationId?: string;
+  /** Set when `authorize` limited reads to one actor's own events. */
+  actor?: { id: string; type?: ActorType };
+}
+
+/** A query a plugin endpoint runs. The scope from `authorize` is applied for it. */
+export interface ScopedQuery {
+  target?: { type: string; id: string };
+  actor?: { id: string; type?: ActorType };
+  action?: string | string[];
+  organizationId?: string;
+  from?: Date;
+  to?: Date;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface EndpointContext {
+  request: Request;
+  params: Record<string, string>;
+  query: HandlerQuery;
+  scope: AccessScope;
+  /** Reads events with the scope from `authorize` forced in. */
+  queryEvents(q: ScopedQuery): Promise<{ events: AuditEvent[]; nextCursor?: string }>;
+  opentrail: OpentrailContext;
+}
+
+/** A route a plugin adds to `audit.handler`. Every request passes `authorize` first. */
+export interface OpentrailEndpoint {
+  /** Default `"GET"`. */
+  method?: "GET" | "POST";
+  /** Relative to the handler's base path, e.g. `"/stats"` or `"/stats/:actorId"`. */
+  path: string;
+  /** Return a `Response`, or any value to send as JSON. */
+  handler(ctx: EndpointContext): unknown;
+}
+
+/** Event as sent over the wire: `occurredAt` is an ISO string. */
+export type WireEvent = Omit<AuditEvent, "occurredAt"> & { occurredAt: string };
+
+/** What `GET {basePath}/feed` returns. */
+export interface FeedResponse {
+  events: WireEvent[];
+  nextCursor?: string;
+  /** Wording and target types for the actions in this page, from `defineActions`. */
+  actions: ActionMap;
+}
+
+interface HandlerDeps {
+  basePath: string;
+  authorize: Authorize | undefined;
+  actions: ActionMap | undefined;
+  plugins: readonly OpentrailPlugin[];
+  pluginCtx: OpentrailContext;
+  logger: Logger;
+  query(q: ScopedQuery): Promise<{ events: AuditEvent[]; nextCursor?: string }>;
+  get(id: string): Promise<AuditEvent | null>;
+}
+
+const ACTOR_TYPES: readonly ActorType[] = ["user", "system", "api_key", "agent"];
+
+function json(body: unknown, status = 200, headers?: HeadersInit): Response {
+  const h = new Headers(headers);
+  h.set("content-type", "application/json; charset=utf-8");
+  // Audit events are per-user data; never let a shared cache keep them.
+  h.set("cache-control", "no-store");
+  return new Response(JSON.stringify(body), { status, headers: h });
+}
+
+function errorResponse(status: number, code: string, message: string, headers?: HeadersInit): Response {
+  return json({ error: { code, message } }, status, headers);
+}
+
+class BadRequest extends Error {}
+
+function parseQuery(url: URL, endpoint: string, params: Record<string, string>): HandlerQuery {
+  const sp = url.searchParams;
+  const text = (key: string) => {
+    const v = sp.get(key);
+    return v === null || v === "" ? undefined : v;
+  };
+  const q: HandlerQuery = { endpoint, params };
+  const targetType = text("targetType");
+  const targetId = text("targetId");
+  if ((targetType === undefined) !== (targetId === undefined)) {
+    throw new BadRequest("targetType and targetId go together.");
+  }
+  if (targetType && targetId) q.target = { type: targetType, id: targetId };
+  const actorId = text("actorId");
+  const actorType = text("actorType");
+  if (actorType !== undefined && !ACTOR_TYPES.includes(actorType as ActorType)) {
+    throw new BadRequest(`actorType must be one of ${ACTOR_TYPES.join(", ")}.`);
+  }
+  if (actorType !== undefined && actorId === undefined) throw new BadRequest("actorType needs actorId.");
+  if (actorId !== undefined) {
+    q.actor = { id: actorId };
+    if (actorType !== undefined) q.actor.type = actorType as ActorType;
+  }
+  const actions = sp.getAll("action").filter((a) => a !== "");
+  if (actions.length > 0) q.action = actions;
+  const organizationId = text("organizationId");
+  if (organizationId !== undefined) q.organizationId = organizationId;
+  for (const key of ["from", "to"] as const) {
+    const v = text(key);
+    if (v === undefined) continue;
+    const d = new Date(v);
+    if (Number.isNaN(d.getTime())) throw new BadRequest(`${key} must be an ISO date.`);
+    q[key] = d;
+  }
+  const limit = text("limit");
+  if (limit !== undefined) {
+    if (!/^\d+$/.test(limit)) throw new BadRequest("limit must be a whole number.");
+    q.limit = Number(limit);
+  }
+  const cursor = text("cursor");
+  if (cursor !== undefined) q.cursor = cursor;
+  return q;
+}
+
+/** Matches `/a/:b` against `/a/1`. Returns the params, or `undefined` when it doesn't match. */
+function matchPath(pattern: string, path: string): Record<string, string> | undefined {
+  const want = pattern.split("/").filter(Boolean);
+  const got = path.split("/").filter(Boolean);
+  if (want.length !== got.length) return undefined;
+  const params: Record<string, string> = {};
+  for (let i = 0; i < want.length; i++) {
+    const w = want[i] as string;
+    const g = got[i] as string;
+    if (w.startsWith(":")) {
+      try {
+        params[w.slice(1)] = decodeURIComponent(g);
+      } catch {
+        return undefined;
+      }
+    } else if (w !== g) {
+      return undefined;
+    }
+  }
+  return params;
+}
+
+function toScope(result: AuthorizeResult): AccessScope | undefined {
+  if (result === true) return {};
+  if (!result) return undefined;
+  if (typeof result !== "object") return undefined;
+  const scope: AccessScope = {};
+  // `{ organizationId: session.activeOrganizationId }` with no active
+  // organization must not turn into "every organization". A key that is
+  // present but empty refuses the request; only `true` or `{}` allow all.
+  if (
+    Object.hasOwn(result, "organizationId") &&
+    (result.organizationId === undefined || result.organizationId === null || result.organizationId === "")
+  ) {
+    return undefined;
+  }
+  if (result.organizationId !== undefined) {
+    if (typeof result.organizationId !== "string" || result.organizationId === "") {
+      throw new OpentrailError("CONFIG", "authorize returned an organizationId that is not a non-empty string.");
+    }
+    scope.organizationId = result.organizationId;
+  }
+  // The same rule for `{ actorId: session?.user.id }` with no session: an empty
+  // actorId refuses the request instead of reading everyone's events.
+  if (
+    Object.hasOwn(result, "actorId") &&
+    (result.actorId === undefined || result.actorId === null || result.actorId === "")
+  ) {
+    return undefined;
+  }
+  if (result.actorId !== undefined) {
+    if (typeof result.actorId !== "string" || result.actorId === "") {
+      throw new OpentrailError("CONFIG", "authorize returned an actorId that is not a non-empty string.");
+    }
+    scope.actor = { id: result.actorId };
+    if (result.actorType !== undefined) {
+      if (!ACTOR_TYPES.includes(result.actorType)) {
+        throw new OpentrailError(
+          "CONFIG",
+          `authorize returned an actorType that is not one of ${ACTOR_TYPES.join(", ")}.`,
+        );
+      }
+      scope.actor.type = result.actorType;
+    }
+  } else if (result.actorType !== undefined) {
+    throw new OpentrailError("CONFIG", "authorize returned an actorType without an actorId.");
+  }
+  return scope;
+}
+
+function applyScope<Q extends { organizationId?: string; actor?: { id: string; type?: ActorType } }>(
+  q: Q,
+  scope: AccessScope,
+): Q {
+  let out = q;
+  if (scope.organizationId !== undefined) out = { ...out, organizationId: scope.organizationId };
+  if (scope.actor !== undefined) out = { ...out, actor: { ...scope.actor } };
+  return out;
+}
+
+/** Whether one event is inside the scope `authorize` allowed. */
+function inScope(event: AuditEvent, scope: AccessScope): boolean {
+  if (scope.organizationId !== undefined && event.organizationId !== scope.organizationId) return false;
+  if (scope.actor !== undefined) {
+    if (event.actor.id !== scope.actor.id) return false;
+    if (scope.actor.type !== undefined && event.actor.type !== scope.actor.type) return false;
+  }
+  return true;
+}
+
+function toScopedQuery(q: HandlerQuery): ScopedQuery {
+  const out: ScopedQuery = {};
+  if (q.target) out.target = q.target;
+  if (q.actor) out.actor = q.actor;
+  if (q.action) out.action = q.action;
+  if (q.organizationId !== undefined) out.organizationId = q.organizationId;
+  if (q.from) out.from = q.from;
+  if (q.to) out.to = q.to;
+  if (q.limit !== undefined) out.limit = q.limit;
+  if (q.cursor !== undefined) out.cursor = q.cursor;
+  return out;
+}
+
+function pickActions(all: ActionMap | undefined, events: AuditEvent[]): ActionMap {
+  const out: ActionMap = {};
+  if (!all) return out;
+  for (const e of events) {
+    const def = all[e.action];
+    if (def && Object.hasOwn(all, e.action)) out[e.action] = def;
+  }
+  return out;
+}
+
+export function normalizeBasePath(basePath: string | undefined): string {
+  const p = (basePath ?? "/api/audit").trim();
+  if (p === "" || p === "/") return "";
+  return `/${p.replace(/^\/+|\/+$/g, "")}`;
+}
+
+/** Builds the `Request` to `Response` handler behind `audit.handler`. */
+export function createHandler(deps: HandlerDeps): (request: Request) => Promise<Response> {
+  let warnedNoAuthorize = false;
+
+  async function authorizeRequest(request: Request, query: HandlerQuery): Promise<AccessScope | undefined> {
+    if (!deps.authorize) {
+      if (!warnedNoAuthorize) {
+        warnedNoAuthorize = true;
+        deps.logger.warn(
+          "[opentrail] audit.handler refused a request because no authorize function is set. Pass authorize to opentrail() to serve the feed.",
+        );
+      }
+      return undefined;
+    }
+    return toScope(await deps.authorize(request, query));
+  }
+
+  const forbidden = () => errorResponse(403, "FORBIDDEN", "Not allowed to read these audit events.");
+
+  async function route(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, "");
+    if (deps.basePath !== "" && path !== deps.basePath && !path.startsWith(`${deps.basePath}/`)) {
+      return errorResponse(404, "NOT_FOUND", "Not found.");
+    }
+    const sub = path.slice(deps.basePath.length) || "/";
+    const method = request.method.toUpperCase();
+
+    if (sub === "/feed") {
+      if (method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET.", { allow: "GET" });
+      const query = parseQuery(url, "feed", {});
+      const scope = await authorizeRequest(request, query);
+      if (!scope) return forbidden();
+      const result = await deps.query(applyScope(toScopedQuery(query), scope));
+      const body: FeedResponse = {
+        events: result.events as unknown as WireEvent[],
+        actions: pickActions(deps.actions, result.events),
+      };
+      if (result.nextCursor) body.nextCursor = result.nextCursor;
+      return json(body);
+    }
+
+    const eventParams = matchPath("/events/:id", sub);
+    if (eventParams) {
+      if (method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET.", { allow: "GET" });
+      const query = parseQuery(url, "event", eventParams);
+      query.eventId = eventParams.id as string;
+      const scope = await authorizeRequest(request, query);
+      if (!scope) return forbidden();
+      const event = await deps.get(query.eventId);
+      // Out-of-scope events answer 404, so a caller can't tell they exist.
+      if (!event || !inScope(event, scope)) {
+        return errorResponse(404, "NOT_FOUND", "Event not found.");
+      }
+      return json({ event, actions: pickActions(deps.actions, [event]) });
+    }
+
+    for (const plugin of deps.plugins) {
+      for (const [key, endpoint] of Object.entries(plugin.endpoints ?? {})) {
+        const params = matchPath(endpoint.path, sub);
+        if (!params) continue;
+        const want = endpoint.method ?? "GET";
+        if (method !== want) return errorResponse(405, "METHOD_NOT_ALLOWED", `Use ${want}.`, { allow: want });
+        const query = parseQuery(url, key, params);
+        const scope = await authorizeRequest(request, query);
+        if (!scope) return forbidden();
+        const out = await endpoint.handler({
+          request,
+          params,
+          query,
+          scope,
+          queryEvents: (q) => deps.query(applyScope(q, scope)),
+          opentrail: deps.pluginCtx,
+        });
+        return out instanceof Response ? out : json(out ?? null);
+      }
+    }
+
+    return errorResponse(404, "NOT_FOUND", "Not found.");
+  }
+
+  return async (request) => {
+    try {
+      return await route(request);
+    } catch (error) {
+      if (error instanceof BadRequest) return errorResponse(400, "INVALID_QUERY", error.message);
+      if (error instanceof OpentrailError && (error.code === "INVALID_QUERY" || error.code === "INVALID_CURSOR")) {
+        return errorResponse(400, error.code, error.message.replace(/^\[opentrail\] /, ""));
+      }
+      deps.logger.warn("[opentrail] audit.handler failed.", error);
+      return errorResponse(500, "INTERNAL_ERROR", "Something went wrong reading audit events.");
+    }
+  };
+}

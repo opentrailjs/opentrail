@@ -1,0 +1,12 @@
+{
+  "name": "@opentrail/example-memory-script",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node index.ts",
+    "example": "node index.ts"
+  },
+  "dependencies": {
+    "opentrail": "workspace:*"
+  }
+}

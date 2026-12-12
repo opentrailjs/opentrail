@@ -1,0 +1,20 @@
+# Postgres and MySQL for the database tests and examples:
+#   docker compose up -d
+#   OPENTRAIL_PG_URL=postgres://postgres:opentrail@localhost:5432/opentrail \
+#   OPENTRAIL_MYSQL_URL=mysql://root:opentrail@localhost:3306/opentrail pnpm test
+# SQLite and PGlite tests need neither.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: opentrail
+      POSTGRES_DB: opentrail
+    ports:
+      - "5432:5432"
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: opentrail
+      MYSQL_DATABASE: opentrail
+    ports:
+      - "3306:3306"

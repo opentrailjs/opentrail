@@ -1,0 +1,32 @@
+{
+  "name": "@opentrail/docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "registry": "node scripts/build-registry.ts",
+    "dev": "node scripts/build-registry.ts && next dev",
+    "build": "node scripts/build-registry.ts && next build",
+    "typecheck": "next typegen && tsc --noEmit"
+  },
+  "dependencies": {
+    "fumadocs-core": "16.20.4",
+    "fumadocs-mdx": "16.1.1",
+    "fumadocs-ui": "npm:@fumadocs/base-ui@16.20.4",
+    "geist": "^1.10.0",
+    "lucide-react": "^1.91.0",
+    "next": "^16.5.1",
+    "opentrail": "workspace:*",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/mdx": "^2.0.14",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "postcss": "^8.5.34",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2"
+  }
+}

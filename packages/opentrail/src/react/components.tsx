@@ -1,0 +1,210 @@
+import { type ReactNode, useEffect, useState } from "react";
+import type { ActionMap, AuditEvent, Changes } from "../index";
+import type { FeedParams, OpentrailClient } from "./client";
+import { describeEvent, formatValue, humanize, relativeTime, type Segment } from "./format";
+import { useActivity } from "./use-activity";
+
+/** Replace the sentence for one action, e.g. to add a link. */
+export type MessageRenderer = (event: AuditEvent, parts: { actor: string; target: string }) => ReactNode;
+
+function Segments({ segments }: { segments: Segment[] }) {
+  return (
+    <>
+      {segments.map((s, i) =>
+        s.kind === "text" ? (
+          // biome-ignore lint/suspicious/noArrayIndexKey: the pieces of a sentence never reorder.
+          <span key={i}>{s.text}</span>
+        ) : (
+          // biome-ignore lint/suspicious/noArrayIndexKey: the pieces of a sentence never reorder.
+          <strong key={i} data-opentrail={s.kind}>
+            {s.text}
+          </strong>
+        ),
+      )}
+    </>
+  );
+}
+
+/** A clock that ticks once a minute, so "5 minutes ago" stays true. */
+function useNow(): Date {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const id = setInterval(() => setNow(new Date()), 60_000);
+    return () => clearInterval(id);
+  }, []);
+  return now;
+}
+
+export interface ChangeListProps {
+  changes: Changes;
+  className?: string;
+}
+
+/** The fields an event changed, each as "field: before → after". Hidden values read "hidden". */
+export function ChangeList({ changes, className }: ChangeListProps) {
+  const entries = Object.entries(changes);
+  if (entries.length === 0) return null;
+  return (
+    <ul data-opentrail="changes" className={className}>
+      {entries.map(([field, { before, after }]) => (
+        <li key={field} data-opentrail="change">
+          <span data-opentrail="field">{humanize(field)}</span>
+          {": "}
+          <span data-opentrail="before">{formatValue(before)}</span>
+          {" → "}
+          <span data-opentrail="after">{formatValue(after)}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+export interface ActivityItemProps {
+  event: AuditEvent;
+  actions?: ActionMap;
+  /** Name the target in the sentence. Default `true`. */
+  showTarget?: boolean;
+  /** Show the list of changed fields under the sentence. Default `true`. */
+  showChanges?: boolean;
+  /** Your own wording per action. Wins over `defineActions` and the defaults. */
+  messages?: Record<string, MessageRenderer>;
+  className?: string;
+  /** For tests and server rendering. */
+  now?: Date;
+}
+
+/** One line of the feed: the sentence, when it happened and what changed. */
+export function ActivityItem({
+  event,
+  actions,
+  showTarget = true,
+  showChanges = true,
+  messages,
+  className,
+  now,
+}: ActivityItemProps) {
+  const ticking = useNow();
+  const segments = describeEvent(event, { ...(actions ? { actions } : {}), showTarget });
+  const custom = messages?.[event.action];
+  const actor = segments.find((s) => s.kind === "actor")?.text ?? "";
+  const target = segments.find((s) => s.kind === "target")?.text ?? "";
+  // A one-field update already says what changed in its sentence.
+  const changes = event.changes && Object.keys(event.changes).length > 1 ? event.changes : undefined;
+  const failed = event.outcome === "failure";
+
+  return (
+    <li data-opentrail="item" data-action={event.action} data-outcome={event.outcome} className={className}>
+      <p data-opentrail="message">{custom ? custom(event, { actor, target }) : <Segments segments={segments} />}</p>
+      {failed && <span data-opentrail="failed">Failed</span>}
+      <time data-opentrail="time" dateTime={event.occurredAt.toISOString()} title={event.occurredAt.toLocaleString()}>
+        {relativeTime(event.occurredAt, now ?? ticking)}
+      </time>
+      {showChanges && changes && <ChangeList changes={changes} />}
+    </li>
+  );
+}
+
+export interface ActivityFeedProps<A extends string = string> extends Omit<FeedParams<A>, "cursor"> {
+  client: OpentrailClient<A>;
+  /**
+   * Name the target in each sentence. Defaults to `false` when the feed is
+   * filtered to one target, since the page already says which record it is.
+   */
+  showTarget?: boolean;
+  showChanges?: boolean;
+  messages?: Record<string, MessageRenderer>;
+  /** Poll for new events every this many milliseconds. */
+  refreshInterval?: number;
+  /** Shown when there are no events. */
+  empty?: ReactNode;
+  /** Shown while the first page loads. */
+  loading?: ReactNode;
+  /** Shown when the request fails, e.g. when `authorize` refuses it. */
+  error?: ReactNode | ((error: Error) => ReactNode);
+  /** Text of the button that loads older events. */
+  loadMoreLabel?: string;
+  className?: string;
+  itemClassName?: string;
+}
+
+/**
+ * A ready-made activity feed.
+ *
+ * ```tsx
+ * <ActivityFeed client={opentrailClient} target={{ type: "invoice", id }} />
+ * ```
+ */
+export function ActivityFeed<A extends string = string>({
+  client,
+  showTarget,
+  showChanges,
+  messages,
+  refreshInterval,
+  empty = "No activity yet.",
+  loading = "Loading activity...",
+  error: errorView,
+  loadMoreLabel = "Load more",
+  className,
+  itemClassName,
+  ...params
+}: ActivityFeedProps<A>) {
+  const feed = useActivity<A>({ client, ...params, ...(refreshInterval ? { refreshInterval } : {}) });
+  const nameTarget = showTarget ?? !params.target;
+
+  if (feed.status === "loading" || feed.status === "idle") {
+    return (
+      <div data-opentrail="feed" data-state="loading" className={className} aria-busy="true">
+        {loading}
+      </div>
+    );
+  }
+
+  if (feed.status === "error" && feed.error) {
+    const view =
+      typeof errorView === "function"
+        ? errorView(feed.error)
+        : (errorView ??
+          (feed.error.status === 403 ? "You don't have access to this activity." : "Couldn't load activity."));
+    return (
+      <div data-opentrail="feed" data-state="error" className={className} role="alert">
+        {view}
+      </div>
+    );
+  }
+
+  if (feed.events.length === 0) {
+    return (
+      <div data-opentrail="feed" data-state="empty" className={className}>
+        {empty}
+      </div>
+    );
+  }
+
+  return (
+    <div data-opentrail="feed" data-state="ready" className={className}>
+      <ol data-opentrail="list">
+        {feed.events.map((event) => (
+          <ActivityItem
+            key={event.id}
+            event={event}
+            actions={feed.actions}
+            showTarget={nameTarget}
+            {...(showChanges !== undefined ? { showChanges } : {})}
+            {...(messages ? { messages } : {})}
+            {...(itemClassName ? { className: itemClassName } : {})}
+          />
+        ))}
+      </ol>
+      {feed.hasMore && (
+        <button
+          type="button"
+          data-opentrail="load-more"
+          onClick={() => void feed.loadMore()}
+          disabled={feed.loadingMore}
+        >
+          {feed.loadingMore ? "Loading..." : loadMoreLabel}
+        </button>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,29 @@
+---
+title: Roadmap
+description: What is in 0.1.0 and what comes next.
+icon: Map
+---
+
+## In 0.1.0
+
+- **Core**: events, typed actions, redaction, request context, plugins, the feed handler, memory adapter.
+- **Drizzle**: adapter for Postgres, MySQL and SQLite, and `withAudit` to record row changes.
+- **Prisma**: adapter for Prisma 7, and `opentrailExtension` to record row changes.
+- **Better Auth**: sign-ins, accounts and organization events.
+- **React**: `ActivityFeed`, `useActivity` and the shadcn/ui component.
+- **CLI**: `opentrail generate` for Drizzle and Prisma.
+
+## Next
+
+- Kysely and MongoDB adapters.
+- Streaming events to SIEM tools.
+- A tamper-evident hash chain, so a changed or deleted row can be detected.
+- Retention and export.
+- A log viewer your customers can search and filter.
+- Recording actions taken by AI agents on a user's behalf.
+
+## Later
+
+Permissions and authorization, as a separate version built on the same actors, targets and organizations.
+
+Ideas and requests are welcome in [GitHub issues](https://github.com/opentrailjs/opentrail/issues).

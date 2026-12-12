@@ -1,0 +1,7 @@
+.next/
+next-env.d.ts
+*.db
+*.db-*
+test-results/
+playwright-report/
+*.tsbuildinfo

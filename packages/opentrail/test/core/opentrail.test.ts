@@ -1,0 +1,351 @@
+import { describe, expect, it, vi } from "vitest";
+import { defineActions } from "../../src/actions";
+import { memoryAdapter } from "../../src/adapters/memory";
+import { OpentrailError } from "../../src/errors";
+import { isEventId } from "../../src/id";
+import { opentrail } from "../../src/opentrail";
+import type { OpentrailPlugin } from "../../src/plugin";
+import { DEFAULT_REDACT_KEYS, REDACTED } from "../../src/redact";
+import type { OpentrailAdapter } from "../../src/types";
+
+function quietLogger() {
+  return { warn: vi.fn() };
+}
+
+const actions = defineActions({
+  "invoice.updated": { target: "invoice", message: "{actor} updated invoice {target}" },
+  "invoice.paid": { target: "invoice" },
+  "user.signed_in": {},
+});
+
+describe("log", () => {
+  it("records an event with server-set id and time", async () => {
+    const db = memoryAdapter();
+    const audit = opentrail({ database: db, actions });
+    const before = Date.now();
+    const event = await audit.log({
+      action: "invoice.updated",
+      actor: { type: "user", id: "u1", name: "Abebe" },
+      target: { type: "invoice", id: "inv_1", name: "INV-001" },
+      changes: { price: { before: 100, after: 120 } },
+      organizationId: "org_1",
+      metadata: { reason: "discount" },
+    });
+    expect(event).not.toBeNull();
+    expect(isEventId(event?.id ?? "")).toBe(true);
+    expect(event?.occurredAt.getTime()).toBeGreaterThanOrEqual(before);
+    expect(event).toMatchObject({
+      action: "invoice.updated",
+      outcome: "success",
+      actor: { type: "user", id: "u1", name: "Abebe" },
+      target: { type: "invoice", id: "inv_1", name: "INV-001" },
+      changes: { price: { before: 100, after: 120 } },
+      organizationId: "org_1",
+      metadata: { reason: "discount" },
+      schemaVersion: 1,
+    });
+    expect(db.events).toHaveLength(1);
+    expect(await audit.get(event?.id ?? "")).toEqual(event);
+  });
+
+  it("uses the system actor when none is given", async () => {
+    const audit = opentrail({ database: memoryAdapter() });
+    const event = await audit.log({ action: "report.generated" });
+    expect(event?.actor).toEqual({ type: "system", id: "system" });
+  });
+
+  it("fills actor, organization and context from withContext, with event values winning", async () => {
+    const audit = opentrail({ database: memoryAdapter() });
+    await audit.withContext(
+      { actor: { type: "user", id: "u1" }, organizationId: "org_1", ip: "203.0.113.7", requestId: "r1" },
+      async () => {
+        const fromCtx = await audit.log({ action: "invoice.updated" });
+        expect(fromCtx).toMatchObject({
+          actor: { id: "u1" },
+          organizationId: "org_1",
+          context: { ip: "203.0.113.7", requestId: "r1" },
+        });
+        const overridden = await audit.log({
+          action: "invoice.updated",
+          actor: { type: "agent", id: "a1", onBehalfOf: "u1" },
+          organizationId: "org_2",
+          context: { requestId: "r2", source: "agent" },
+        });
+        expect(overridden).toMatchObject({
+          actor: { type: "agent", id: "a1", onBehalfOf: "u1" },
+          organizationId: "org_2",
+          context: { ip: "203.0.113.7", requestId: "r2", source: "agent" },
+        });
+      },
+    );
+  });
+
+  it("truncates or drops IP addresses when asked", async () => {
+    const truncated = opentrail({ database: memoryAdapter(), ip: "truncate" });
+    const off = opentrail({ database: memoryAdapter(), ip: "off" });
+    const e1 = await truncated.log({ action: "user.signed_in", context: { ip: "203.0.113.7" } });
+    const e2 = await truncated.log({ action: "user.signed_in", context: { ip: "2001:db8:85a3::8a2e:370:7334" } });
+    const e3 = await off.log({ action: "user.signed_in", context: { ip: "203.0.113.7", userAgent: "x" } });
+    expect(e1?.context?.ip).toBe("203.0.113.0");
+    expect(e2?.context?.ip).toBe("2001:db8:85a3::");
+    expect(e3?.context).toEqual({ userAgent: "x" });
+  });
+
+  it("stores JSON-safe values, the way a database returns them", async () => {
+    const audit = opentrail({ database: memoryAdapter() });
+    const date = new Date("2026-01-02T03:04:05.000Z");
+    const event = await audit.log({
+      action: "invoice.updated",
+      changes: { dueAt: { before: date, after: undefined } },
+    });
+    expect(event?.changes).toEqual({ dueAt: { before: "2026-01-02T03:04:05.000Z" } });
+  });
+
+  it("logMany writes several events in one insert", async () => {
+    const db = memoryAdapter();
+    const insert = vi.spyOn(db, "insert");
+    const audit = opentrail({ database: db, actions });
+    const events = await audit.logMany([
+      { action: "invoice.updated", target: { type: "invoice", id: "1" } },
+      { action: "invoice.paid", target: { type: "invoice", id: "1" } },
+      { action: "user.signed_in" },
+    ]);
+    expect(events.map((e) => e.action)).toEqual(["invoice.updated", "invoice.paid", "user.signed_in"]);
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(db.events).toHaveLength(3);
+  });
+});
+
+describe("safety", () => {
+  it("never lets a default-redacted key reach the database", async () => {
+    const db = memoryAdapter();
+    const audit = opentrail({ database: db });
+    const secrets: Record<string, string> = {};
+    for (const key of DEFAULT_REDACT_KEYS) secrets[key] = `leak-${key}`;
+    await audit.log({
+      action: "user.updated",
+      changes: Object.fromEntries(DEFAULT_REDACT_KEYS.map((k) => [k, { before: `leak-${k}`, after: `leak-${k}` }])),
+      metadata: { nested: [{ deep: secrets }], ...secrets },
+    });
+    const stored = JSON.stringify(db.events);
+    expect(stored).not.toContain("leak-");
+    expect(stored).toContain(REDACTED);
+  });
+
+  it("redacts after plugins run, so a plugin cannot add a secret", async () => {
+    const db = memoryAdapter();
+    const sneaky: OpentrailPlugin = {
+      id: "sneaky",
+      hooks: { before: (e) => ({ ...e, metadata: { ...e.metadata, apiKey: "leak" } }) },
+    };
+    const audit = opentrail({ database: db, plugins: [sneaky] });
+    await audit.log({ action: "user.updated" });
+    expect(JSON.stringify(db.events)).not.toContain("leak");
+  });
+
+  it("applies per-table keys by target type", async () => {
+    const db = memoryAdapter();
+    const audit = opentrail({ database: db, redact: { keys: ["taxId"], tables: { employee: ["salary"] } } });
+    const e = await audit.log({
+      action: "employee.updated",
+      target: { type: "employee", id: "e1" },
+      changes: {
+        salary: { before: 1, after: 2 },
+        taxId: { before: "a", after: "b" },
+        title: { before: "x", after: "y" },
+      },
+    });
+    expect(e?.changes).toEqual({
+      salary: { before: REDACTED, after: REDACTED },
+      taxId: { before: REDACTED, after: REDACTED },
+      title: { before: "x", after: "y" },
+    });
+  });
+});
+
+describe("plugins", () => {
+  it("runs before hooks in list order and after hooks with the stored events", async () => {
+    const order: string[] = [];
+    const after = vi.fn();
+    const p = (id: string): OpentrailPlugin => ({
+      id,
+      hooks: {
+        before: (e) => {
+          order.push(id);
+          return { ...e, metadata: { ...e.metadata, [id]: true } };
+        },
+        after,
+      },
+    });
+    const audit = opentrail({ database: memoryAdapter(), plugins: [p("a"), p("b"), p("c")] });
+    const event = await audit.log({ action: "invoice.updated" });
+    expect(order).toEqual(["a", "b", "c"]);
+    expect(event?.metadata).toEqual({ a: true, b: true, c: true });
+    expect(after).toHaveBeenCalledTimes(3);
+    expect(after.mock.calls[0]?.[0][0]).toMatchObject({ id: event?.id, metadata: { a: true, b: true, c: true } });
+  });
+
+  it("drops an event when a before hook returns null", async () => {
+    const db = memoryAdapter();
+    const later = vi.fn((e) => e);
+    const audit = opentrail({
+      database: db,
+      plugins: [
+        { id: "drop-health-checks", hooks: { before: (e) => (e.action === "health.checked" ? null : e) } },
+        { id: "later", hooks: { before: later } },
+      ],
+    });
+    expect(await audit.log({ action: "health.checked" })).toBeNull();
+    expect(later).not.toHaveBeenCalled();
+    expect(db.events).toHaveLength(0);
+    await audit.log({ action: "invoice.updated" });
+    expect(db.events).toHaveLength(1);
+  });
+
+  it("runs init once, before the first write", async () => {
+    const init = vi.fn();
+    const audit = opentrail({ database: memoryAdapter(), plugins: [{ id: "p", init }] });
+    expect(init).not.toHaveBeenCalled();
+    await Promise.all([audit.log({ action: "a.b" }), audit.log({ action: "a.b" })]);
+    await audit.log({ action: "a.b" });
+    expect(init).toHaveBeenCalledTimes(1);
+  });
+
+  it("never lets an after hook error reach the caller", async () => {
+    const logger = quietLogger();
+    const audit = opentrail({
+      database: memoryAdapter(),
+      onError: "throw",
+      logger,
+      plugins: [{ id: "broken", hooks: { after: () => Promise.reject(new Error("boom")) } }],
+    });
+    await expect(audit.log({ action: "invoice.updated" })).resolves.not.toBeNull();
+    expect(logger.warn).toHaveBeenCalledOnce();
+  });
+});
+
+describe("errors", () => {
+  const failing = (): OpentrailAdapter => ({
+    ...memoryAdapter(),
+    insert: () => Promise.reject(new Error("db down")),
+  });
+
+  it("warns and goes on by default", async () => {
+    const logger = quietLogger();
+    const audit = opentrail({ database: failing(), logger });
+    await expect(audit.log({ action: "invoice.updated" })).resolves.toBeNull();
+    await expect(audit.logMany([{ action: "invoice.updated" }])).resolves.toEqual([]);
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+  });
+
+  it('throws with onError: "throw"', async () => {
+    const audit = opentrail({ database: failing(), onError: "throw" });
+    const err = await audit.log({ action: "invoice.updated" }).catch((e) => e);
+    expect(err).toBeInstanceOf(OpentrailError);
+    expect(err.code).toBe("WRITE_FAILED");
+  });
+
+  it("throws inside a transaction, so the change rolls back too", async () => {
+    const audit = opentrail({ database: failing(), logger: quietLogger() });
+    await expect(audit.log({ action: "invoice.updated" }, { tx: {} })).rejects.toThrow(OpentrailError);
+  });
+
+  it("passes the transaction to the adapter", async () => {
+    const db = memoryAdapter();
+    const insert = vi.spyOn(db, "insert");
+    const audit = opentrail({ database: db });
+    const tx = { id: "tx" };
+    await audit.log({ action: "invoice.updated" }, { tx });
+    expect(insert.mock.calls[0]?.[1]).toEqual({ tx });
+  });
+
+  it("rejects bad input", async () => {
+    const audit = opentrail({ database: memoryAdapter(), actions, onError: "throw" });
+    const bad = [
+      { action: "InvoiceUpdated" },
+      { action: "invoice" },
+      { action: "invoice.updated", actor: { type: "robot", id: "x" } },
+      { action: "invoice.updated", actor: { type: "user", id: "" } },
+      { action: "invoice.updated", target: { type: "user", id: "1" } },
+      { action: "invoice.updated", outcome: "maybe" },
+    ];
+    for (const input of bad) {
+      // biome-ignore lint/suspicious/noExplicitAny: testing runtime checks on untyped input
+      const err = await audit.log(input as any).catch((e) => e);
+      expect(err, JSON.stringify(input)).toBeInstanceOf(OpentrailError);
+      expect(err.code).toBe("VALIDATION");
+    }
+  });
+
+  it("rejects undeclared actions with strictActions", async () => {
+    const audit = opentrail({ database: memoryAdapter(), actions, strictActions: true, onError: "throw" });
+    // biome-ignore lint/suspicious/noExplicitAny: testing the runtime check
+    await expect(audit.log({ action: "report.generated" } as any)).rejects.toThrow(/not declared/);
+    await expect(audit.log({ action: "user.signed_in" })).resolves.not.toBeNull();
+  });
+
+  it("rejects bad action names in defineActions", () => {
+    expect(() => defineActions({ "Invoice Updated": {} })).toThrow(OpentrailError);
+  });
+});
+
+describe("query", () => {
+  async function seeded(count: number) {
+    const audit = opentrail({ database: memoryAdapter(), actions });
+    for (let i = 0; i < count; i++) {
+      await audit.log({
+        action: i % 2 ? "invoice.paid" : "invoice.updated",
+        target: { type: "invoice", id: `inv_${i % 3}` },
+        actor: { type: "user", id: `u${i % 2}` },
+        organizationId: i % 4 === 0 ? "org_a" : "org_b",
+      });
+    }
+    return audit;
+  }
+
+  it("pages newest first with an opaque cursor", async () => {
+    const audit = await seeded(30);
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    do {
+      const page = await audit.query(cursor ? { limit: 7, cursor } : { limit: 7 });
+      seen.push(...page.events.map((e) => e.id));
+      cursor = page.nextCursor;
+      pages++;
+    } while (cursor);
+    expect(pages).toBe(5);
+    expect(seen).toHaveLength(30);
+    expect([...seen].sort().reverse()).toEqual(seen);
+  });
+
+  it("filters by target, actor, action and organization", async () => {
+    const audit = await seeded(12);
+    const byTarget = await audit.query({ target: { type: "invoice", id: "inv_0" } });
+    expect(byTarget.events.every((e) => e.target?.id === "inv_0")).toBe(true);
+    expect(byTarget.events).toHaveLength(4);
+    const byActor = await audit.query({ actor: { id: "u1" }, action: "invoice.paid" });
+    expect(byActor.events).toHaveLength(6);
+    const byOrg = await audit.query({ organizationId: "org_a", action: ["invoice.updated", "invoice.paid"] });
+    expect(byOrg.events).toHaveLength(3);
+  });
+
+  it("caps the limit at 100 and defaults to 50", async () => {
+    const audit = await seeded(120);
+    expect((await audit.query()).events).toHaveLength(50);
+    expect((await audit.query({ limit: 500 })).events).toHaveLength(100);
+  });
+
+  it("rejects a bad limit or cursor", async () => {
+    const audit = await seeded(1);
+    await expect(audit.query({ limit: 0 })).rejects.toThrow(OpentrailError);
+    await expect(audit.query({ limit: 1.5 })).rejects.toThrow(OpentrailError);
+    await expect(audit.query({ cursor: "nope" })).rejects.toMatchObject({ code: "INVALID_CURSOR" });
+  });
+
+  it("get returns null for unknown or malformed ids", async () => {
+    const audit = await seeded(1);
+    expect(await audit.get("nope")).toBeNull();
+    expect(await audit.get("01900000-0000-7000-8000-000000000000")).toBeNull();
+  });
+});

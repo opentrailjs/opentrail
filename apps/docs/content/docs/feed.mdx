@@ -1,0 +1,65 @@
+---
+title: The feed endpoint
+description: Serve events to the browser, and decide who can read which ones.
+icon: Rss
+---
+
+`audit.handler` takes a `Request` and returns a `Response`, so it mounts in any framework.
+
+```ts title="app/api/audit/[...path]/route.ts"
+import { audit } from "@/lib/audit";
+
+export const GET = (request: Request) => audit.handler(request);
+```
+
+## Routes
+
+| Route                       | Returns                                         |
+| --------------------------- | ----------------------------------------------- |
+| `GET {basePath}/feed`       | `{ events, nextCursor, actions }`, newest first |
+| `GET {basePath}/events/:id` | One event, or 404                               |
+
+`/feed` takes `targetType` with `targetId`, `actorId`, `actorType`, `action` (repeat for several), `organizationId`, `from`, `to`, `limit` (up to 100) and `cursor`. `basePath` defaults to `/api/audit`. Set it in `opentrail()` to mount the feed somewhere else.
+
+## Who can read what
+
+The handler answers 403 to every request until you pass `authorize`. Your function sees the request and the query, and returns what this person may read:
+
+```ts
+opentrail({
+  // ...
+  authorize: async (request) => {
+    const session = await auth.api.getSession({ headers: request.headers });
+    const organizationId = session?.session.activeOrganizationId;
+    return organizationId ? { organizationId } : false;
+  },
+});
+```
+
+| `authorize` returns                         | What happens                                                              |
+| ------------------------------------------- | ------------------------------------------------------------------------- |
+| `false`, `null`, nothing                    | 403                                                                       |
+| `{ organizationId }`                        | Every read is forced into that organization, whatever the query asks for  |
+| `{ actorId }`                               | Every read is forced to that person's own events                          |
+| `{ actorId, actorType }`                    | The same, for one kind of actor, such as `"user"` or `"api_key"`          |
+| `{ organizationId, actorId }`               | Both: that person's own events in that organization                       |
+| `organizationId` or `actorId` empty         | 403. A missing id never means "everyone"                                  |
+| `true` or `{}`                              | Every event can be read. Only for an admin screen behind its own check    |
+| throws                                      | 500, with no details in the response                                      |
+
+Asking for one event by id outside those limits returns 404, the same as an id that doesn't exist. The limits also apply to every route that [plugins](/docs/plugins) add.
+
+## A personal activity page
+
+To show each person their own history, return their id:
+
+```ts
+authorize: async (request) => {
+  const session = await auth.api.getSession({ headers: request.headers });
+  return session ? { actorId: session.user.id, actorType: "user" } : false;
+},
+```
+
+With Better Auth, `ownActivity(auth)` does this for you. See [Better Auth](/docs/better-auth#who-can-read-the-feed).
+
+Read [Security](/docs/security) before you serve the feed to customers.

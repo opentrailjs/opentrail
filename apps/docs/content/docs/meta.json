@@ -1,0 +1,26 @@
+{
+  "title": "Opentrail",
+  "pages": [
+    "---Get started---",
+    "index",
+    "installation",
+    "concepts",
+    "---Databases---",
+    "drizzle",
+    "prisma",
+    "adapters",
+    "---Integrations---",
+    "better-auth",
+    "frameworks",
+    "---Activity feed---",
+    "feed",
+    "react",
+    "---Reference---",
+    "cli",
+    "plugins",
+    "security",
+    "---Project---",
+    "comparison",
+    "roadmap"
+  ]
+}

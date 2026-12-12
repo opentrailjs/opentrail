@@ -1,0 +1,62 @@
+---
+title: Security
+description: What Opentrail protects by default, what is up to you, and how to report a problem.
+icon: ShieldCheck
+---
+
+An audit log holds who did what in your app, so it deserves the same care as the rest of your data. This page lists what Opentrail does for you and what it leaves to you.
+
+## Who can read the feed
+
+`audit.handler` refuses every request until you pass `authorize`. Your function sees the request and decides:
+
+```ts
+opentrail({
+  // ...
+  authorize: async (request) => {
+    const session = await auth.api.getSession({ headers: request.headers });
+    const organizationId = session?.session.activeOrganizationId;
+    return organizationId ? { organizationId } : false;
+  },
+});
+```
+
+Return `{ organizationId }` to keep each customer inside their own organization, or `{ actorId }` to show each person only their own activity. An empty id answers 403, never "everyone". The full table is on [The feed endpoint](/docs/feed#who-can-read-what).
+
+Asking for one event by id outside those limits returns 404, the same as an id that doesn't exist. Responses carry `cache-control: no-store`, and the handler adds no CORS headers, so other sites can't read the feed from a user's browser.
+
+Return `{ organizationId }` or `{ actorId }` for anything your customers can see. Use `true` only where you have already checked that the user is one of your own admins.
+
+## Secrets in events
+
+Redaction always runs, after every plugin, on `changes` and `metadata` at any depth. The default keys cover passwords, tokens, secrets, API and private keys, authorization headers, cookies, one-time codes and card numbers, in any spelling: `accessToken`, `api_key`, `X-Api-Key`, `newpassword`. See [Concepts](/docs/concepts#redaction) for the list and how to add your own.
+
+Redaction works on key names. A secret stored under an ordinary name (a `notes` field holding a password) is not hidden. Use `ignore` in `withAudit` or `opentrailExtension` for columns that should never be recorded, and add your own keys to `redact.keys`.
+
+For values that should be hidden but still show that they changed, use `{ key, mode: "hash" }` with `redact.hashKey` set. Keep the key in an environment variable, not in the database.
+
+## Personal data
+
+Events hold names, IP addresses and user agents, which are personal data in many places.
+
+- `ip: "truncate"` keeps only the network part of an address, and `ip: "off"` keeps none.
+- Failed sign-ins for unknown emails are stored without the email.
+- Events are kept until you delete them. Retention and export are on the [roadmap](/docs/roadmap); until then, delete old rows with your own scheduled job, using a separate database role from the app's.
+
+## Keeping the log honest
+
+- The core never updates or deletes an event. Give the app's database user only `INSERT` and `SELECT` on the audit table, so a bug or an attacker in the app can't rewrite history.
+- Write events in the same transaction as the change (`{ tx }`, or `withAudit` and `opentrailExtension` inside a transaction) if every change must have its event. Outside a transaction, a failed audit write logs a warning and the change goes through.
+- A tamper-evident hash chain is planned.
+
+## IP addresses behind proxies
+
+Opentrail reads the IP from `cf-connecting-ip`, `x-real-ip` or the first `x-forwarded-for` address. Anyone can send those headers, so the IP is only trustworthy when your app sits behind a proxy that overwrites them. Otherwise treat it as a hint.
+
+## Rendering events
+
+The React components render text only, never HTML from events, so a customer name like `<script>` shows as text. If you write your own `messages`, keep it that way.
+
+## Reporting a problem
+
+Please report security issues privately through [GitHub's private vulnerability reporting](https://github.com/opentrailjs/opentrail/security/advisories/new), not in a public issue.

@@ -1,0 +1,141 @@
+import { describe, expect, it } from "vitest";
+import type { AuditEvent } from "../../src/index";
+import { formatEvent, formatValue, humanize, relativeTime } from "../../src/react/format";
+
+const abebe = { type: "user" as const, id: "u_abebe", name: "Abebe" };
+const sara = { type: "user" as const, id: "u_sara", name: "Sara" };
+
+function ev(partial: Partial<AuditEvent> & Pick<AuditEvent, "action">): AuditEvent {
+  return {
+    id: "e1",
+    occurredAt: new Date("2026-12-11T09:00:00Z"),
+    outcome: "success",
+    actor: abebe,
+    schemaVersion: 1,
+    ...partial,
+  };
+}
+
+describe("formatEvent", () => {
+  it("says a one-field update as a full sentence", () => {
+    const e = ev({
+      action: "invoice.updated",
+      target: { type: "invoice", id: "inv_1", name: "INV-1" },
+      changes: { price: { before: 100, after: 120 } },
+    });
+    expect(formatEvent(e, { showTarget: false })).toBe("Abebe changed price from 100 to 120");
+    expect(formatEvent(e)).toBe("Abebe changed price on invoice INV-1 from 100 to 120");
+  });
+
+  it("names the record for other updates, or says 'the invoice' when the feed shows one record", () => {
+    const e = ev({
+      action: "invoice.updated",
+      target: { type: "invoice", id: "inv_1" },
+      changes: { price: { before: 1, after: 2 }, status: { before: "draft", after: "sent" } },
+    });
+    expect(formatEvent(e)).toBe("Abebe updated invoice inv_1");
+    expect(formatEvent(e, { showTarget: false })).toBe("Abebe updated the invoice");
+  });
+
+  it("uses the message from defineActions first", () => {
+    const e = ev({
+      action: "invoice.sent",
+      target: { type: "invoice", id: "1", name: "INV-1" },
+      metadata: { to: "a@b.c" },
+    });
+    const actions = { "invoice.sent": { message: "{actor} emailed {targetType} {target} to {metadata.to}" } };
+    expect(formatEvent(e, { actions })).toBe("Abebe emailed invoice INV-1 to a@b.c");
+  });
+
+  it("builds a sentence from any other action name", () => {
+    expect(formatEvent(ev({ action: "report.exported" }))).toBe("Abebe exported report");
+    expect(
+      formatEvent(ev({ action: "invoice.payment_failed", target: { type: "invoice", id: "1", name: "INV-1" } })),
+    ).toBe("Payment failed on invoice INV-1");
+    expect(formatEvent(ev({ action: "job.ran", actor: { type: "system", id: "cron" } }))).toBe("System ran job");
+    expect(
+      formatEvent(ev({ action: "invoice.deleted", outcome: "failure", target: { type: "invoice", id: "9" } })),
+    ).toBe("Failed: Abebe deleted invoice 9");
+  });
+
+  it("words the Better Auth events", () => {
+    const self = { type: "user", id: abebe.id, name: "Abebe" };
+    const other = { type: "user", id: sara.id, name: "Sara" };
+    const cases: [Partial<AuditEvent> & Pick<AuditEvent, "action">, string][] = [
+      [{ action: "user.signed_up", target: self }, "Abebe signed up"],
+      [{ action: "user.signed_in", target: self }, "Abebe signed in"],
+      [{ action: "user.signed_in", outcome: "failure", target: self }, "Failed sign-in for Abebe"],
+      [
+        { action: "user.signed_in", outcome: "failure", actor: { type: "user", id: "unknown" } },
+        "Failed sign-in with an unknown email",
+      ],
+      [{ action: "user.signed_out", target: self }, "Abebe signed out"],
+      [{ action: "user.password_changed", target: self }, "Abebe changed their password"],
+      [{ action: "user.password_reset", target: self }, "Abebe reset their password"],
+      [{ action: "user.email_verified", target: self }, "Abebe verified their email"],
+      [{ action: "user.deleted", target: self }, "Abebe deleted their account"],
+      [{ action: "user.deleted", target: other }, "Abebe deleted Sara"],
+      [{ action: "organization.member_added", target: self }, "Abebe joined the organization"],
+      [{ action: "organization.member_added", target: other }, "Abebe added Sara to the organization"],
+      [
+        { action: "organization.member_added", actor: { type: "system", id: "system" }, target: other },
+        "System added Sara to the organization",
+      ],
+      [{ action: "organization.member_removed", target: other }, "Abebe removed Sara from the organization"],
+      [
+        { action: "organization.member_removed", target: self, metadata: { left: true } },
+        "Abebe left the organization",
+      ],
+      [
+        {
+          action: "organization.member_role_changed",
+          target: other,
+          changes: { role: { before: "member", after: "admin" } },
+        },
+        "Abebe changed Sara's role from member to admin",
+      ],
+      [
+        {
+          action: "organization.invitation_sent",
+          target: { type: "invitation", id: "i1", name: "sara@example.com" },
+          metadata: { role: "admin" },
+        },
+        "Abebe invited sara@example.com as admin",
+      ],
+    ];
+    for (const [partial, sentence] of cases) expect(formatEvent(ev(partial))).toBe(sentence);
+  });
+
+  it("falls back to a neutral name when the actor has none", () => {
+    expect(formatEvent(ev({ action: "user.signed_in", actor: { type: "user", id: "u_x" } }))).toBe("Someone signed in");
+    expect(formatEvent(ev({ action: "key.used", actor: { type: "api_key", id: "k" } }))).toBe("An API key used key");
+  });
+});
+
+describe("formatValue", () => {
+  it("shows hidden, empty and yes/no in words", () => {
+    expect(formatValue("[REDACTED]")).toBe("hidden");
+    expect(formatValue(null)).toBe("empty");
+    expect(formatValue("")).toBe("empty");
+    expect(formatValue(true)).toBe("yes");
+    expect(formatValue(false)).toBe("no");
+    expect(formatValue(42)).toBe("42");
+    expect(formatValue({ a: 1 })).toBe('{"a":1}');
+    expect(formatValue("x".repeat(100))).toHaveLength(80);
+  });
+});
+
+describe("humanize and relativeTime", () => {
+  it("turns keys into words", () => {
+    expect(humanize("billing_email")).toBe("billing email");
+    expect(humanize("dueDate")).toBe("due date");
+  });
+
+  it("says how long ago", () => {
+    const now = new Date("2026-12-11T12:00:00Z");
+    expect(relativeTime(new Date("2026-12-11T11:59:30Z"), now, "en")).toBe("just now");
+    expect(relativeTime(new Date("2026-12-11T11:55:00Z"), now, "en")).toBe("5 minutes ago");
+    expect(relativeTime(new Date("2026-12-11T09:00:00Z"), now, "en")).toBe("3 hours ago");
+    expect(relativeTime(new Date("2026-12-10T12:00:00Z"), now, "en")).toBe("yesterday");
+  });
+});

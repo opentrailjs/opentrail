@@ -1,0 +1,177 @@
+{
+  "name": "opentrail",
+  "version": "0.0.0",
+  "description": "Audit logs and activity feeds for TypeScript apps, stored in your own database.",
+  "license": "MIT",
+  "homepage": "https://github.com/opentrailjs/opentrail#readme",
+  "bugs": "https://github.com/opentrailjs/opentrail/issues",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/opentrailjs/opentrail.git",
+    "directory": "packages/opentrail"
+  },
+  "keywords": [
+    "audit-log",
+    "audit",
+    "activity-feed",
+    "typescript",
+    "drizzle",
+    "prisma",
+    "better-auth",
+    "react"
+  ],
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.cts",
+  "bin": {
+    "opentrail": "./dist/cli.mjs"
+  },
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./drizzle": {
+      "import": {
+        "types": "./dist/drizzle.d.ts",
+        "default": "./dist/drizzle.js"
+      },
+      "require": {
+        "types": "./dist/drizzle.d.cts",
+        "default": "./dist/drizzle.cjs"
+      }
+    },
+    "./prisma": {
+      "import": {
+        "types": "./dist/prisma.d.ts",
+        "default": "./dist/prisma.js"
+      },
+      "require": {
+        "types": "./dist/prisma.d.cts",
+        "default": "./dist/prisma.cjs"
+      }
+    },
+    "./better-auth": {
+      "import": {
+        "types": "./dist/better-auth.d.ts",
+        "default": "./dist/better-auth.js"
+      },
+      "require": {
+        "types": "./dist/better-auth.d.cts",
+        "default": "./dist/better-auth.cjs"
+      }
+    },
+    "./react": {
+      "import": {
+        "types": "./dist/react.d.ts",
+        "default": "./dist/react.js"
+      },
+      "require": {
+        "types": "./dist/react.d.cts",
+        "default": "./dist/react.cjs"
+      }
+    },
+    "./hono": {
+      "import": {
+        "types": "./dist/hono.d.ts",
+        "default": "./dist/hono.js"
+      },
+      "require": {
+        "types": "./dist/hono.d.cts",
+        "default": "./dist/hono.cjs"
+      }
+    },
+    "./next": {
+      "import": {
+        "types": "./dist/next.d.ts",
+        "default": "./dist/next.js"
+      },
+      "require": {
+        "types": "./dist/next.d.cts",
+        "default": "./dist/next.cjs"
+      }
+    },
+    "./test-utils": {
+      "import": {
+        "types": "./dist/test-utils.d.ts",
+        "default": "./dist/test-utils.js"
+      },
+      "require": {
+        "types": "./dist/test-utils.d.cts",
+        "default": "./dist/test-utils.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsdown",
+    "prepare:test": "node test/prisma/setup/prepare.ts",
+    "test": "node test/prisma/setup/prepare.ts && vitest run",
+    "typecheck": "node test/prisma/setup/prepare.ts && tsc --noEmit",
+    "check:package": "publint && attw --pack . --profile node16"
+  },
+  "peerDependencies": {
+    "@prisma/client": ">=7.0.0 <8",
+    "better-auth": "^1.7.0",
+    "drizzle-orm": ">=0.40.0 <1",
+    "react": ">=18",
+    "vitest": ">=3"
+  },
+  "peerDependenciesMeta": {
+    "@prisma/client": {
+      "optional": true
+    },
+    "better-auth": {
+      "optional": true
+    },
+    "drizzle-orm": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    },
+    "vitest": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3",
+    "@libsql/client": "^0.18.0",
+    "@prisma/adapter-better-sqlite3": "7.10.1",
+    "@prisma/adapter-mariadb": "7.10.1",
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "better-auth": "1.7.30",
+    "better-sqlite3": "^13.2.0",
+    "drizzle-kit": "^0.31.11",
+    "drizzle-orm": "^0.45.4",
+    "jsdom": "^31.2.0",
+    "mysql2": "^3.26.6",
+    "pg": "^8.23.1",
+    "pglite-prisma-adapter": "^0.7.2",
+    "prisma": "7.10.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "vitest": "^5.1.2"
+  }
+}

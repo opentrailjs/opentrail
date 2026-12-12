@@ -1,0 +1,62 @@
+---
+title: Introduction
+description: Open-source audit logs for TypeScript apps. Runs inside your app, stores in your own database.
+icon: BookOpen
+---
+
+<Install packages="opentrail" />
+
+Opentrail answers one question well: **who changed what, when, and from where.**
+
+It is a library, not a service. You add it to your app, it writes events to a table in the database you already have, and it gives you back a typed audit log, a "recent activity" feed and the history of any record.
+
+```ts
+import { defineActions, opentrail } from "opentrail";
+import { drizzleAdapter } from "opentrail/drizzle";
+
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  actions: defineActions({
+    "invoice.updated": { target: "invoice", message: "{actor} updated invoice {target}" },
+  }),
+});
+
+await audit.log({
+  action: "invoice.updated", // autocompletes
+  actor: { type: "user", id: user.id, name: user.name },
+  target: { type: "invoice", id: invoice.id, name: invoice.number },
+  changes: { amount: { before: 100, after: 120 } },
+});
+```
+
+## What you get
+
+- **Events in your database.** Postgres, MySQL or SQLite, through Drizzle or Prisma. No separate service, no per-event bill, nothing sent anywhere.
+- **Before and after values without writing them.** `withAudit` for Drizzle and `opentrailExtension` for Prisma record inserts, updates and deletes with the fields that changed.
+- **Sign-ins and team changes.** The Better Auth plugin records sign-ups, sign-ins (failed ones too), password changes, invitations and role changes.
+- **A feed your users can read.** `audit.handler` serves it, refusing every request until you say who may read what, and `opentrail/react` renders it: "Abebe changed amount from 100 to 120".
+- **Secrets stay out.** Keys like `password`, `token`, `apiKey` and `cardNumber` become `"[REDACTED]"` at any depth, always.
+- **Typed.** Declared actions autocomplete, and an action logged with the wrong target fails to compile.
+
+## One package
+
+Everything ships in `opentrail`. Import what you use, and the rest stays out of your bundle. The ORMs, Better Auth and React are optional peer dependencies, so you only install the ones you have.
+
+| Import               | What it gives you                                                                  |
+| -------------------- | ---------------------------------------------------------------------------------- |
+| `opentrail`             | `opentrail()`, `log`, `query`, redaction, request context, plugins, the feed handler  |
+| `opentrail/drizzle`     | `drizzleAdapter` and `withAudit` for Postgres, MySQL and SQLite                    |
+| `opentrail/prisma`      | `prismaAdapter` and `opentrailExtension` for Prisma 7                                 |
+| `opentrail/better-auth` | `opentrailAudit`, `betterAuthContext` and `ownActivity`                               |
+| `opentrail/next`        | `withOpentrail` for route handlers                                                    |
+| `opentrail/hono`        | `opentrailHono` middleware                                                            |
+| `opentrail/react`       | `ActivityFeed`, `useActivity` and the client                                       |
+| `opentrail/test-utils`  | The shared test suite every adapter passes                                         |
+
+The package also ships the `opentrail` CLI, which writes the audit table for your schema.
+
+## Where to go next
+
+- [Installation](/docs/installation): from `npm i opentrail` to a working feed.
+- [Concepts](/docs/concepts): the event, actions, context and redaction.
+- [Security](/docs/security): what Opentrail protects by default and what is up to you.

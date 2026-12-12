@@ -1,0 +1,20 @@
+{
+  "$schema": "https://turbo.build/schema.json",
+  "tasks": {
+    "build": {
+      "dependsOn": ["^build"],
+      "env": ["DOCS_BASE_PATH", "DOCS_SITE_URL"],
+      "outputs": ["dist/**", ".next/**", "!.next/cache/**", "out/**"]
+    },
+    "test": {
+      "dependsOn": ["^build"],
+      "env": ["OPENTRAIL_PG_URL", "OPENTRAIL_MYSQL_URL", "TZ"]
+    },
+    "typecheck": {
+      "dependsOn": ["^build"]
+    },
+    "check:package": {
+      "dependsOn": ["build"]
+    }
+  }
+}

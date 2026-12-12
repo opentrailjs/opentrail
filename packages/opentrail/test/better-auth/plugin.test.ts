@@ -1,0 +1,394 @@
+import { organization } from "better-auth/plugins";
+import { getTestInstance } from "better-auth/test";
+import { describe, expect, it, vi } from "vitest";
+import {
+  type AuthAction,
+  authActions,
+  betterAuthContext,
+  type OpentrailAuditOptions,
+  opentrailAudit,
+  ownActivity,
+} from "../../src/better-auth";
+import { type AuditEvent, defineActions, memoryAdapter, opentrail } from "../../src/index";
+
+const PASSWORD = "correct horse battery staple";
+
+async function setup(pluginOptions: Omit<OpentrailAuditOptions, "audit"> = {}) {
+  const db = memoryAdapter();
+  const logger = { warn: vi.fn() };
+  // strictActions proves every event the plugin writes is one it declares.
+  const audit = opentrail({ database: db, actions: defineActions({ ...authActions }), strictActions: true, logger });
+  const mail: { resetToken?: string; verifyToken?: string } = {};
+  const instance = await getTestInstance(
+    {
+      emailAndPassword: {
+        enabled: true,
+        sendResetPassword: async ({ token }) => {
+          mail.resetToken = token;
+        },
+      },
+      emailVerification: {
+        sendVerificationEmail: async ({ token }) => {
+          mail.verifyToken = token;
+        },
+      },
+      user: { deleteUser: { enabled: true } },
+      plugins: [organization(), opentrailAudit({ audit, ...pluginOptions })],
+    },
+    { disableTestUser: true },
+  );
+  const { auth } = instance;
+
+  const events = (action: AuthAction) => db.events.filter((e) => e.action === action);
+  const last = async (action: AuthAction): Promise<AuditEvent | undefined> => {
+    const { events: found } = await audit.query({ action, limit: 1 });
+    return found[0];
+  };
+
+  async function signUp(email: string, name: string, headers: Record<string, string> = {}) {
+    const res = await auth.api.signUpEmail({
+      body: { email, password: PASSWORD, name },
+      headers: new Headers(headers),
+      returnHeaders: true,
+    });
+    return { user: res.response.user, cookie: cookieFrom(res.headers) };
+  }
+
+  async function signIn(email: string, password = PASSWORD) {
+    const res = await auth.api.signInEmail({ body: { email, password }, returnHeaders: true });
+    return { user: res.response.user, headers: new Headers({ cookie: cookieFrom(res.headers) }) };
+  }
+
+  return { ...instance, audit, db, logger, mail, events, last, signUp, signIn };
+}
+
+function cookieFrom(headers: Headers): string {
+  return headers
+    .getSetCookie()
+    .map((c) => c.split(";")[0])
+    .join("; ");
+}
+
+describe("sign-up and sign-in", () => {
+  it("records a sign-up with the request's IP and user agent", async () => {
+    const t = await setup();
+    const { user } = await t.signUp("abebe@example.com", "Abebe", {
+      "x-forwarded-for": "203.0.113.7",
+      "user-agent": "vitest",
+    });
+    const event = await t.last("user.signed_up");
+    expect(event).toMatchObject({
+      action: "user.signed_up",
+      outcome: "success",
+      actor: { type: "user", id: user.id, name: "Abebe" },
+      target: { type: "user", id: user.id, name: "Abebe" },
+      metadata: { method: "email" },
+      context: { ip: "203.0.113.7", userAgent: "vitest", source: "better-auth" },
+    });
+  });
+
+  it("records a sign-in", async () => {
+    const t = await setup();
+    const { user } = await t.signUp("abebe@example.com", "Abebe");
+    await t.signIn("abebe@example.com");
+    expect(t.events("user.signed_in")).toHaveLength(1);
+    expect(await t.last("user.signed_in")).toMatchObject({
+      outcome: "success",
+      actor: { type: "user", id: user.id, name: "Abebe" },
+      metadata: { method: "email" },
+    });
+  });
+
+  it("records a failed sign-in against the account, without the password", async () => {
+    const t = await setup();
+    const { user } = await t.signUp("abebe@example.com", "Abebe");
+    await expect(t.signIn("abebe@example.com", "wrong password")).rejects.toThrow();
+    const event = await t.last("user.signed_in");
+    expect(event).toMatchObject({
+      outcome: "failure",
+      actor: { type: "user", id: user.id },
+      metadata: { method: "email", reason: "INVALID_EMAIL_OR_PASSWORD" },
+    });
+    const stored = JSON.stringify(t.db.events);
+    expect(stored).not.toContain("wrong password");
+    expect(stored).not.toContain(PASSWORD);
+  });
+
+  it("records a failed sign-in for an unknown email without keeping the email", async () => {
+    const t = await setup();
+    await expect(t.signIn("nobody@example.com")).rejects.toThrow();
+    const event = await t.last("user.signed_in");
+    expect(event).toMatchObject({ outcome: "failure", actor: { type: "user", id: "unknown" } });
+    expect(event?.target).toBeUndefined();
+    expect(JSON.stringify(event)).not.toContain("nobody@example.com");
+  });
+
+  it("keeps the unknown email when logUnknownEmails is on", async () => {
+    const t = await setup({ logUnknownEmails: true });
+    await expect(t.signIn("nobody@example.com")).rejects.toThrow();
+    expect((await t.last("user.signed_in"))?.metadata).toMatchObject({ email: "nobody@example.com" });
+  });
+
+  it("skips events that are turned off", async () => {
+    const t = await setup({ events: { "user.signed_in": false } });
+    await t.signUp("abebe@example.com", "Abebe");
+    await t.signIn("abebe@example.com");
+    expect(t.events("user.signed_in")).toHaveLength(0);
+    expect(t.events("user.signed_up")).toHaveLength(1);
+  });
+});
+
+describe("when the audit write fails", () => {
+  it("lets the sign-in go through and warns", async () => {
+    const logger = { warn: vi.fn() };
+    const broken = memoryAdapter();
+    broken.insert = async () => {
+      throw new Error("database down");
+    };
+    const audit = opentrail({ database: broken, logger });
+    const { auth } = await getTestInstance(
+      { emailAndPassword: { enabled: true }, plugins: [opentrailAudit({ audit })] },
+      { disableTestUser: true },
+    );
+    await auth.api.signUpEmail({ body: { email: "abebe@example.com", password: PASSWORD, name: "Abebe" } });
+    const res = await auth.api.signInEmail({ body: { email: "abebe@example.com", password: PASSWORD } });
+    expect(res.user.email).toBe("abebe@example.com");
+    expect(logger.warn).toHaveBeenCalled();
+  });
+});
+
+describe("account events", () => {
+  it("records sign-out with the actor read before the session ends", async () => {
+    const t = await setup();
+    const { user, headers } = await (async () => {
+      await t.signUp("abebe@example.com", "Abebe");
+      return t.signIn("abebe@example.com");
+    })();
+    await t.auth.api.signOut({ headers });
+    expect(await t.last("user.signed_out")).toMatchObject({
+      actor: { type: "user", id: user.id, name: "Abebe" },
+      target: { type: "user", id: user.id },
+    });
+  });
+
+  it("does not record a sign-out without a session", async () => {
+    const t = await setup();
+    await t.auth.api.signOut({ headers: new Headers() }).catch(() => undefined);
+    expect(t.events("user.signed_out")).toHaveLength(0);
+  });
+
+  it("records a password change, and nothing when the current password is wrong", async () => {
+    const t = await setup();
+    await t.signUp("abebe@example.com", "Abebe");
+    const { user, headers } = await t.signIn("abebe@example.com");
+    await expect(
+      t.auth.api.changePassword({ body: { currentPassword: "nope", newPassword: "another long password" }, headers }),
+    ).rejects.toThrow();
+    expect(t.events("user.password_changed")).toHaveLength(0);
+    await t.auth.api.changePassword({
+      body: { currentPassword: PASSWORD, newPassword: "another long password" },
+      headers,
+    });
+    expect(await t.last("user.password_changed")).toMatchObject({ actor: { id: user.id }, target: { id: user.id } });
+    expect(JSON.stringify(t.db.events)).not.toContain("another long password");
+  });
+
+  it("records a password reset against the account the token belongs to", async () => {
+    const t = await setup();
+    const { user } = await t.signUp("abebe@example.com", "Abebe");
+    await t.auth.api.requestPasswordReset({ body: { email: "abebe@example.com" } });
+    expect(t.mail.resetToken).toBeTruthy();
+    await expect(
+      t.auth.api.resetPassword({ body: { token: "wrong-token", newPassword: "a brand new password" } }),
+    ).rejects.toThrow();
+    expect(t.events("user.password_reset")).toHaveLength(0);
+    await t.auth.api.resetPassword({
+      body: { token: t.mail.resetToken as string, newPassword: "a brand new password" },
+    });
+    expect(await t.last("user.password_reset")).toMatchObject({
+      actor: { type: "user", id: user.id, name: "Abebe" },
+      target: { type: "user", id: user.id },
+    });
+  });
+
+  it("records email verification", async () => {
+    const t = await setup();
+    const { user } = await t.signUp("abebe@example.com", "Abebe");
+    await t.auth.api.sendVerificationEmail({ body: { email: "abebe@example.com" } });
+    expect(t.mail.verifyToken).toBeTruthy();
+    await t.auth.api.verifyEmail({ query: { token: t.mail.verifyToken as string } });
+    expect(await t.last("user.email_verified")).toMatchObject({ actor: { id: user.id }, target: { id: user.id } });
+  });
+
+  it("records account deletion", async () => {
+    const t = await setup();
+    await t.signUp("abebe@example.com", "Abebe");
+    const { user, headers } = await t.signIn("abebe@example.com");
+    await t.auth.api.deleteUser({ body: { password: PASSWORD }, headers });
+    expect(await t.last("user.deleted")).toMatchObject({
+      actor: { type: "user", id: user.id },
+      target: { type: "user", id: user.id, name: "Abebe" },
+    });
+  });
+});
+
+describe("organization events", () => {
+  async function withOrganization() {
+    const t = await setup();
+    await t.signUp("owner@example.com", "Owner");
+    const owner = await t.signIn("owner@example.com");
+    const org = await t.auth.api.createOrganization({ body: { name: "Acme", slug: "acme" }, headers: owner.headers });
+    if (!org) throw new Error("organization not created");
+    await t.signUp("sara@example.com", "Sara");
+    const sara = await t.signIn("sara@example.com");
+    return { t, owner, sara, org };
+  }
+
+  it("records an invitation and the member who accepts it", async () => {
+    const { t, owner, sara, org } = await withOrganization();
+    const invitation = await t.auth.api.createInvitation({
+      body: { email: "sara@example.com", role: "member", organizationId: org.id },
+      headers: owner.headers,
+    });
+    expect(await t.last("organization.invitation_sent")).toMatchObject({
+      actor: { id: owner.user.id, name: "Owner" },
+      target: { type: "invitation", id: invitation.id, name: "sara@example.com" },
+      organizationId: org.id,
+      metadata: { role: "member" },
+    });
+    await t.auth.api.acceptInvitation({ body: { invitationId: invitation.id }, headers: sara.headers });
+    expect(await t.last("organization.member_added")).toMatchObject({
+      actor: { id: sara.user.id },
+      target: { type: "user", id: sara.user.id, name: "Sara" },
+      organizationId: org.id,
+      metadata: { role: "member", invitationId: invitation.id },
+    });
+  });
+
+  it("records role changes with the old and new role, and removals", async () => {
+    const { t, owner, sara, org } = await withOrganization();
+    const member = await t.auth.api.addMember({
+      body: { userId: sara.user.id, role: "member", organizationId: org.id },
+    });
+    if (!member) throw new Error("member not added");
+    expect(await t.last("organization.member_added")).toMatchObject({
+      actor: { type: "system" },
+      target: { id: sara.user.id, name: "Sara" },
+      organizationId: org.id,
+    });
+
+    await t.auth.api.updateMemberRole({
+      body: { memberId: member.id, role: "admin", organizationId: org.id },
+      headers: owner.headers,
+    });
+    expect(await t.last("organization.member_role_changed")).toMatchObject({
+      actor: { id: owner.user.id },
+      target: { id: sara.user.id },
+      changes: { role: { before: "member", after: "admin" } },
+      organizationId: org.id,
+    });
+
+    await t.auth.api.removeMember({
+      body: { memberIdOrEmail: member.id, organizationId: org.id },
+      headers: owner.headers,
+    });
+    expect(await t.last("organization.member_removed")).toMatchObject({
+      actor: { id: owner.user.id },
+      target: { id: sara.user.id, name: "Sara" },
+      organizationId: org.id,
+    });
+  });
+
+  it("records a member who leaves", async () => {
+    const { t, sara, org } = await withOrganization();
+    await t.auth.api.addMember({ body: { userId: sara.user.id, role: "member", organizationId: org.id } });
+    await t.auth.api.leaveOrganization({ body: { organizationId: org.id }, headers: sara.headers });
+    expect(await t.last("organization.member_removed")).toMatchObject({
+      actor: { id: sara.user.id },
+      target: { id: sara.user.id },
+      metadata: { left: true },
+    });
+  });
+});
+
+describe("betterAuthContext", () => {
+  it("fills the actor and active organization from the session, reading it once per request", async () => {
+    const t = await setup();
+    await t.signUp("abebe@example.com", "Abebe");
+    const { user, headers } = await t.signIn("abebe@example.com");
+    const org = await t.auth.api.createOrganization({ body: { name: "Acme", slug: "acme" }, headers });
+    await t.auth.api.setActiveOrganization({ body: { organizationId: org?.id }, headers });
+
+    const getSession = vi.spyOn(t.auth.api, "getSession");
+    const helpers = betterAuthContext(t.auth);
+    const request = new Request("https://app.example/api/invoices", { headers });
+    expect(await helpers.getActor(request)).toEqual({ type: "user", id: user.id, name: "Abebe" });
+    expect(await helpers.getOrganizationId({ req: { raw: request } })).toBe(org?.id);
+    expect(getSession).toHaveBeenCalledTimes(1);
+
+    const anonymous = new Request("https://app.example/api/invoices");
+    expect(await helpers.getActor(anonymous)).toBeUndefined();
+    expect(await helpers.getOrganizationId(anonymous)).toBeUndefined();
+  });
+
+  it("works with withContext, so app events get the signed-in actor", async () => {
+    const t = await setup();
+    await t.signUp("abebe@example.com", "Abebe");
+    const { user, headers } = await t.signIn("abebe@example.com");
+    const { getActor } = betterAuthContext(t.auth);
+    const request = new Request("https://app.example/api/invoices", { headers });
+    const audit = opentrail({ database: memoryAdapter() });
+    const actor = await getActor(request);
+    const event = await audit.withContext({ actor }, () => audit.log({ action: "invoice.updated" }));
+    expect(event?.actor).toEqual({ type: "user", id: user.id, name: "Abebe" });
+  });
+});
+
+describe("ownActivity", () => {
+  it("limits the feed to the signed-in user's own events and refuses signed-out requests", async () => {
+    const t = await setup();
+    await t.signUp("abebe@example.com", "Abebe");
+    await t.signUp("sara@example.com", "Sara");
+    const abebe = await t.signIn("abebe@example.com");
+    await t.signIn("sara@example.com");
+
+    const feed = opentrail({
+      database: t.db,
+      actions: defineActions({ ...authActions }),
+      authorize: ownActivity(t.auth),
+    });
+    const res = await feed.handler(new Request("https://app.example/api/audit/feed", { headers: abebe.headers }));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { events: { actor: { id: string; type: string } }[] };
+    expect(body.events.length).toBeGreaterThan(0);
+    expect(body.events.every((e) => e.actor.id === abebe.user.id && e.actor.type === "user")).toBe(true);
+
+    const asking = await feed.handler(
+      new Request("https://app.example/api/audit/feed?actorId=someone-else", { headers: abebe.headers }),
+    );
+    const asked = (await asking.json()) as { events: { actor: { id: string } }[] };
+    expect(asked.events.every((e) => e.actor.id === abebe.user.id)).toBe(true);
+
+    expect((await feed.handler(new Request("https://app.example/api/audit/feed"))).status).toBe(403);
+  });
+
+  it("with organization: true, also needs an active organization and stays inside it", async () => {
+    const t = await setup();
+    await t.signUp("abebe@example.com", "Abebe");
+    const { headers } = await t.signIn("abebe@example.com");
+    const feed = opentrail({
+      database: t.db,
+      actions: defineActions({ ...authActions }),
+      authorize: ownActivity(t.auth, { organization: true }),
+    });
+    const url = "https://app.example/api/audit/feed";
+    expect((await feed.handler(new Request(url, { headers }))).status).toBe(403);
+
+    const org = await t.auth.api.createOrganization({ body: { name: "Acme", slug: "acme" }, headers });
+    await t.auth.api.setActiveOrganization({ body: { organizationId: org?.id }, headers });
+    const res = await feed.handler(new Request(url, { headers }));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { events: { organizationId?: string }[] };
+    expect(body.events.every((e) => e.organizationId === org?.id)).toBe(true);
+  });
+});

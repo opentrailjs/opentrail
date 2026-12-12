@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.turbo/
+coverage/
+*.log
+.DS_Store
+.env
+.env.*
+packages/opentrail/test/drizzle/.generated/
+packages/opentrail/test/prisma/generated/
+examples/hono-prisma/generated/
