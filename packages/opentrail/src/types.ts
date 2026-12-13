@@ -55,6 +55,11 @@ export interface AuditEvent<A extends string = string> {
   metadata?: Record<string, unknown>;
   /** Values for the extra columns that plugins add with `schema`. */
   fields?: Record<string, FieldValue>;
+  /**
+   * Names one piece of work, so it is logged once however often it runs. A
+   * second event with the same key is not stored: `log()` returns the first.
+   */
+  idempotencyKey?: string;
   schemaVersion: 1;
 }
 
@@ -82,7 +87,12 @@ export interface StoredEvent {
   targetId: string | null;
   targetName: string | null;
   organizationId: string | null;
+  /** `context.traceId`, kept in its own column so a trace can be read with an index. */
+  traceId: string | null;
+  /** Unique when set: an adapter never stores two events with the same key. */
+  idempotencyKey: string | null;
   changes: JsonObject | null;
+  /** The rest of the context. `traceId` is in its own column, not here. */
   context: JsonObject | null;
   metadata: JsonObject | null;
   schemaVersion: number;
@@ -98,6 +108,8 @@ export interface NormalizedQuery {
   actorId?: string;
   actions?: string[];
   organizationId?: string;
+  /** Events of one trace, from `context.traceId`. */
+  traceId?: string;
   /** Inclusive. */
   from?: Date;
   /** Exclusive. */
@@ -118,9 +130,19 @@ export interface AdapterQueryResult {
 export interface OpentrailAdapter {
   /** "drizzle", "prisma", "memory", ... */
   id: string;
+  /**
+   * Stores events. An event whose `idempotencyKey` is already stored, or comes
+   * twice in `events`, is skipped without an error, inside a transaction too.
+   */
   insert(events: StoredEvent[], opts?: { tx?: unknown }): Promise<void>;
   query(q: NormalizedQuery): Promise<AdapterQueryResult>;
   get(id: string): Promise<StoredEvent | null>;
+  /**
+   * The stored events with these idempotency keys. `opentrail()` calls it after
+   * an insert to tell a new event from one that was already there. An adapter
+   * without it can't store events that have an `idempotencyKey`.
+   */
+  getByIdempotencyKeys?(keys: string[], opts?: { tx?: unknown }): Promise<StoredEvent[]>;
   /** Used by the CLI to generate the table. */
   schema?: { generate(opts: { tableName: string }): string };
   /**

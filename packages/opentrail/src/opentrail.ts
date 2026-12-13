@@ -107,6 +107,13 @@ export type LogInput<O, A extends string> = {
   metadata?: Record<string, unknown>;
   /** Values for the extra columns that plugins add with `schema`. */
   fields?: Record<string, FieldValue>;
+  /**
+   * Logs this event once, however often the code runs, e.g. a queue job that
+   * is delivered twice. A second `log()` with the same key stores nothing and
+   * returns the event already stored. Keys are unique across the whole table,
+   * so build one from what names the work: `\`${message.id}:invoice.charged\``.
+   */
+  idempotencyKey?: string;
 } & TargetFor<O, A>;
 
 type AnyLogInput<O> =
@@ -118,6 +125,8 @@ export interface QueryInput<A extends string = string> {
   actor?: { id: string; type?: ActorType };
   action?: A | A[];
   organizationId?: string;
+  /** Every event of one piece of work: an API call and the queue jobs it started. */
+  traceId?: string;
   /** Inclusive. */
   from?: Date;
   /** Exclusive. */
@@ -140,7 +149,11 @@ export interface WriteOptions {
 }
 
 export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
-  /** Records one event. Returns the stored event, or `null` if a plugin dropped it or the write failed with `onError: "warn"`. */
+  /**
+   * Records one event. Returns the stored event, or `null` if a plugin dropped
+   * it or the write failed with `onError: "warn"`. With an `idempotencyKey`
+   * that is already stored, nothing is written and the stored event comes back.
+   */
   log<A extends ActionName<O>>(event: LogInput<O, A>, opts?: WriteOptions): Promise<AuditEvent<A> | null>;
   /** Records several events in one insert. */
   logMany(events: AnyLogInput<O>[], opts?: WriteOptions): Promise<AuditEvent<ActionName<O>>[]>;
@@ -209,6 +222,8 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
 const SYSTEM_ACTOR: Actor = { type: "system", id: "system" };
 const ACTOR_TYPES: readonly ActorType[] = ["user", "system", "api_key", "agent"];
 const MAX_LIMIT = 100;
+/** Trace ids and idempotency keys are stored in columns of this many characters. */
+const MAX_KEY_LENGTH = 255;
 const DEFAULT_LIMIT = 50;
 
 function isNonEmptyString(v: unknown): v is string {
@@ -242,6 +257,16 @@ function validate(event: AuditEvent, options: OpentrailOptions): void {
   }
   if (event.organizationId !== undefined && !isNonEmptyString(event.organizationId)) {
     fail("organizationId must be a non-empty string.");
+  }
+  const traceId = event.context?.traceId;
+  if (traceId !== undefined && (!isNonEmptyString(traceId) || traceId.length > MAX_KEY_LENGTH)) {
+    fail(`context.traceId must be a non-empty string of at most ${MAX_KEY_LENGTH} characters.`);
+  }
+  if (
+    event.idempotencyKey !== undefined &&
+    (!isNonEmptyString(event.idempotencyKey) || event.idempotencyKey.length > MAX_KEY_LENGTH)
+  ) {
+    fail(`idempotencyKey must be a non-empty string of at most ${MAX_KEY_LENGTH} characters.`);
   }
 }
 
@@ -325,6 +350,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     if (organizationId !== undefined) event.organizationId = organizationId;
     if (input.metadata) event.metadata = input.metadata;
     if (input.fields) event.fields = { ...input.fields };
+    if (input.idempotencyKey !== undefined) event.idempotencyKey = input.idempotencyKey;
     return event;
   }
 
@@ -370,21 +396,61 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     logger.warn(err.message, err.cause ?? "");
   }
 
+  /**
+   * Prepares and inserts the events. Returns one stored event per input that
+   * no plugin dropped, in order: for an idempotency key that was already
+   * stored, the event already there.
+   */
   async function write(inputs: LogInput<O, string>[], opts: WriteOptions | undefined): Promise<StoredEvent[]> {
     await ensureInit();
-    const stored: StoredEvent[] = [];
+    const fresh: StoredEvent[] = [];
+    let results: StoredEvent[] = [];
+    // The first event with each key; a repeat inside one batch returns it.
+    const firstByKey = new Map<string, StoredEvent>();
     for (const input of inputs) {
       const s = await prepare(input);
-      if (s) stored.push(s);
+      if (!s) continue;
+      if (s.idempotencyKey !== null) {
+        const first = firstByKey.get(s.idempotencyKey);
+        if (first) {
+          results.push(first);
+          continue;
+        }
+        firstByKey.set(s.idempotencyKey, s);
+      }
+      fresh.push(s);
+      results.push(s);
     }
-    if (stored.length === 0) return [];
+    if (fresh.length === 0) return [];
+    if (firstByKey.size > 0 && !adapter.getByIdempotencyKeys) {
+      throw new OpentrailError(
+        "CONFIG",
+        `The "${adapter.id}" adapter doesn't support idempotencyKey. Use the memory, Drizzle or Prisma adapter, or add getByIdempotencyKeys to yours.`,
+      );
+    }
+    const txOpts = opts?.tx !== undefined ? { tx: opts.tx } : undefined;
+    let inserted = fresh;
     try {
-      await adapter.insert(stored, opts?.tx !== undefined ? { tx: opts.tx } : undefined);
+      await adapter.insert(fresh, txOpts);
+      if (firstByKey.size > 0 && adapter.getByIdempotencyKeys) {
+        const stored = await adapter.getByIdempotencyKeys([...firstByKey.keys()], txOpts);
+        const byKey = new Map(stored.map((e) => [e.idempotencyKey, e]));
+        // An event whose key now holds another id was a repeat: the database kept the first one.
+        const replaced = new Map<StoredEvent, StoredEvent>();
+        for (const [key, mine] of firstByKey) {
+          const existing = byKey.get(key);
+          if (existing && existing.id !== mine.id) replaced.set(mine, existing);
+        }
+        if (replaced.size > 0) {
+          inserted = fresh.filter((e) => !replaced.has(e));
+          results = results.map((e) => replaced.get(e) ?? e);
+        }
+      }
     } catch (cause) {
       throw new OpentrailError("WRITE_FAILED", "Failed to write audit event.", { cause });
     }
-    await runAfter(stored);
-    return stored;
+    await runAfter(inserted);
+    return results;
   }
 
   function normalizeQuery(q: QueryInput<string>): NormalizedQuery {
@@ -410,6 +476,10 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       out.actions = actions;
     }
     if (q.organizationId !== undefined) out.organizationId = q.organizationId;
+    if (q.traceId !== undefined) {
+      if (!isNonEmptyString(q.traceId)) bad("traceId must be a non-empty string.");
+      out.traceId = q.traceId;
+    }
     for (const key of ["from", "to"] as const) {
       const d = q[key];
       if (d === undefined) continue;

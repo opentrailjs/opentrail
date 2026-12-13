@@ -31,6 +31,7 @@ const textOnly = () =>
             (q.actorId === undefined || r.actorId === q.actorId) &&
             (q.actions === undefined || q.actions.includes(r.action)) &&
             (q.organizationId === undefined || r.organizationId === q.organizationId) &&
+            (q.traceId === undefined || r.traceId === q.traceId) &&
             (q.from === undefined || t >= q.from.getTime()) &&
             (q.to === undefined || t < q.to.getTime()) &&
             (q.cursor === undefined || r.id < q.cursor)

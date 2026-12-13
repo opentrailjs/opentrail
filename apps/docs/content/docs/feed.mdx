@@ -19,7 +19,7 @@ export const GET = (request: Request) => audit.handler(request);
 | `GET {basePath}/feed`       | `{ events, nextCursor, actions }`, newest first |
 | `GET {basePath}/events/:id` | One event, or 404                               |
 
-`/feed` takes `targetType` with `targetId`, `actorId`, `actorType`, `action` (repeat for several), `organizationId`, `from`, `to`, `limit` (up to 100) and `cursor`. `basePath` defaults to `/api/audit`. Set it in `opentrail()` to mount the feed somewhere else.
+`/feed` takes `targetType` with `targetId`, `actorId`, `actorType`, `action` (repeat for several), `organizationId`, `traceId`, `from`, `to`, `limit` (up to 100) and `cursor`. `basePath` defaults to `/api/audit`. Set it in `opentrail()` to mount the feed somewhere else.
 
 ## Who can read what
 

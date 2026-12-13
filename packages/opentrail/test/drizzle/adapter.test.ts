@@ -47,6 +47,35 @@ for (const target of testDatabases) {
       expect(await adapter.get(dropped.id)).toBeNull();
     });
 
+    it("skips a repeated idempotency key inside a transaction, which goes on and commits", async (t) => {
+      const { db, syncTransactions } = await ready();
+      if (syncTransactions) t.skip();
+      const audit = opentrail({ database: drizzleAdapter(db, { provider: target.provider }) });
+      const first = await audit.log({ action: "invoice.charged", idempotencyKey: "tx-job:charged" });
+      const after = makeEvent();
+      const adapter = drizzleAdapter(db, { provider: target.provider });
+      const again = await db.transaction(async (tx: unknown) => {
+        const repeat = await audit.log({ action: "invoice.charged", idempotencyKey: "tx-job:charged" }, { tx });
+        // A unique violation would have aborted a Postgres transaction here.
+        await adapter.insert([after], { tx });
+        return repeat;
+      });
+      expect(again?.id).toBe(first?.id);
+      expect(await adapter.get(after.id)).not.toBeNull();
+      expect(await adapter.getByIdempotencyKeys?.(["tx-job:charged"])).toHaveLength(1);
+    });
+
+    it("logs a job delivered twice at the same time once", async () => {
+      const { db } = await ready();
+      const audit = opentrail({ database: drizzleAdapter(db, { provider: target.provider }) });
+      const results = await Promise.all(
+        Array.from({ length: 5 }, () => audit.log({ action: "invoice.charged", idempotencyKey: "race:charged" })),
+      );
+      const ids = new Set(results.map((e) => e?.id));
+      expect(ids.size).toBe(1);
+      expect(await drizzleAdapter(db).getByIdempotencyKeys?.(["race:charged"])).toHaveLength(1);
+    });
+
     it("uses a custom table name", async () => {
       const { db } = await ready();
       const adapter = drizzleAdapter(db, { tableName: "team_audit" });

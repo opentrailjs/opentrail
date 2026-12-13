@@ -43,6 +43,32 @@ for (const target of testDatabases) {
       expect(await adapter.get(dropped.id)).toBeNull();
     });
 
+    it("skips a repeated idempotency key inside a transaction, which goes on and commits", async () => {
+      const { prisma } = await ready();
+      const audit = opentrail({ database: prismaAdapter(prisma) });
+      const adapter = prismaAdapter(prisma);
+      const first = await audit.log({ action: "invoice.charged", idempotencyKey: "tx-job:charged" });
+      const after = makeEvent();
+      const again = await prisma.$transaction(async (tx: unknown) => {
+        const repeat = await audit.log({ action: "invoice.charged", idempotencyKey: "tx-job:charged" }, { tx });
+        await adapter.insert([after], { tx });
+        return repeat;
+      });
+      expect(again?.id).toBe(first?.id);
+      expect(await adapter.get(after.id)).not.toBeNull();
+      expect(await adapter.getByIdempotencyKeys?.(["tx-job:charged"])).toHaveLength(1);
+    });
+
+    it("logs a job delivered twice at the same time once", async () => {
+      const { prisma } = await ready();
+      const audit = opentrail({ database: prismaAdapter(prisma) });
+      const results = await Promise.all(
+        Array.from({ length: 5 }, () => audit.log({ action: "invoice.charged", idempotencyKey: "race:charged" })),
+      );
+      expect(new Set(results.map((e) => e?.id)).size).toBe(1);
+      expect(await prismaAdapter(prisma).getByIdempotencyKeys?.(["race:charged"])).toHaveLength(1);
+    });
+
     it("uses another model, by name or by table name", async () => {
       const { prisma } = await ready();
       const byTable = prismaAdapter(prisma, { tableName: "team_audit" });

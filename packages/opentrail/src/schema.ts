@@ -23,6 +23,8 @@ const EVENT_FIELDS = new Set([
   "targetId",
   "targetName",
   "organizationId",
+  "traceId",
+  "idempotencyKey",
   "changes",
   "context",
   "metadata",

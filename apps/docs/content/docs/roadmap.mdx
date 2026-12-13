@@ -13,6 +13,7 @@ icon: Map
 - **Queues**: a signed context header, and `opentrail/kafka` and `opentrail/rabbitmq` to carry the actor and trace through Kafka and RabbitMQ.
 - **React**: `ActivityFeed`, `useActivity` and the shadcn/ui component.
 - **CLI**: `opentrail generate` for Drizzle and Prisma, with plugin columns and tables.
+- **Traces**: a `trace_id` column, `audit.query({ traceId })`, the feed grouping one trace, and an `idempotencyKey` that logs a repeated job once.
 - **Delivery**: sinks that send events after they commit, with retries and catch-up: `opentrail/webhook` and a Kafka sink.
 
 ## Next

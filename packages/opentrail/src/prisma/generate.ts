@@ -66,6 +66,8 @@ const COLUMNS: Column[] = [
   { field: "targetId", type: "String?", column: "target_id", db: { mysql: NAME } },
   { field: "targetName", type: "String?", column: "target_name", db: { mysql: TEXT } },
   { field: "organizationId", type: "String?", column: "organization_id", db: { mysql: NAME } },
+  { field: "traceId", type: "String?", column: "trace_id", db: { mysql: NAME } },
+  { field: "idempotencyKey", type: "String?", column: "idempotency_key", db: { mysql: NAME } },
   { field: "changes", type: "Json?" },
   { field: "context", type: "Json?" },
   { field: "metadata", type: "Json?" },
@@ -125,6 +127,8 @@ ${lines(provider, columns).join("\n")}
   @@index([targetType, targetId, ${at}], map: "${table}_target_idx")
   @@index([actorId, ${at}], map: "${table}_actor_idx")
   @@index([action, ${at}], map: "${table}_action_idx")
+  @@index([traceId, ${at}], map: "${table}_trace_idx")
+  @@unique([idempotencyKey], map: "${table}_idempotency_key_idx")
 ${pluginIndexes.map((l) => `${l}\n`).join("")}  @@map("${table}")
 }
 `;

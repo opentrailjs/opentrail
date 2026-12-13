@@ -43,6 +43,19 @@ The sentence comes from the `message` in `defineActions` when there is one (`"{a
 
 The markup is plain HTML with `data-opentrail` attributes (`item`, `message`, `actor`, `target`, `time`, `changes`) and `className` props, so you can style it with CSS or Tailwind. `ActivityItem` and `ChangeList` can be used on their own.
 
+## Traces
+
+When several events share a `context.traceId`, like a request and the jobs it sent to a queue, the feed shows them as one item: a label, "3 steps of one action", over the steps from first to last. The item sits where its newest step happened. Change the label with `traceLabel`, or pass `groupTraces={false}` to list every event on its own:
+
+```tsx
+<ActivityFeed client={opentrailClient} organizationId={org.id} traceLabel={(events) => `${events.length} steps`} />
+
+// Only the events of one trace
+<ActivityFeed client={opentrailClient} traceId={traceId} groupTraces={false} />
+```
+
+A group is an `<li data-opentrail="trace">` with a `trace-label` and a `trace-steps` list. With `useActivity`, `groupByTrace(events)` does the same grouping for your own markup.
+
 ## Your own design
 
 `useActivity` is the feed without markup:

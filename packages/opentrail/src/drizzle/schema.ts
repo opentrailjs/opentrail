@@ -5,14 +5,24 @@ import {
   int as mysqlInt,
   mysqlTable,
   text as mysqlText,
+  uniqueIndex as mysqlUniqueIndex,
   varchar,
 } from "drizzle-orm/mysql-core";
-import { jsonb, index as pgIndex, integer as pgInteger, pgTable, text as pgText, timestamp } from "drizzle-orm/pg-core";
+import {
+  jsonb,
+  index as pgIndex,
+  integer as pgInteger,
+  pgTable,
+  text as pgText,
+  uniqueIndex as pgUniqueIndex,
+  timestamp,
+} from "drizzle-orm/pg-core";
 import {
   index as sqliteIndex,
   integer as sqliteInteger,
   sqliteTable,
   text as sqliteText,
+  uniqueIndex as sqliteUniqueIndex,
 } from "drizzle-orm/sqlite-core";
 import type { ActorType, FieldDef, JsonObject, Outcome } from "../index";
 import { fieldColumns, fieldIndexes } from "./fields";
@@ -27,6 +37,8 @@ export function indexNames(tableName: string) {
     target: `${tableName}_target_idx`,
     actor: `${tableName}_actor_idx`,
     action: `${tableName}_action_idx`,
+    trace: `${tableName}_trace_idx`,
+    idempotencyKey: `${tableName}_idempotency_key_idx`,
   };
 }
 
@@ -48,6 +60,8 @@ export function pgAuditTable(tableName = "audit_event", fields: Record<string, F
       targetId: pgText("target_id"),
       targetName: pgText("target_name"),
       organizationId: pgText("organization_id"),
+      traceId: pgText("trace_id"),
+      idempotencyKey: pgText("idempotency_key"),
       changes: jsonb("changes").$type<JsonObject>(),
       context: jsonb("context").$type<JsonObject>(),
       metadata: jsonb("metadata").$type<JsonObject>(),
@@ -60,6 +74,8 @@ export function pgAuditTable(tableName = "audit_event", fields: Record<string, F
       pgIndex(idx.target).on(t.targetType, t.targetId, t.occurredAt.desc()),
       pgIndex(idx.actor).on(t.actorId, t.occurredAt.desc()),
       pgIndex(idx.action).on(t.action, t.occurredAt.desc()),
+      pgIndex(idx.trace).on(t.traceId, t.occurredAt.desc()),
+      pgUniqueIndex(idx.idempotencyKey).on(t.idempotencyKey),
     ],
   );
 }
@@ -82,6 +98,8 @@ export function mysqlAuditTable(tableName = "audit_event", fields: Record<string
       targetId: varchar("target_id", { length: 255 }),
       targetName: mysqlText("target_name"),
       organizationId: varchar("organization_id", { length: 255 }),
+      traceId: varchar("trace_id", { length: 255 }),
+      idempotencyKey: varchar("idempotency_key", { length: 255 }),
       changes: json("changes").$type<JsonObject>(),
       context: json("context").$type<JsonObject>(),
       metadata: json("metadata").$type<JsonObject>(),
@@ -94,6 +112,8 @@ export function mysqlAuditTable(tableName = "audit_event", fields: Record<string
       mysqlIndex(idx.target).on(t.targetType, t.targetId, t.occurredAt),
       mysqlIndex(idx.actor).on(t.actorId, t.occurredAt),
       mysqlIndex(idx.action).on(t.action, t.occurredAt),
+      mysqlIndex(idx.trace).on(t.traceId, t.occurredAt),
+      mysqlUniqueIndex(idx.idempotencyKey).on(t.idempotencyKey),
     ],
   );
 }
@@ -116,6 +136,8 @@ export function sqliteAuditTable(tableName = "audit_event", fields: Record<strin
       targetId: sqliteText("target_id"),
       targetName: sqliteText("target_name"),
       organizationId: sqliteText("organization_id"),
+      traceId: sqliteText("trace_id"),
+      idempotencyKey: sqliteText("idempotency_key"),
       changes: sqliteText("changes", { mode: "json" }).$type<JsonObject>(),
       context: sqliteText("context", { mode: "json" }).$type<JsonObject>(),
       metadata: sqliteText("metadata", { mode: "json" }).$type<JsonObject>(),
@@ -128,6 +150,8 @@ export function sqliteAuditTable(tableName = "audit_event", fields: Record<strin
       sqliteIndex(idx.target).on(t.targetType, t.targetId, t.occurredAt),
       sqliteIndex(idx.actor).on(t.actorId, t.occurredAt),
       sqliteIndex(idx.action).on(t.action, t.occurredAt),
+      sqliteIndex(idx.trace).on(t.traceId, t.occurredAt),
+      sqliteUniqueIndex(idx.idempotencyKey).on(t.idempotencyKey),
     ],
   );
 }

@@ -30,6 +30,8 @@ export function makeEvent(overrides: Partial<StoredEvent> = {}): StoredEvent {
     targetId: "inv_1",
     targetName: null,
     organizationId: null,
+    traceId: null,
+    idempotencyKey: null,
     changes: null,
     context: null,
     metadata: null,
@@ -129,6 +131,53 @@ export function runAdapterTests(source: AdapterSource, options: AdapterTestOptio
       ]);
       expect(await ids({ organizationId: "org_2" })).toEqual([c.id]);
       expect(await ids({ targetType: "invoice", targetId: "inv_1", organizationId: "org_1" })).toEqual([a.id]);
+    });
+
+    it("stores the trace id and idempotency key and filters by trace", async () => {
+      const trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+      const a = makeEvent({ traceId: trace, idempotencyKey: "job_1:invoice.charged" });
+      const b = makeEvent({ traceId: "0af7651916cd43dd8448eb211c80319c" });
+      const c = makeEvent({ traceId: trace, organizationId: "org_1" });
+      await adapter.insert([a, b, c]);
+      expect(await adapter.get(a.id)).toEqual(a);
+      const ids = async (q: Omit<Parameters<OpentrailAdapter["query"]>[0], "limit">) =>
+        (await adapter.query({ limit: 10, ...q })).events.map((e) => e.id);
+      expect(await ids({ traceId: trace })).toEqual([c.id, a.id]);
+      expect(await ids({ traceId: trace, organizationId: "org_1" })).toEqual([c.id]);
+      expect(await ids({ traceId: "unknown" })).toEqual([]);
+    });
+
+    it("skips an event whose idempotency key is already stored", async (ctx) => {
+      if (!adapter.getByIdempotencyKeys) return ctx.skip();
+      const first = makeEvent({ idempotencyKey: "job_1:invoice.charged" });
+      await adapter.insert([first]);
+      const again = makeEvent({ idempotencyKey: "job_1:invoice.charged", actorId: "user_2" });
+      const other = makeEvent({ idempotencyKey: "job_2:invoice.charged" });
+      const plain = [makeEvent(), makeEvent()];
+      await adapter.insert([again, other, ...plain]);
+      const { events } = await adapter.query({ limit: 10 });
+      expect(events.map((e) => e.id).sort()).toEqual([first.id, other.id, ...plain.map((e) => e.id)].sort());
+      expect(await adapter.get(again.id)).toBeNull();
+    });
+
+    it("skips a repeated idempotency key inside one insert", async (ctx) => {
+      if (!adapter.getByIdempotencyKeys) return ctx.skip();
+      const a = makeEvent({ idempotencyKey: "same" });
+      const b = makeEvent({ idempotencyKey: "same" });
+      await adapter.insert([a, b]);
+      const { events } = await adapter.query({ limit: 10 });
+      expect(events.map((e) => e.id)).toEqual([a.id]);
+    });
+
+    it("finds events by idempotency key", async (ctx) => {
+      if (!adapter.getByIdempotencyKeys) return ctx.skip();
+      const a = makeEvent({ idempotencyKey: "k1" });
+      const b = makeEvent({ idempotencyKey: "k2" });
+      await adapter.insert([a, b, makeEvent()]);
+      const found = await adapter.getByIdempotencyKeys(["k1", "k2", "k3"]);
+      expect(found.map((e) => e.id).sort()).toEqual([a.id, b.id].sort());
+      expect(found.find((e) => e.id === a.id)).toEqual(a);
+      expect(await adapter.getByIdempotencyKeys([])).toEqual([]);
     });
 
     it("filters by time, from inclusive and to exclusive", async () => {

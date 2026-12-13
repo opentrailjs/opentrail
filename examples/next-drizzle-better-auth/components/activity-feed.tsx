@@ -5,6 +5,7 @@ import {
   ChangeList,
   describeEvent,
   type FeedParams,
+  groupByTrace,
   type OpentrailClient,
   relativeTime,
   useActivity,
@@ -46,7 +47,42 @@ function Sentence({
   );
 }
 
-/** Activity feed for shadcn/ui apps. Edit it freely: it is your code now. */
+function Item({
+  event,
+  actions,
+  showTarget,
+}: {
+  event: AuditEvent;
+  actions: Record<string, { message?: string }>;
+  showTarget: boolean;
+}) {
+  return (
+    <li className="relative">
+      <span
+        className={cx(
+          "absolute -left-[21px] top-1.5 size-2 rounded-full",
+          event.outcome === "failure" ? "bg-destructive" : "bg-primary",
+        )}
+      />
+      <Sentence event={event} actions={actions} showTarget={showTarget} />
+      <time
+        dateTime={event.occurredAt.toISOString()}
+        title={event.occurredAt.toLocaleString()}
+        className="text-xs text-muted-foreground"
+      >
+        {relativeTime(event.occurredAt)}
+      </time>
+      {event.changes && Object.keys(event.changes).length > 1 && (
+        <ChangeList changes={event.changes} className="mt-1 space-y-0.5 text-xs text-muted-foreground" />
+      )}
+    </li>
+  );
+}
+
+/**
+ * Activity feed for shadcn/ui apps. The events of one trace, such as an API
+ * call and the jobs it started, show as one entry. Edit it freely: it is your code now.
+ */
 export function ActivityFeed({ client, showTarget, refreshInterval, className, ...params }: ActivityFeedProps) {
   const feed = useActivity({ client, ...params, ...(refreshInterval ? { refreshInterval } : {}) });
   const nameTarget = showTarget ?? !params.target;
@@ -76,27 +112,23 @@ export function ActivityFeed({ client, showTarget, refreshInterval, className, .
   return (
     <div className={className}>
       <ol className="relative space-y-4 border-l border-border pl-4">
-        {feed.events.map((event) => (
-          <li key={event.id} className="relative">
-            <span
-              className={cx(
-                "absolute -left-[21px] top-1.5 size-2 rounded-full",
-                event.outcome === "failure" ? "bg-destructive" : "bg-primary",
-              )}
-            />
-            <Sentence event={event} actions={feed.actions} showTarget={nameTarget} />
-            <time
-              dateTime={event.occurredAt.toISOString()}
-              title={event.occurredAt.toLocaleString()}
-              className="text-xs text-muted-foreground"
-            >
-              {relativeTime(event.occurredAt)}
-            </time>
-            {event.changes && Object.keys(event.changes).length > 1 && (
-              <ChangeList changes={event.changes} className="mt-1 space-y-0.5 text-xs text-muted-foreground" />
-            )}
-          </li>
-        ))}
+        {groupByTrace(feed.events).map(({ traceId, events }) => {
+          const [first] = events;
+          if (events.length === 1 && first) {
+            return <Item key={first.id} event={first} actions={feed.actions} showTarget={nameTarget} />;
+          }
+          return (
+            <li key={`trace:${traceId}`} className="relative">
+              <span className="absolute -left-[21px] top-1.5 size-2 rounded-full bg-primary" />
+              <p className="text-xs font-medium text-muted-foreground">{events.length} steps of one action</p>
+              <ol className="relative mt-2 space-y-3 border-l border-dashed border-border pl-4">
+                {events.map((event) => (
+                  <Item key={event.id} event={event} actions={feed.actions} showTarget={nameTarget} />
+                ))}
+              </ol>
+            </li>
+          );
+        })}
       </ol>
       {feed.hasMore && (
         <button

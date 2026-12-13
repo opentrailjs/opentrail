@@ -13,6 +13,8 @@ export interface HandlerQuery {
   actor?: { id: string; type?: ActorType };
   action?: string[];
   organizationId?: string;
+  /** Events of one trace. */
+  traceId?: string;
   /** Inclusive. */
   from?: Date;
   /** Exclusive. */
@@ -69,6 +71,7 @@ export interface ScopedQuery {
   actor?: { id: string; type?: ActorType };
   action?: string | string[];
   organizationId?: string;
+  traceId?: string;
   from?: Date;
   to?: Date;
   limit?: number;
@@ -160,6 +163,8 @@ function parseQuery(url: URL, endpoint: string, params: Record<string, string>):
   if (actions.length > 0) q.action = actions;
   const organizationId = text("organizationId");
   if (organizationId !== undefined) q.organizationId = organizationId;
+  const traceId = text("traceId");
+  if (traceId !== undefined) q.traceId = traceId;
   for (const key of ["from", "to"] as const) {
     const v = text(key);
     if (v === undefined) continue;
@@ -273,6 +278,7 @@ function toScopedQuery(q: HandlerQuery): ScopedQuery {
   if (q.actor) out.actor = q.actor;
   if (q.action) out.action = q.action;
   if (q.organizationId !== undefined) out.organizationId = q.organizationId;
+  if (q.traceId !== undefined) out.traceId = q.traceId;
   if (q.from) out.from = q.from;
   if (q.to) out.to = q.to;
   if (q.limit !== undefined) out.limit = q.limit;

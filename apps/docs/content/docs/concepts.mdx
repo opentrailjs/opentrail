@@ -20,6 +20,7 @@ interface AuditEvent {
   context?: { ip?: string; userAgent?: string; requestId?: string; traceId?: string; source?: string };
   organizationId?: string; // the tenant: every query can be scoped by it
   metadata?: Record<string, unknown>;
+  idempotencyKey?: string; // the same key is only ever logged once
   schemaVersion: 1;
 }
 ```
@@ -54,6 +55,12 @@ await audit.logMany([event1, event2]); // one insert
 ```
 
 Fields you leave out come from the current context. The actor defaults to the context actor, then to `{ type: "system", id: "system" }`.
+
+Pass an `idempotencyKey` when the same work can run twice, like a queue message delivered again. The first event with a key is stored, and every later `log()` with that key returns the stored event instead of adding a second one. Keys are unique across the whole table, up to 255 characters. See [the duplicate guard](/docs/queues#the-duplicate-guard).
+
+```ts
+await audit.log({ action: "invoice.paid", target, idempotencyKey: `payment:${payment.id}` });
+```
 
 ## Context
 
@@ -104,7 +111,11 @@ const next = await audit.query({ target: { type: "invoice", id }, cursor: nextCu
 const one = await audit.get(eventId);
 ```
 
-Events come newest first. Filter by target, actor, action, organization and time.
+Events come newest first. Filter by target, actor, action, organization, trace and time.
+
+```ts
+const steps = await audit.query({ traceId: event.context?.traceId }); // every event of one piece of work
+```
 
 ## Errors and transactions
 

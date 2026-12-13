@@ -14,6 +14,16 @@ describe("generatePrismaModel", () => {
     expect(source).toContain('@@index([organizationId, occurredAt(sort: Desc)], map: "audit_log_organization_idx")');
   });
 
+  it("adds the trace index and a unique idempotency key", () => {
+    const source = generatePrismaModel({ provider: "pg" });
+    expect(source).toContain('traceId        String?  @map("trace_id")');
+    expect(source).toContain('@@index([traceId, occurredAt(sort: Desc)], map: "audit_event_trace_idx")');
+    expect(source).toContain('@@unique([idempotencyKey], map: "audit_event_idempotency_key_idx")');
+    expect(generatePrismaModel({ provider: "mysql" })).toMatch(
+      /idempotencyKey\s+String\?\s+@map\("idempotency_key"\) @db\.VarChar\(255\)/,
+    );
+  });
+
   it("uses each database's column types", () => {
     expect(generatePrismaModel({ provider: "pg" })).toContain("@db.Timestamptz(3)");
     expect(generatePrismaModel({ provider: "mysql" })).toContain("@db.VarChar(36)");

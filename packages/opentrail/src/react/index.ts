@@ -32,4 +32,5 @@ export {
   type Segment,
   targetName,
 } from "./format";
+export { type ActivityGroup, groupByTrace } from "./trace";
 export { type ActivityStatus, type UseActivityOptions, type UseActivityResult, useActivity } from "./use-activity";

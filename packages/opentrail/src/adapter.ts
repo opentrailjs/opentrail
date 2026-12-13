@@ -33,10 +33,13 @@ export interface CreateAdapterConfig {
   supportsJSON?: boolean;
   /** Set to `false` when the database has no date type. Dates are then stored as ISO text. */
   supportsDates?: boolean;
+  /** Insert the rows. Skip, without an error, a row whose `idempotencyKey` is already stored or comes twice. */
   insert(rows: AdapterRow[], opts: { tx?: unknown; tableName: string }): Promise<void>;
   /** Return at most `q.limit` rows matching the query, newest first (by `id`, descending). */
   query(q: NormalizedQuery, opts: { tableName: string }): Promise<AdapterRow[]>;
   get(id: string, opts: { tableName: string }): Promise<AdapterRow | null>;
+  /** Rows whose `idempotencyKey` is one of `keys`. Leave it out if the table has no unique index on that column. */
+  getByIdempotencyKeys?(keys: string[], opts: { tx?: unknown; tableName: string }): Promise<AdapterRow[]>;
   schema?: OpentrailAdapter["schema"];
   /** Gets the plugins' columns and tables once, before any read or write. */
   configure?(schema: OpentrailSchema): void;
@@ -137,6 +140,8 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
     targetId: r.targetId === null || r.targetId === undefined ? null : String(r.targetId),
     targetName: r.targetName ?? null,
     organizationId: r.organizationId ?? null,
+    traceId: r.traceId === null || r.traceId === undefined ? null : String(r.traceId),
+    idempotencyKey: r.idempotencyKey === null || r.idempotencyKey === undefined ? null : String(r.idempotencyKey),
     changes: parseJson(r.changes),
     context: parseJson(r.context),
     metadata: parseJson(r.metadata),
@@ -166,7 +171,14 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
     },
   };
   if (config.schema) adapter.schema = config.schema;
-  const { readAfter, getRow, upsertRow } = config;
+  const { readAfter, getRow, upsertRow, getByIdempotencyKeys } = config;
+  if (getByIdempotencyKeys) {
+    adapter.getByIdempotencyKeys = async (keys, opts) => {
+      if (keys.length === 0) return [];
+      const rows = await getByIdempotencyKeys(keys, { tx: opts?.tx, tableName });
+      return rows.map(fromRow);
+    };
+  }
   if (readAfter) {
     adapter.readAfter = async (opts) => {
       const rows = await readAfter(opts, { tableName });

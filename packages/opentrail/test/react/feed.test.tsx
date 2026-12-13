@@ -1,7 +1,15 @@
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Authorize, defineActions, memoryAdapter, opentrail } from "../../src/index";
-import { ActivityFeed, ChangeList, createOpentrailClient, OpentrailClientError, useActivity } from "../../src/react";
+import {
+  ActivityFeed,
+  ChangeList,
+  createOpentrailClient,
+  feedSearchParams,
+  groupByTrace,
+  OpentrailClientError,
+  useActivity,
+} from "../../src/react";
 
 afterEach(cleanup);
 
@@ -134,6 +142,92 @@ describe("ActivityFeed", () => {
       />,
     );
     expect((await screen.findByRole("link")).textContent).toBe("Abebe mailed INV-1");
+  });
+});
+
+describe("trace view", () => {
+  const TRACE = "4bf92f3577b34da6a3ce929d0e0e4736";
+  const worker = { type: "system" as const, id: "billing-worker", name: "Billing worker" };
+
+  async function story(audit: ReturnType<typeof setup>["audit"]) {
+    await audit.log({
+      action: "invoice.created",
+      actor: abebe,
+      target: { type: "invoice", id: "inv_0", name: "INV-0" },
+    });
+    await audit.withContext({ traceId: TRACE }, async () => {
+      await audit.log({
+        action: "invoice.updated",
+        actor: abebe,
+        target: invoice,
+        changes: { status: { before: "draft", after: "paid" } },
+      });
+      await audit.log({ action: "invoice.sent", actor: worker, target: invoice });
+    });
+    await audit.log({
+      action: "invoice.created",
+      actor: abebe,
+      target: { type: "invoice", id: "inv_2", name: "INV-2" },
+    });
+  }
+
+  it("groups one trace into one entry that reads oldest first", async () => {
+    const { audit, client } = setup();
+    await story(audit);
+    const { container } = render(<ActivityFeed client={client} />);
+    await screen.findByText("2 steps of one action");
+    const list = container.querySelector("[data-opentrail=list]") as HTMLElement;
+    const top = [...list.children].map((li) => li.getAttribute("data-opentrail"));
+    expect(top).toEqual(["item", "trace", "item"]);
+    const trace = list.querySelector("[data-opentrail=trace]") as HTMLElement;
+    expect(trace.getAttribute("data-trace-id")).toBe(TRACE);
+    expect([...trace.querySelectorAll("[data-opentrail=message]")].map((m) => m.textContent)).toEqual([
+      "Abebe changed status on invoice INV-1 from draft to paid",
+      "Billing worker sent invoice INV-1",
+    ]);
+  });
+
+  it("can show every event on its own, and take its own label", async () => {
+    const { audit, client } = setup();
+    await story(audit);
+    const { container, unmount } = render(<ActivityFeed client={client} groupTraces={false} />);
+    await waitFor(() => expect(container.querySelectorAll("[data-opentrail=item]")).toHaveLength(4));
+    expect(container.querySelector("[data-opentrail=trace]")).toBeNull();
+    unmount();
+    render(<ActivityFeed client={client} traceLabel={(events) => `Paid in ${events.length} steps`} />);
+    expect(await screen.findByText("Paid in 2 steps")).toBeTruthy();
+  });
+
+  it("reads one trace with traceId", async () => {
+    const { audit, client, handler } = setup();
+    await story(audit);
+    render(<ActivityFeed client={client} traceId={TRACE} />);
+    await screen.findByText("2 steps of one action");
+    expect(handler.mock.calls[0]?.[0]).toContain(`traceId=${TRACE}`);
+    expect(screen.getAllByRole("listitem")).toHaveLength(3);
+  });
+
+  it("groupByTrace keeps lone events in place and joins a trace split by paging", () => {
+    const at = (ms: number) => new Date(1_700_000_000_000 + ms);
+    const ev = (id: string, ms: number, traceId?: string) => ({
+      id,
+      occurredAt: at(ms),
+      action: "invoice.updated",
+      outcome: "success" as const,
+      actor: abebe,
+      schemaVersion: 1 as const,
+      ...(traceId ? { context: { traceId } } : {}),
+    });
+    // Newest first, as the feed holds them: "c" and "a" share a trace with a lone event between.
+    const groups = groupByTrace([ev("d", 4), ev("c", 3, "t1"), ev("b", 2), ev("a", 1, "t1")]);
+    expect(groups.map((g) => g.events.map((e) => e.id))).toEqual([["d"], ["a", "c"], ["b"]]);
+    expect(groups[1]?.traceId).toBe("t1");
+    expect(groups[1]?.latestAt).toEqual(at(3));
+    expect(groups[0]?.traceId).toBeUndefined();
+  });
+
+  it("sends traceId in the query string", () => {
+    expect(feedSearchParams({ traceId: TRACE }).get("traceId")).toBe(TRACE);
   });
 });
 

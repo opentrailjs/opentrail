@@ -76,4 +76,34 @@ A refused header also logs a warning. Set `contextMaxAge` in seconds if jobs can
 
 Every event can carry a `context.traceId`, shared by all the events of one piece of work. `requestContext` and the framework helpers read it from a W3C `traceparent` header when there is one, so events line up with your OpenTelemetry traces, and make a new one otherwise. A worker that gets no header starts a new trace for the job.
 
+The trace id is stored in its own indexed `trace_id` column, so you can read back everything one request and its jobs did:
+
+```ts
+const { events } = await audit.query({ traceId });
+```
+
+The feed takes `?traceId=` too, and [`ActivityFeed`](/docs/react#traces) shows the events of one trace as one item with its steps.
+
+## The duplicate guard
+
+Kafka and RabbitMQ deliver at least once, so a job can run twice after a retry or a rebalance. Give each event an `idempotencyKey` made from the message, and the second run logs nothing new: `log()` returns the event that was stored the first time, and plugin `after` hooks and sinks see it only once. This holds when both runs happen at the same moment, because the key has a unique index in the table.
+
+```ts title="Kafka"
+eachMessage: kafkaSource(audit, async ({ topic, partition, message }) => {
+  await audit.log({ action: "invoice.paid", target, idempotencyKey: `${topic}:${partition}:${message.offset}` });
+}),
+```
+
+```ts title="RabbitMQ"
+rabbitSource(
+  audit,
+  async (msg) => {
+    await audit.log({ action: "invoice.paid", target, idempotencyKey: `rabbitmq:${msg.properties.messageId}` });
+  },
+  { channel },
+),
+```
+
+If one message logs several events, add the action or a step name to each key. A key that comes back with no stored event is logged as usual, and an adapter without `getByIdempotencyKeys` throws a `CONFIG` error when a key is passed.
+
 The [queue example](https://github.com/opentrailjs/opentrail/tree/main/examples/queue-memory) runs the whole flow in memory, including a forged message, and the [broker example](https://github.com/opentrailjs/opentrail/tree/main/examples/queue-brokers) runs it through real Kafka and RabbitMQ.

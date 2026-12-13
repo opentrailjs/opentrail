@@ -13,6 +13,13 @@ export function toJsonObject(value: Record<string, unknown> | undefined, field: 
   return JSON.parse(text) as JsonObject;
 }
 
+/** The context as stored: `traceId` has its own column. */
+function contextWithoutTrace(context: AuditEvent["context"]): Record<string, unknown> | undefined {
+  if (!context) return undefined;
+  const { traceId: _traceId, ...rest } = context;
+  return Object.keys(rest).length > 0 ? rest : undefined;
+}
+
 /** Flattens an event into the columns adapters store. */
 export function toStoredEvent(event: AuditEvent): StoredEvent {
   return {
@@ -28,8 +35,10 @@ export function toStoredEvent(event: AuditEvent): StoredEvent {
     targetId: event.target?.id ?? null,
     targetName: event.target?.name ?? null,
     organizationId: event.organizationId ?? null,
+    traceId: event.context?.traceId ?? null,
+    idempotencyKey: event.idempotencyKey ?? null,
     changes: toJsonObject(event.changes, "changes"),
-    context: toJsonObject(event.context as Record<string, unknown> | undefined, "context"),
+    context: toJsonObject(contextWithoutTrace(event.context), "context"),
     metadata: toJsonObject(event.metadata, "metadata"),
     schemaVersion: event.schemaVersion,
     ...(event.fields && Object.keys(event.fields).length > 0 ? { fields: { ...event.fields } } : {}),
@@ -54,7 +63,13 @@ export function fromStoredEvent<A extends string = string>(row: StoredEvent): Au
   }
   if (row.organizationId !== null) event.organizationId = row.organizationId;
   if (row.changes !== null) event.changes = row.changes as AuditEvent["changes"];
-  if (row.context !== null) event.context = row.context as AuditEvent["context"];
+  if (row.context !== null || row.traceId) {
+    event.context = {
+      ...(row.context ?? {}),
+      ...(row.traceId ? { traceId: row.traceId } : {}),
+    } as AuditEvent["context"];
+  }
+  if (row.idempotencyKey) event.idempotencyKey = row.idempotencyKey;
   if (row.metadata !== null) event.metadata = row.metadata;
   if (row.fields) {
     const fields: Record<string, FieldValue> = {};

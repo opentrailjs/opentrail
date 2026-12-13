@@ -51,6 +51,7 @@ export function useActivity<A extends string = string>(options: UseActivityOptio
     params.actor,
     params.action,
     params.organizationId,
+    params.traceId,
     params.from instanceof Date ? params.from.toISOString() : params.from,
     params.to instanceof Date ? params.to.toISOString() : params.to,
     params.limit,

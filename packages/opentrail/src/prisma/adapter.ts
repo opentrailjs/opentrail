@@ -20,6 +20,11 @@ export interface PrismaAdapterOptions extends AdapterOptions {
 }
 
 const JSON_FIELDS = ["changes", "context", "metadata"] as const;
+
+const hasKey = (row: Record<string, unknown>) => row.idempotencyKey !== null && row.idempotencyKey !== undefined;
+
+/** Prisma's error for a unique constraint. */
+const isUniqueViolation = (error: unknown) => (error as { code?: unknown } | null)?.code === "P2002";
 const MODEL_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/;
 
 /**
@@ -77,7 +82,42 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
         for (const f of jsonFields) if (out[f] === null || out[f] === undefined) delete out[f];
         return out;
       });
-      await delegate(tx ?? prisma).createMany({ data });
+      const d = delegate(tx ?? prisma);
+      if (!data.some(hasKey)) {
+        await d.createMany({ data });
+        return;
+      }
+      const provider = readProvider(prisma);
+      if (provider === "pg" || provider === "mysql") {
+        // ON CONFLICT DO NOTHING / INSERT IGNORE under the hood: a repeat never aborts the caller's transaction.
+        await d.createMany({ data, skipDuplicates: true });
+        return;
+      }
+      // SQLite has no skipDuplicates: leave out keys that are stored or repeated, and try once more if another write won.
+      const fresh = async () => {
+        const keys = [...new Set(data.filter(hasKey).map((r) => r.idempotencyKey as string))];
+        const stored = await d.findMany({ where: { idempotencyKey: { in: keys } }, select: { idempotencyKey: true } });
+        const seen = new Set<unknown>(stored.map((r: { idempotencyKey: string }) => r.idempotencyKey));
+        return data.filter((r) => {
+          if (!hasKey(r)) return true;
+          if (seen.has(r.idempotencyKey)) return false;
+          seen.add(r.idempotencyKey);
+          return true;
+        });
+      };
+      for (let attempt = 0; ; attempt++) {
+        const rows = await fresh();
+        if (rows.length === 0) return;
+        try {
+          await d.createMany({ data: rows });
+          return;
+        } catch (error) {
+          if (attempt > 0 || !isUniqueViolation(error)) throw error;
+        }
+      }
+    },
+    async getByIdempotencyKeys(keys, { tx }) {
+      return (await delegate(tx ?? prisma).findMany({ where: { idempotencyKey: { in: keys } } })) as AdapterRow[];
     },
     async query(q) {
       const and: Record<string, unknown>[] = [];
@@ -87,6 +127,7 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       if (q.actorId !== undefined) and.push({ actorId: q.actorId });
       if (q.actions !== undefined) and.push({ action: { in: q.actions } });
       if (q.organizationId !== undefined) and.push({ organizationId: q.organizationId });
+      if (q.traceId !== undefined) and.push({ traceId: q.traceId });
       if (q.from !== undefined) and.push({ occurredAt: { gte: q.from } });
       if (q.to !== undefined) and.push({ occurredAt: { lt: q.to } });
       if (q.cursor !== undefined) {

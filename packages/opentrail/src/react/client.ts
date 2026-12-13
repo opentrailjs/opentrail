@@ -21,6 +21,8 @@ export interface FeedParams<A extends string = string> {
   actor?: { id: string; type?: ActorType };
   action?: A | readonly A[];
   organizationId?: string;
+  /** Every event of one trace: an API call and the jobs it started. */
+  traceId?: string;
   /** Inclusive. */
   from?: Date | string;
   /** Exclusive. */
@@ -97,6 +99,7 @@ export function feedSearchParams(params: FeedParams = {}): URLSearchParams {
     params.action === undefined ? [] : typeof params.action === "string" ? [params.action] : params.action;
   for (const a of actions) sp.append("action", a);
   if (params.organizationId) sp.set("organizationId", params.organizationId);
+  if (params.traceId) sp.set("traceId", params.traceId);
   if (params.from !== undefined) sp.set("from", toIso(params.from));
   if (params.to !== undefined) sp.set("to", toIso(params.to));
   if (params.limit !== undefined) sp.set("limit", String(params.limit));

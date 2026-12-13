@@ -17,6 +17,7 @@ function matches(e: AdapterRow, q: NormalizedQuery): boolean {
   if (q.actorId !== undefined && e.actorId !== q.actorId) return false;
   if (q.actions !== undefined && !q.actions.includes(e.action)) return false;
   if (q.organizationId !== undefined && e.organizationId !== q.organizationId) return false;
+  if (q.traceId !== undefined && e.traceId !== q.traceId) return false;
   const at = new Date(e.occurredAt).getTime();
   if (q.from !== undefined && at < q.from.getTime()) return false;
   if (q.to !== undefined && at >= q.to.getTime()) return false;
@@ -32,7 +33,19 @@ export function memoryAdapter(): MemoryAdapter {
   const base = createAdapter({
     id: "memory",
     async insert(newRows) {
-      rows.push(...structuredClone(newRows));
+      const keys = new Set(rows.map((r) => r.idempotencyKey).filter((k) => k !== null && k !== undefined));
+      for (const row of newRows) {
+        if (row.idempotencyKey !== null && row.idempotencyKey !== undefined) {
+          if (keys.has(row.idempotencyKey)) continue;
+          keys.add(row.idempotencyKey);
+        }
+        rows.push(structuredClone(row));
+      }
+    },
+    async getByIdempotencyKeys(keys) {
+      return rows
+        .filter((r) => r.idempotencyKey !== null && keys.includes(r.idempotencyKey as string))
+        .map((r) => structuredClone(r));
     },
     async query(q) {
       const out: AdapterRow[] = [];

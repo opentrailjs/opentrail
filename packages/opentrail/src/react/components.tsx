@@ -2,6 +2,7 @@ import { type ReactNode, useEffect, useState } from "react";
 import type { ActionMap, AuditEvent, Changes } from "../index";
 import type { FeedParams, OpentrailClient } from "./client";
 import { describeEvent, formatValue, humanize, relativeTime, type Segment } from "./format";
+import { type ActivityGroup, groupByTrace } from "./trace";
 import { useActivity } from "./use-activity";
 
 /** Replace the sentence for one action, e.g. to add a link. */
@@ -123,9 +124,18 @@ export interface ActivityFeedProps<A extends string = string> extends Omit<FeedP
   error?: ReactNode | ((error: Error) => ReactNode);
   /** Text of the button that loads older events. */
   loadMoreLabel?: string;
+  /**
+   * Show the events of one trace, such as an API call and the jobs it started,
+   * as one entry that reads oldest first. Default `true`.
+   */
+  groupTraces?: boolean;
+  /** The line above a grouped trace. Default "3 steps of one action". */
+  traceLabel?: (events: AuditEvent[]) => ReactNode;
   className?: string;
   itemClassName?: string;
 }
+
+const defaultTraceLabel = (events: AuditEvent[]) => `${events.length} steps of one action`;
 
 /**
  * A ready-made activity feed.
@@ -144,6 +154,8 @@ export function ActivityFeed<A extends string = string>({
   loading = "Loading activity...",
   error: errorView,
   loadMoreLabel = "Load more",
+  groupTraces = true,
+  traceLabel = defaultTraceLabel,
   className,
   itemClassName,
   ...params
@@ -180,20 +192,39 @@ export function ActivityFeed<A extends string = string>({
     );
   }
 
+  const item = (event: AuditEvent<A>) => (
+    <ActivityItem
+      key={event.id}
+      event={event}
+      actions={feed.actions}
+      showTarget={nameTarget}
+      {...(showChanges !== undefined ? { showChanges } : {})}
+      {...(messages ? { messages } : {})}
+      {...(itemClassName ? { className: itemClassName } : {})}
+    />
+  );
+  const groups: ActivityGroup<A>[] = groupTraces
+    ? groupByTrace(feed.events)
+    : feed.events.map((event) => ({ events: [event], latestAt: event.occurredAt }));
+
   return (
     <div data-opentrail="feed" data-state="ready" className={className}>
       <ol data-opentrail="list">
-        {feed.events.map((event) => (
-          <ActivityItem
-            key={event.id}
-            event={event}
-            actions={feed.actions}
-            showTarget={nameTarget}
-            {...(showChanges !== undefined ? { showChanges } : {})}
-            {...(messages ? { messages } : {})}
-            {...(itemClassName ? { className: itemClassName } : {})}
-          />
-        ))}
+        {groups.map((group) => {
+          const [first] = group.events;
+          if (group.events.length === 1 && first) return item(first);
+          return (
+            <li
+              key={`trace:${group.traceId}`}
+              data-opentrail="trace"
+              data-trace-id={group.traceId}
+              {...(itemClassName ? { className: itemClassName } : {})}
+            >
+              <p data-opentrail="trace-label">{traceLabel(group.events)}</p>
+              <ol data-opentrail="trace-steps">{group.events.map(item)}</ol>
+            </li>
+          );
+        })}
       </ol>
       {feed.hasMore && (
         <button

@@ -48,9 +48,9 @@ function indexSources(table: string, fields: Record<string, FieldDef>): string[]
 
 const TABLE_FN: Record<GenerateProvider, string> = { pg: "pgTable", mysql: "mysqlTable", sqlite: "sqliteTable" };
 const CORE_IMPORTS: Record<GenerateProvider, string[]> = {
-  pg: ["index", "integer", "jsonb", "pgTable", "text", "timestamp"],
-  mysql: ["datetime", "index", "int", "json", "mysqlTable", "text", "varchar"],
-  sqlite: ["index", "integer", "sqliteTable", "text"],
+  pg: ["index", "integer", "jsonb", "pgTable", "text", "timestamp", "uniqueIndex"],
+  mysql: ["datetime", "index", "int", "json", "mysqlTable", "text", "uniqueIndex", "varchar"],
+  sqlite: ["index", "integer", "sqliteTable", "text", "uniqueIndex"],
 };
 
 function importLine(provider: GenerateProvider, schema: Partial<OpentrailSchema>): string {
@@ -124,6 +124,8 @@ export const ${v} = pgTable(
     targetId: text("target_id"),
     targetName: text("target_name"),
     organizationId: text("organization_id"),
+    traceId: text("trace_id"),
+    idempotencyKey: text("idempotency_key"),
     changes: jsonb("changes"),
     context: jsonb("context"),
     metadata: jsonb("metadata"),
@@ -133,7 +135,9 @@ export const ${v} = pgTable(
     index("${t}_organization_idx").on(t.organizationId, t.occurredAt.desc()),
     index("${t}_target_idx").on(t.targetType, t.targetId, t.occurredAt.desc()),
     index("${t}_actor_idx").on(t.actorId, t.occurredAt.desc()),
-    index("${t}_action_idx").on(t.action, t.occurredAt.desc()),${extraIndexes(t, x)}
+    index("${t}_action_idx").on(t.action, t.occurredAt.desc()),
+    index("${t}_trace_idx").on(t.traceId, t.occurredAt.desc()),
+    uniqueIndex("${t}_idempotency_key_idx").on(t.idempotencyKey),${extraIndexes(t, x)}
   ],
 );
 ${pluginTables("pg", x)}`;
@@ -158,6 +162,8 @@ export const ${v} = mysqlTable(
     targetId: varchar("target_id", { length: 255 }),
     targetName: text("target_name"),
     organizationId: varchar("organization_id", { length: 255 }),
+    traceId: varchar("trace_id", { length: 255 }),
+    idempotencyKey: varchar("idempotency_key", { length: 255 }),
     changes: json("changes"),
     context: json("context"),
     metadata: json("metadata"),
@@ -167,7 +173,9 @@ export const ${v} = mysqlTable(
     index("${t}_organization_idx").on(t.organizationId, t.occurredAt),
     index("${t}_target_idx").on(t.targetType, t.targetId, t.occurredAt),
     index("${t}_actor_idx").on(t.actorId, t.occurredAt),
-    index("${t}_action_idx").on(t.action, t.occurredAt),${extraIndexes(t, x)}
+    index("${t}_action_idx").on(t.action, t.occurredAt),
+    index("${t}_trace_idx").on(t.traceId, t.occurredAt),
+    uniqueIndex("${t}_idempotency_key_idx").on(t.idempotencyKey),${extraIndexes(t, x)}
   ],
 );
 ${pluginTables("mysql", x)}`;
@@ -192,6 +200,8 @@ export const ${v} = sqliteTable(
     targetId: text("target_id"),
     targetName: text("target_name"),
     organizationId: text("organization_id"),
+    traceId: text("trace_id"),
+    idempotencyKey: text("idempotency_key"),
     changes: text("changes", { mode: "json" }),
     context: text("context", { mode: "json" }),
     metadata: text("metadata", { mode: "json" }),
@@ -201,7 +211,9 @@ export const ${v} = sqliteTable(
     index("${t}_organization_idx").on(t.organizationId, t.occurredAt),
     index("${t}_target_idx").on(t.targetType, t.targetId, t.occurredAt),
     index("${t}_actor_idx").on(t.actorId, t.occurredAt),
-    index("${t}_action_idx").on(t.action, t.occurredAt),${extraIndexes(t, x)}
+    index("${t}_action_idx").on(t.action, t.occurredAt),
+    index("${t}_trace_idx").on(t.traceId, t.occurredAt),
+    uniqueIndex("${t}_idempotency_key_idx").on(t.idempotencyKey),${extraIndexes(t, x)}
   ],
 );
 ${pluginTables("sqlite", x)}`;

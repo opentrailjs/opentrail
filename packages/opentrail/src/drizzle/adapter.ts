@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, gte, inArray, lt, lte, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, lt, lte, type SQL, sql } from "drizzle-orm";
 import {
   type AdapterOptions,
   createAdapter,
@@ -53,7 +53,19 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
     id: "drizzle",
     tableName,
     async insert(rows, { tx }) {
-      await (tx ?? db).insert(table).values(rows);
+      const insert = (tx ?? db).insert(table).values(rows);
+      if (!rows.some((r) => r.idempotencyKey !== null && r.idempotencyKey !== undefined)) {
+        await insert;
+      } else if (provider === "mysql") {
+        // A no-op update: MySQL keeps the stored row. Only the id and the idempotency key are unique.
+        await insert.onDuplicateKeyUpdate({ set: { id: sql`${table.id}` } });
+      } else {
+        // DO NOTHING doesn't abort a Postgres transaction the way a unique violation would.
+        await insert.onConflictDoNothing({ target: table.idempotencyKey });
+      }
+    },
+    async getByIdempotencyKeys(keys, { tx }) {
+      return (tx ?? db).select().from(table).where(inArray(table.idempotencyKey, keys));
     },
     async query(q) {
       const where: (SQL | undefined)[] = [];
@@ -63,6 +75,7 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
       if (q.actorId !== undefined) where.push(eq(table.actorId, q.actorId));
       if (q.actions !== undefined) where.push(inArray(table.action, q.actions));
       if (q.organizationId !== undefined) where.push(eq(table.organizationId, q.organizationId));
+      if (q.traceId !== undefined) where.push(eq(table.traceId, q.traceId));
       if (q.from !== undefined) where.push(gte(table.occurredAt, q.from));
       if (q.to !== undefined) where.push(lt(table.occurredAt, q.to));
       if (q.cursor !== undefined) {
