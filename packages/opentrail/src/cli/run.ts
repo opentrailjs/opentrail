@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { createWriteStream, existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,6 +8,7 @@ import { generateDrizzleSchema } from "../drizzle/generate";
 import { appendOnlyGuard } from "../guard";
 import type { Opentrail, OpentrailOptions } from "../opentrail";
 import { generatePrismaModel } from "../prisma/generate";
+import { DEFAULT_RETENTION_TABLE } from "../retention-config";
 import { opentrailSchema } from "../schema";
 import type { OpentrailSchema } from "../types";
 
@@ -22,6 +23,9 @@ Commands:
                Needs --config, and the checkpoints option in it.
   verify       Check every checkpoint and every event it covers, and name the
                first event that was changed, deleted or added. Needs --config.
+  prune        Remove events older than retention.keep, except those on legal
+               hold. Needs --config, and the retention option in it.
+  export       Write events to a file as CSV or NDJSON. Needs --config.
 
 Options:
   --adapter <name>     generate: drizzle or prisma. Default: drizzle
@@ -34,7 +38,11 @@ Options:
                        plugins and checkpoints need; checkpoint and verify run on it.
   --output <path>      File to write, or "-" for the terminal. Default:
                        ./audit-schema.ts (Drizzle), ./audit-model.prisma (Prisma),
-                       ./audit-guard.sql (guard)
+                       ./audit-guard.sql (guard), ./audit-export.csv (export)
+  --format <name>      export: csv or ndjson. Default: csv
+  --organization <id>  export: only this organization's events
+  --from <date>        export: events at or after this ISO date
+  --to <date>          export: events before this ISO date
   --force              Overwrite the file if it exists
   -h, --help           Show this help
 `;
@@ -69,6 +77,10 @@ export async function run(argv: string[], io: Io): Promise<number> {
       return checkpoint(values, io);
     case "verify":
       return verify(values, io);
+    case "prune":
+      return prune(values, io);
+    case "export":
+      return exportEvents(values, io);
     default:
       io.err(`Unknown command "${command}".\n\n${HELP}`);
       return 1;
@@ -176,6 +188,11 @@ async function guard(values: Values, io: Io): Promise<number> {
       tableName: values.table ?? "audit_event",
       schema: options ? opentrailSchema(options) : undefined,
       checkpointTable: options?.checkpoints ? (options.checkpoints.tableName ?? DEFAULT_CHECKPOINT_TABLE) : undefined,
+      retentionTable:
+        options?.retention && options.checkpoints
+          ? (options.retention.tableName ?? DEFAULT_RETENTION_TABLE)
+          : undefined,
+      keep: options?.retention?.keep,
     });
   } catch (error) {
     io.err(errorText(error));
@@ -190,14 +207,23 @@ async function guard(values: Values, io: Io): Promise<number> {
   return 0;
 }
 
-async function requireInstance(values: Values, io: Io, command: string): Promise<Opentrail | undefined> {
+async function requireInstance(
+  values: Values,
+  io: Io,
+  command: string,
+  needs: "checkpoints" | "retention" | null = "checkpoints",
+): Promise<Opentrail | undefined> {
   if (values.config === undefined) {
     io.err(`${command} needs --config: the file that exports your opentrail() instance.\n`);
     return undefined;
   }
   try {
     const audit = await loadInstance(resolve(io.cwd, values.config));
-    if (!audit.options.checkpoints) {
+    if (needs === "retention" && !audit.options.retention) {
+      io.err(`${command} needs retention turned on: opentrail({ retention: { keep: "400d" } }).\n`);
+      return undefined;
+    }
+    if (needs === "checkpoints" && !audit.options.checkpoints) {
       io.err(
         `${command} needs checkpoints turned on: opentrail({ checkpoints: { secret: process.env.OPENTRAIL_CHECKPOINT_SECRET } }).\n`,
       );
@@ -265,6 +291,84 @@ async function verify(values: Values, io: Io): Promise<number> {
   }
 }
 
+async function prune(values: Values, io: Io): Promise<number> {
+  const audit = await requireInstance(values, io, "prune", "retention");
+  if (!audit) return 1;
+  try {
+    let removed = 0;
+    let held = 0;
+    let report: Awaited<ReturnType<Opentrail["prune"]>>;
+    // One call removes up to retention.maxEvents; keep going until it's done.
+    do {
+      report = await audit.prune();
+      removed += report.removed;
+      held = report.held;
+    } while (report.ok && !report.done && report.removed > 0);
+    const line = `Removed ${removed} ${removed === 1 ? "event" : "events"} from before ${report.cutoff.toISOString()}.`;
+    if (!report.ok) {
+      io.err(`${line}\nStopped: ${report.problem?.message ?? ""}\nRun \`opentrail verify\` to see what changed.\n`);
+      return 1;
+    }
+    let text = `${line}\n`;
+    if (held > 0) text += `Kept ${held} old ${held === 1 ? "event" : "events"} on legal hold.\n`;
+    if (report.waiting)
+      text += "Some old events aren't covered by a checkpoint yet. Run `opentrail checkpoint`, then prune again.\n";
+    io.out(text);
+    return 0;
+  } catch (error) {
+    io.err(errorText(error));
+    return 1;
+  }
+}
+
+async function exportEvents(values: Values, io: Io): Promise<number> {
+  const format = values.format ?? "csv";
+  if (format !== "csv" && format !== "ndjson") {
+    io.err("Pass --format csv or --format ndjson.\n");
+    return 1;
+  }
+  const filters: { organizationId?: string; from?: Date; to?: Date } = {};
+  if (values.organization !== undefined) filters.organizationId = values.organization;
+  for (const key of ["from", "to"] as const) {
+    const v = values[key];
+    if (v === undefined) continue;
+    const d = new Date(v);
+    if (Number.isNaN(d.getTime())) {
+      io.err(`--${key} must be an ISO date, such as 2026-01-31.\n`);
+      return 1;
+    }
+    filters[key] = d;
+  }
+  const output = values.output ?? `./audit-export.${format}`;
+  const file = output === "-" ? null : resolve(io.cwd, output);
+  if (file && existsSync(file) && !values.force) {
+    io.err(`${relative(io.cwd, file)} already exists. Pass --force to overwrite it.\n`);
+    return 1;
+  }
+  const audit = await requireInstance(values, io, "export", null);
+  if (!audit) return 1;
+  try {
+    const stream = await audit.export({ format, ...filters });
+    const decoder = new TextDecoder();
+    if (file) {
+      await mkdir(dirname(file), { recursive: true });
+      const out = createWriteStream(file);
+      for await (const chunk of stream) {
+        if (!out.write(chunk)) await new Promise((r) => out.once("drain", r));
+      }
+      await new Promise<void>((done, fail) => out.end((err?: Error | null) => (err ? fail(err) : done())));
+    } else {
+      for await (const chunk of stream) io.out(decoder.decode(chunk, { stream: true }));
+      return 0;
+    }
+    io.out(`Wrote ${relative(io.cwd, file)}.\n`);
+    return 0;
+  } catch (error) {
+    io.err(errorText(error));
+    return 1;
+  }
+}
+
 function isInstance(value: unknown): value is Opentrail {
   return (
     typeof value === "object" &&
@@ -306,6 +410,10 @@ function parse(argv: string[]) {
       config: { type: "string" },
       output: { type: "string", short: "o" },
       force: { type: "boolean" },
+      format: { type: "string" },
+      organization: { type: "string" },
+      from: { type: "string" },
+      to: { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });

@@ -4,7 +4,8 @@ export type OpentrailErrorCode =
   | "INVALID_QUERY"
   | "INVALID_CURSOR"
   | "PLUGIN"
-  | "CONFIG";
+  | "CONFIG"
+  | "NOT_FOUND";
 
 export class OpentrailError extends Error {
   readonly code: OpentrailErrorCode;

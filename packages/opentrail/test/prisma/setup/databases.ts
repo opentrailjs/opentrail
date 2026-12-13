@@ -25,6 +25,8 @@ export const MODELS = [
 ] as const;
 /** The checkpoint tests' tables. Left out of MODELS: their guard blocks deleteMany, so they are recreated instead. */
 const PROOF_TABLES = ["proof_event", "proof_checkpoint"];
+/** The retention tests' tables, recreated the same way. */
+export const KEPT_TABLES = ["kept_event", "kept_checkpoint", "kept_retention", "kept_hold"];
 const TABLES = [
   "invoices",
   "products",
@@ -36,6 +38,7 @@ const TABLES = [
   "outbox_event",
   "outbox_delivery",
   ...PROOF_TABLES,
+  ...KEPT_TABLES,
 ];
 
 export interface TestDatabase {
@@ -50,8 +53,8 @@ export interface TestDatabase {
    * prepared statement, which is all Prisma's raw queries use, so it goes through mysql2 there.
    */
   migrate(statement: string): Promise<void>;
-  /** Drops and recreates the checkpoint tests' tables, which the guard keeps from being emptied. */
-  recreateProofTables(): Promise<void>;
+  /** Drops and recreates the checkpoint tests' tables (or `tables`), which the guard keeps from being emptied. */
+  recreateProofTables(tables?: string[]): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -190,9 +193,9 @@ export async function openDatabase(target: Target): Promise<TestDatabase> {
         await connection.end();
       }
     },
-    async recreateProofTables() {
-      for (const table of PROOF_TABLES) await prisma.$executeRawUnsafe(`DROP TABLE IF EXISTS ${q}${table}${q}`);
-      const ours = statements(target.provider).filter((s) => PROOF_TABLES.some((t) => s.includes(`${q}${t}${q}`)));
+    async recreateProofTables(tables = PROOF_TABLES) {
+      for (const table of tables) await prisma.$executeRawUnsafe(`DROP TABLE IF EXISTS ${q}${table}${q}`);
+      const ours = statements(target.provider).filter((s) => tables.some((t) => s.includes(`${q}${t}${q}`)));
       for (const statement of ours) await prisma.$executeRawUnsafe(statement);
     },
     close: () => prisma.$disconnect(),

@@ -1,5 +1,8 @@
 import { type ActionMap, isValidActionName } from "./actions";
 import type { CheckpointReport, CheckpointRunOptions, VerifyReport } from "./checkpoint";
+
+type CheckpointPrune = Pick<ReturnType<typeof import("./checkpoint").createCheckpoints>, "prune">;
+
 import { type CheckpointOptions, resolveCheckpointOptions } from "./checkpoint-config";
 import { createContextStore } from "./context";
 import { decodeCursor, encodeCursor } from "./cursor";
@@ -13,6 +16,7 @@ import {
 } from "./delivery";
 import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
+import type { ExportFormat } from "./export";
 import { type Authorize, createHandler, normalizeBasePath } from "./handler";
 import { generateId, isEventId } from "./id";
 import type { Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
@@ -27,6 +31,8 @@ import {
 } from "./propagation";
 import { createRedactor, type RedactOptions } from "./redact";
 import { truncateIp } from "./request";
+import type { Holds, PruneReport } from "./retention";
+import { isRetentionAction, type RetentionOptions, resolveRetentionOptions } from "./retention-config";
 import { checkFieldValues, DEFAULT_DELIVERY_TABLE, opentrailSchema } from "./schema";
 import { fromStoredEvent, toStoredEvent } from "./stored";
 import type {
@@ -83,6 +89,23 @@ export interface OpentrailOptions {
    * and `audit.verify()` proves nobody changed, deleted or added an event since.
    */
   checkpoints?: CheckpointOptions;
+  /**
+   * Turns on retention and legal holds: `audit.prune()` removes events older
+   * than `keep`, except those on legal hold.
+   *
+   * ```ts
+   * opentrail({ database, retention: { keep: "400d" } });
+   * ```
+   */
+  retention?: RetentionOptions;
+}
+
+/** What `audit.export()` writes: the same filters as `query()`, and a format. */
+export interface ExportOptions<A extends string = string> extends Omit<QueryInput<A>, "limit"> {
+  /** `"csv"` for a spreadsheet, or `"ndjson"`: one event as JSON per line, with nothing left out. */
+  format: ExportFormat;
+  /** Most events to write. Default: all that match. */
+  max?: number;
 }
 
 export interface WithHeadersOptions {
@@ -240,6 +263,26 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
    * event that was changed, deleted or added since. Also run by `opentrail verify`.
    */
   verify(): Promise<VerifyReport>;
+  /**
+   * Removes events older than `retention.keep`, oldest first, except those a
+   * legal hold covers. Calls `retention.archive` with each batch first. With
+   * checkpoints on, it removes only events a checkpoint covers, checks them
+   * first, and signs a record so `verify()` still passes. Run it from a cron
+   * job, after `checkpoint()`. Also run by `opentrail prune`.
+   */
+  prune(): Promise<PruneReport>;
+  /** Legal holds: events a hold covers are never removed by `prune()`. */
+  readonly holds: Holds;
+  /**
+   * Streams the events that match, newest first, as CSV or NDJSON. Use it to
+   * hand events to an auditor, or to copy them out before they are removed.
+   *
+   * ```ts
+   * const stream = await audit.export({ format: "csv", organizationId: "org_1" });
+   * return new Response(stream, { headers: { "content-type": "text/csv" } });
+   * ```
+   */
+  export(opts: ExportOptions<ActionName<O>>): Promise<ReadableStream<Uint8Array>>;
   readonly options: O;
   /** Types only: `typeof audit.$Infer.Event`. */
   readonly $Infer: { Event: AuditEvent<ActionName<O>>; Action: ActionName<O> };
@@ -265,7 +308,11 @@ function validate(event: AuditEvent, options: OpentrailOptions): void {
   if (typeof event.action !== "string" || !isValidActionName(event.action)) {
     fail(`Invalid action "${String(event.action)}". Use resource.verb in lower case, e.g. "invoice.updated".`);
   }
-  if (options.strictActions && !Object.hasOwn(options.actions ?? {}, event.action)) {
+  if (
+    options.strictActions &&
+    !Object.hasOwn(options.actions ?? {}, event.action) &&
+    !isRetentionAction(event.action)
+  ) {
     fail(`Action "${event.action}" is not declared, and strictActions is on.`);
   }
   if (event.outcome !== "success" && event.outcome !== "failure") fail('outcome must be "success" or "failure".');
@@ -536,9 +583,45 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       );
     }
     checkpoints ??= import("./checkpoint").then((m) =>
-      m.createCheckpoints({ adapter, config: checkpointConfig, ensureInit }),
+      m.createCheckpoints({
+        adapter,
+        config: checkpointConfig,
+        ensureInit,
+        ...(retentionConfig ? { retentionTable: retentionConfig.tableName } : {}),
+      }),
     );
     return checkpoints;
+  }
+
+  const retentionConfig = options.retention ? resolveRetentionOptions(options.retention) : undefined;
+  let retention: Promise<ReturnType<typeof import("./retention").createRetention>> | undefined;
+  function requireRetention(method: string) {
+    if (!retentionConfig) {
+      throw new OpentrailError(
+        "CONFIG",
+        `${method} needs the retention option: opentrail({ retention: { keep: "400d" } }).`,
+      );
+    }
+    retention ??= import("./retention").then((m) =>
+      m.createRetention({
+        adapter,
+        config: retentionConfig,
+        ensureInit,
+        actor: () => store.get()?.actor,
+        log: (event) => audit.log(event as LogInput<O, ActionName<O>>),
+        ...(checkpointConfig ? { checkpoints: () => requireCheckpoints("prune()") as Promise<CheckpointPrune> } : {}),
+      }),
+    );
+    return retention;
+  }
+
+  async function exportEvents(opts: ExportOptions<string>): Promise<ReadableStream<Uint8Array>> {
+    const { format, max, ...filters } = opts ?? ({} as ExportOptions<string>);
+    // Check the filters now, so a bad one throws here and not halfway through the stream.
+    normalizeQuery({ ...filters, limit: MAX_LIMIT });
+    return (await import("./export")).exportStream(format, max, (cursor) =>
+      audit.query({ ...filters, limit: MAX_LIMIT, cursor: cursor ?? filters.cursor } as QueryInput<ActionName<O>>),
+    );
   }
 
   const handler = createHandler({
@@ -550,6 +633,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     logger,
     query: async (q) => audit.query(q as QueryInput<ActionName<O>>),
     get: async (id) => audit.get(id),
+    export: async ({ format, max, ...q }) => exportEvents({ ...(q as QueryInput<string>), format, max }),
   });
 
   const audit: Opentrail<O> = {
@@ -619,6 +703,13 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     startDelivery: (opts) => delivery.start(opts),
     checkpoint: async (opts) => (await requireCheckpoints("checkpoint()")).checkpoint(opts),
     verify: async () => (await requireCheckpoints("verify()")).verify(),
+    prune: async () => (await requireRetention("prune()")).prune(),
+    holds: {
+      place: async (input) => (await requireRetention("holds.place()")).holds.place(input),
+      release: async (id, opts) => (await requireRetention("holds.release()")).holds.release(id, opts),
+      list: async (opts) => (await requireRetention("holds.list()")).holds.list(opts),
+    },
+    export: (opts) => exportEvents(opts as ExportOptions<string>),
     options,
     $Infer: {} as Opentrail<O>["$Infer"],
   };

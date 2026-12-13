@@ -54,6 +54,18 @@ export interface OpentrailClient<A extends string = string> {
   feed(params?: FeedParams<A>, options?: RequestOptions): Promise<FeedPage<A>>;
   /** One event by id. */
   event(id: string, options?: RequestOptions): Promise<EventResult<A>>;
+  /**
+   * The events that match, as a CSV or NDJSON file from `GET {basePath}/export`
+   * (up to 10,000 events). `authorize` sees the endpoint `"export"`.
+   *
+   * ```ts
+   * const file = await opentrailClient.download({ organizationId }, { format: "csv" });
+   * ```
+   */
+  download(
+    params?: Omit<FeedParams<A>, "cursor" | "limit">,
+    options?: RequestOptions & { format?: "csv" | "ndjson" },
+  ): Promise<Blob>;
   /** Calls a plugin endpoint, e.g. `client.$fetch("/stats")`, and returns its JSON. */
   $fetch<T = unknown>(
     path: string,
@@ -120,12 +132,18 @@ export function createOpentrailClient<F = unknown>(options: OpentrailClientOptio
 
   async function request<T>(
     path: string,
-    init: { method?: string; search?: URLSearchParams; body?: unknown; signal?: AbortSignal | undefined },
+    init: {
+      method?: string;
+      search?: URLSearchParams;
+      body?: unknown;
+      signal?: AbortSignal | undefined;
+      blob?: boolean;
+    },
   ): Promise<T> {
     const doFetch = options.fetch ?? globalThis.fetch;
     const extra = typeof options.headers === "function" ? await options.headers() : options.headers;
     const headers = new Headers(extra);
-    headers.set("accept", "application/json");
+    headers.set("accept", init.blob ? "*/*" : "application/json");
     if (init.body !== undefined) headers.set("content-type", "application/json");
     const qs = init.search?.toString();
     const url = `${baseURL}${path.startsWith("/") ? path : `/${path}`}${qs ? `?${qs}` : ""}`;
@@ -144,6 +162,7 @@ export function createOpentrailClient<F = unknown>(options: OpentrailClientOptio
       throw new OpentrailClientError("Could not reach the audit endpoint.", 0, "NETWORK_ERROR");
     }
 
+    if (init.blob && res.ok) return (await res.blob()) as T;
     const text = await res.text();
     let body: unknown;
     try {
@@ -180,6 +199,11 @@ export function createOpentrailClient<F = unknown>(options: OpentrailClientOptio
         signal: opts?.signal,
       });
       return { event: reviveEvent<A>(body.event), actions: body.actions ?? {} };
+    },
+    download(params, opts) {
+      const search = feedSearchParams(params as FeedParams | undefined);
+      search.set("format", opts?.format ?? "csv");
+      return request<Blob>("/export", { search, signal: opts?.signal, blob: true });
     },
     $fetch(path, opts) {
       return request(path, {

@@ -47,4 +47,6 @@ Plugins can add columns to the event table and tables of their own. `createAdapt
 | `readRows(table, { after, limit, order })` | Rows of a plugin table in primary key order, `"asc"` or `"desc"`, after the key `after` |
 | `insertRow(table, row)`                  | Inserts one row of a plugin table, and does nothing if its key is taken |
 
+[Retention](/docs/retention) needs all of those, `upsertRow` for releasing a hold, and `deleteEvents(ids)`, which deletes the events with these ids and returns how many it deleted. `createAdapter` passes it at most 500 ids at a time.
+
 Kysely and MongoDB adapters are on the [roadmap](/docs/roadmap).

@@ -166,6 +166,11 @@ export interface OpentrailAdapter {
    * already stored, it is kept as it is, without an error. Used by checkpoints.
    */
   insertRow?(table: string, row: Record<string, unknown>): Promise<void>;
+  /**
+   * Deletes the events with these ids and returns how many were deleted. Used
+   * only by retention (`audit.prune()`), never by `log()` or the feed.
+   */
+  deleteEvents?(ids: string[]): Promise<number>;
 }
 
 /** Which rows of a plugin table `readRows` returns. */

@@ -1,6 +1,6 @@
 ---
 title: CLI
-description: Write the audit table, the append-only guard, and make and verify checkpoints.
+description: Write the audit table and the append-only guard, make and verify checkpoints, remove old events and export.
 icon: Terminal
 ---
 
@@ -43,5 +43,7 @@ Run the command again after adding a plugin, then create a migration.
 | `opentrail guard`      | Writes `./audit-guard.sql`, triggers that make the audit tables append-only. Takes `--provider`, `--table`, `--config`, `--output` and `--force` |
 | `opentrail checkpoint` | Makes checkpoints over the events written since the last one. Needs `--config` |
 | `opentrail verify`     | Checks every checkpoint and the events they cover. Exits with 1 when something doesn't match. Needs `--config` |
+| `opentrail prune`      | Removes events older than `retention.keep`, except those on legal hold, until none are left. Needs `--config` |
+| `opentrail export`     | Writes events to `./audit-export.csv`. Takes `--format csv` or `ndjson`, `--organization`, `--from`, `--to`, `--output` and `--force`. Needs `--config` |
 
-All three are explained on [Tamper-proof log](/docs/tamper-proof).
+`guard`, `checkpoint` and `verify` are explained on [Tamper-proof log](/docs/tamper-proof), and `prune` and `export` on [Retention and legal hold](/docs/retention). With `retention` in the config, `guard` lets old events be deleted.

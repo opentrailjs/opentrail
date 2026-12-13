@@ -7,7 +7,7 @@ type MaybePromise<T> = T | Promise<T>;
 
 /** What a feed request asks for, parsed from the URL. `authorize` sees this before anything is read. */
 export interface HandlerQuery {
-  /** `"feed"`, `"event"`, or the key of a plugin endpoint. */
+  /** `"feed"`, `"event"`, `"export"`, or the key of a plugin endpoint. */
   endpoint: string;
   target?: { type: string; id: string };
   actor?: { id: string; type?: ActorType };
@@ -23,6 +23,8 @@ export interface HandlerQuery {
   cursor?: string;
   /** The event asked for, on the `event` endpoint. */
   eventId?: string;
+  /** `"csv"` or `"ndjson"`, on the `export` endpoint. */
+  format?: "csv" | "ndjson";
   /** Path parameters, on plugin endpoints. */
   params: Record<string, string>;
 }
@@ -118,7 +120,12 @@ interface HandlerDeps {
   logger: Logger;
   query(q: ScopedQuery): Promise<{ events: AuditEvent[]; nextCursor?: string }>;
   get(id: string): Promise<AuditEvent | null>;
+  /** Streams events for `GET {basePath}/export`. */
+  export?(q: ScopedQuery & { format: "csv" | "ndjson"; max: number }): Promise<ReadableStream<Uint8Array>>;
 }
+
+/** Most events one request to `GET {basePath}/export` returns. Export more with `audit.export()` on the server. */
+export const MAX_EXPORT_EVENTS = 10_000;
 
 const ACTOR_TYPES: readonly ActorType[] = ["user", "system", "api_key", "agent"];
 
@@ -342,6 +349,27 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
       };
       if (result.nextCursor) body.nextCursor = result.nextCursor;
       return json(body);
+    }
+
+    if (sub === "/export" && deps.export) {
+      if (method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET.", { allow: "GET" });
+      const query = parseQuery(url, "export", {});
+      const format = url.searchParams.get("format") || "csv";
+      if (format !== "csv" && format !== "ndjson") throw new BadRequest('format must be "csv" or "ndjson".');
+      query.format = format;
+      const scope = await authorizeRequest(request, query);
+      if (!scope) return forbidden();
+      const { limit, cursor, ...q } = applyScope(toScopedQuery(query), scope);
+      const max = Math.min(limit ?? MAX_EXPORT_EVENTS, MAX_EXPORT_EVENTS);
+      const body = await deps.export({ ...q, ...(cursor !== undefined ? { cursor } : {}), format, max });
+      const day = new Date().toISOString().slice(0, 10);
+      return new Response(body, {
+        headers: {
+          "content-type": format === "csv" ? "text/csv; charset=utf-8" : "application/x-ndjson; charset=utf-8",
+          "content-disposition": `attachment; filename="audit-events-${day}.${format}"`,
+          "cache-control": "no-store",
+        },
+      });
     }
 
     const eventParams = matchPath("/events/:id", sub);

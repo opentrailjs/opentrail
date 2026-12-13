@@ -15,6 +15,7 @@ export type {
 } from "./delivery";
 export { parseDuration } from "./duration";
 export { OpentrailError, type OpentrailErrorCode } from "./errors";
+export type { ExportFormat } from "./export";
 export type {
   AccessScope,
   Authorize,
@@ -29,6 +30,7 @@ export type {
 export { generateId, idTimestamp, isEventId, minIdAt } from "./id";
 export {
   type ActionName,
+  type ExportOptions,
   type LogInput,
   type Opentrail,
   type OpentrailOptions,
@@ -55,6 +57,15 @@ export {
 } from "./propagation";
 export { createRedactor, DEFAULT_REDACT_KEYS, REDACTED, type RedactKey, type RedactOptions } from "./redact";
 export { headersContext, requestContext, truncateIp } from "./request";
+export type { Holds, LegalHold, LegalHoldInput, PruneReport } from "./retention";
+export {
+  DEFAULT_HOLD_TABLE,
+  DEFAULT_RETENTION_TABLE,
+  holdTable,
+  RETENTION_ACTIONS,
+  type RetentionOptions,
+  retentionTable,
+} from "./retention-config";
 export { camelName, columnName, DEFAULT_DELIVERY_TABLE, deliveryTable, opentrailSchema } from "./schema";
 export { fromStoredEvent, toStoredEvent } from "./stored";
 export type {

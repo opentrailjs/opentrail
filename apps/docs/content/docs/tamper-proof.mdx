@@ -77,6 +77,7 @@ Everything before it checked out: 16 checkpoints and 15,904 events.
 | `added`        | An event appeared inside a range a checkpoint already covers          |
 | `deleted`      | An event a checkpoint covers is gone. `after` and `before` name its neighbours |
 | `checkpoint`   | A checkpoint is missing, was changed, or wasn't signed with your secret |
+| `retention`    | A record of events [retention](/docs/retention) removed was changed or wasn't signed with your secret |
 
 ### Keep a copy of the newest hash
 
@@ -118,7 +119,7 @@ A user who owns the table can drop the trigger. So:
 
 - Give the app's database user only `INSERT` and `SELECT` on the audit tables, and keep the owner for migrations.
 - Keep checkpoints on. They catch changes made by anyone who got past the guard.
-- Delete old events with retention (coming in the next step), which works with the guard and checkpoints. Until then, the guard also blocks your own cleanup jobs.
+- Delete old events with [retention](/docs/retention), which works with the guard and checkpoints. Without it, the guard also blocks your own cleanup jobs.
 
 ## Your own adapter
 

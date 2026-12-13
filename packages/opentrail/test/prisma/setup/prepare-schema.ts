@@ -49,3 +49,47 @@ export const PROOF_SCHEMA: OpentrailSchema = {
     },
   },
 };
+
+/**
+ * The checkpoint, retention record and legal hold tables for the retention
+ * tests: what `opentrailSchema()` returns for test/prisma/retention.test.ts. That test checks the two match.
+ */
+export const KEPT_SCHEMA: OpentrailSchema = {
+  fields: {},
+  tables: {
+    kept_checkpoint: PROOF_SCHEMA.tables.proof_checkpoint as OpentrailSchema["tables"][string],
+    kept_hold: {
+      primaryKey: "id",
+      fields: {
+        id: { type: "string", required: true },
+        reason: { type: "string", required: true },
+        organizationId: { type: "string" },
+        actorId: { type: "string" },
+        targetType: { type: "string" },
+        targetId: { type: "string" },
+        fromDate: { type: "date" },
+        toDate: { type: "date" },
+        createdAt: { type: "date", required: true },
+        createdBy: { type: "string" },
+        releasedAt: { type: "date" },
+        releasedBy: { type: "string" },
+        releaseReason: { type: "string" },
+      },
+    },
+    kept_retention: {
+      primaryKey: "id",
+      fields: {
+        id: { type: "string", required: true },
+        seq: { type: "number", required: true },
+        run: { type: "number", required: true },
+        checkpointHash: { type: "string", required: true },
+        kept: { type: "json", required: true },
+        removed: { type: "number", required: true },
+        hash: { type: "string", required: true },
+        signature: { type: "string", required: true },
+        version: { type: "number", required: true },
+        createdAt: { type: "date", required: true },
+      },
+    },
+  },
+};

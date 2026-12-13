@@ -60,6 +60,12 @@ export function memoryAdapter(): MemoryAdapter {
       const found = rows.find((e) => e.id === id);
       return found ? structuredClone(found) : null;
     },
+    async deleteEvents(ids) {
+      const remove = new Set(ids);
+      const before = rows.length;
+      rows = rows.filter((r) => !remove.has(r.id));
+      return before - rows.length;
+    },
     configure(schema) {
       primaryKeys = Object.fromEntries(Object.entries(schema.tables).map(([name, def]) => [name, def.primaryKey]));
     },

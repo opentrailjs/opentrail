@@ -17,6 +17,16 @@ export interface DrizzleAdapterOptions extends AdapterOptions {
   provider?: DrizzleProvider;
 }
 
+/** Rows a DELETE removed, from whichever shape the driver returns. */
+function affectedRows(result: AnyDrizzle, fallback: number): number {
+  const r = Array.isArray(result) ? result[0] : result;
+  for (const key of ["rowCount", "affectedRows", "rowsAffected", "changes"]) {
+    const n = r?.[key];
+    if (typeof n === "number") return n;
+  }
+  return fallback;
+}
+
 const TABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /**
@@ -93,6 +103,10 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
     async get(id) {
       const rows = await db.select().from(table).where(eq(table.id, id)).limit(1);
       return rows[0] ?? null;
+    },
+    async deleteEvents(ids) {
+      const result = await db.delete(table).where(inArray(table.id, ids));
+      return affectedRows(result, ids.length);
     },
     configure(next) {
       schema = next;

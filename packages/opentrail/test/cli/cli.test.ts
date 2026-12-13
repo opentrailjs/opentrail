@@ -190,3 +190,72 @@ export const audit = opentrail({
     expect(t.stderr.join("")).toContain("needs checkpoints turned on");
   });
 });
+
+describe("opentrail prune and export", () => {
+  const src = join(__dirname, "../../src");
+  const config = `
+import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
+import { memoryAdapter } from ${JSON.stringify(join(src, "adapters/memory.ts"))};
+export const database = memoryAdapter();
+export const audit = opentrail({ database, retention: { keep: "365d", maxEvents: 2 } });
+`;
+
+  it("prunes until done and exports to a file or the terminal", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const file = join(cwd, "audit.mjs");
+    writeFileSync(file, config);
+    const { audit, database } = await import(file);
+    const { oldEvents } = await import("../core/old-events");
+    await database.insert(oldEvents(5, 400));
+    await audit.log({ action: "invoice.created", organizationId: "org_1" });
+    await audit.holds.place({ reason: "Case", target: { type: "invoice", id: "inv_0" } });
+
+    const pruned = io(cwd);
+    expect(await run(["prune", "--config", "audit.mjs"], pruned)).toBe(0);
+    expect(pruned.stdout.join("")).toMatch(/Removed 4 events from before .*\nKept 1 old event on legal hold\./);
+
+    const csv = io(cwd);
+    expect(await run(["export", "--config", "audit.mjs"], csv)).toBe(0);
+    expect(csv.stdout.join("")).toBe("Wrote audit-export.csv.\n");
+    const text = readFileSync(join(cwd, "audit-export.csv"), "utf8");
+    expect(text.split("\r\n")[0]).toMatch(/^id,occurred_at,action/);
+    expect(await run(["export", "--config", "audit.mjs"], io(cwd))).toBe(1);
+
+    const nd = io(cwd);
+    expect(
+      await run(["export", "--config", "audit.mjs", "--format", "ndjson", "--organization", "org_1", "-o", "-"], nd),
+    ).toBe(0);
+    const lines = nd.stdout
+      .join("")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(lines.map((e) => e.organizationId)).toEqual(["org_1", "org_1"]);
+  });
+
+  it("explains bad input", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    writeFileSync(join(cwd, "plain.mjs"), "export const audit = { log() {}, options: {} };\n");
+    const t = io(cwd);
+    expect(await run(["prune", "--config", "plain.mjs"], t)).toBe(1);
+    expect(await run(["export", "--config", "plain.mjs", "--format", "xml"], t)).toBe(1);
+    expect(await run(["export", "--config", "plain.mjs", "--from", "soon"], t)).toBe(1);
+    const err = t.stderr.join("");
+    expect(err).toContain("needs retention turned on");
+    expect(err).toContain("--format csv or --format ndjson");
+    expect(err).toContain("--from must be an ISO date");
+  });
+
+  it("writes the guard with retention from --config", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    writeFileSync(
+      join(cwd, "audit.mjs"),
+      `export const audit = { log() {}, options: { checkpoints: { secret: "x" }, retention: { keep: "30d" } } };\n`,
+    );
+    const t = io(cwd);
+    expect(await run(["guard", "--provider", "pg", "--config", "audit.mjs", "-o", "-"], t)).toBe(0);
+    const sql = t.stdout.join("");
+    expect(sql).toContain("opentrail_append_only_keep('2592000000')");
+    expect(sql).toContain('CREATE TRIGGER "audit_retention_append_only"');
+  });
+});

@@ -315,4 +315,17 @@ describe("createOpentrailClient", () => {
     expect(event.occurredAt).toEqual(logged?.occurredAt);
     expect(await client.$fetch("/stats/u_abebe")).toEqual({ actor: "u_abebe" });
   });
+
+  it("downloads the events as a file inside the authorize scope", async () => {
+    const { audit, client } = setup(() => ({ organizationId: "org_a" }));
+    await audit.log({ action: "invoice.created", actor: abebe, target: invoice, organizationId: "org_a" });
+    await audit.log({ action: "invoice.created", actor: abebe, target: invoice, organizationId: "org_b" });
+    const csv = await client.download({ action: "invoice.created" });
+    expect(csv.type).toContain("text/csv");
+    expect((await csv.text()).trim().split("\r\n")).toHaveLength(2);
+    const nd = await client.download({}, { format: "ndjson" });
+    expect(JSON.parse((await nd.text()).trim()).organizationId).toBe("org_a");
+    const { client: refused } = setup(() => false);
+    await expect(refused.download()).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
+  });
 });

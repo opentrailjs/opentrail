@@ -1,6 +1,7 @@
 import { checkpointTable, DEFAULT_CHECKPOINT_TABLE } from "./checkpoint-config";
 import { OpentrailError } from "./errors";
 import type { OpentrailPlugin } from "./plugin";
+import { DEFAULT_HOLD_TABLE, DEFAULT_RETENTION_TABLE, holdTable, retentionTable } from "./retention-config";
 import type { FieldDef, FieldValue, OpentrailSchema, TableDef } from "./types";
 
 /** The delivery mark table's name when `delivery.tableName` isn't set. */
@@ -83,12 +84,16 @@ export interface SchemaOptions {
   delivery?: { tableName?: string };
   /** Adds the checkpoint table. */
   checkpoints?: { tableName?: string };
+  /** Adds the legal hold table, and with checkpoints on, the retention record table. */
+  retention?: { tableName?: string; holdTableName?: string };
 }
 
 /**
  * Everything the plugins add to the database: extra event columns from
  * `schema`, tables from `tables`, the delivery mark table when a plugin
- * has a `sink`, and the checkpoint table when `checkpoints` is set. The CLI writes these; adapters get them through `configure`.
+ * has a `sink`, the checkpoint table when `checkpoints` is set, and the legal
+ * hold and retention record tables when `retention` is set. The CLI writes
+ * these; adapters get them through `configure`.
  */
 export function opentrailSchema(options: SchemaOptions): OpentrailSchema {
   const fields: Record<string, FieldDef> = {};
@@ -135,6 +140,12 @@ export function opentrailSchema(options: SchemaOptions): OpentrailSchema {
   if (sinks > 0) addTable("Delivery", options.delivery?.tableName ?? DEFAULT_DELIVERY_TABLE, deliveryTable());
   if (options.checkpoints) {
     addTable("Checkpoints", options.checkpoints.tableName ?? DEFAULT_CHECKPOINT_TABLE, checkpointTable());
+  }
+  if (options.retention) {
+    addTable("Retention", options.retention.holdTableName ?? DEFAULT_HOLD_TABLE, holdTable());
+    if (options.checkpoints) {
+      addTable("Retention", options.retention.tableName ?? DEFAULT_RETENTION_TABLE, retentionTable());
+    }
   }
   return { fields, tables };
 }

@@ -54,7 +54,12 @@ export interface CreateAdapterConfig {
   readRows?(table: string, opts: RowReadOptions): Promise<Record<string, unknown>[]>;
   /** Inserts one row of a plugin table, keeping the stored row when the key is taken. */
   insertRow?(table: string, row: Record<string, unknown>): Promise<void>;
+  /** Deletes the events with these ids (at most 500 at a time) and returns how many were deleted. Used by retention. */
+  deleteEvents?(ids: string[], opts: { tableName: string }): Promise<number>;
 }
+
+/** Most ids in one DELETE, so the statement stays well under every database's parameter limit. */
+const DELETE_BATCH = 500;
 
 function parseJson(value: JsonObject | string | null): JsonObject | null {
   if (value === null || value === undefined) return null;
@@ -176,7 +181,16 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
     },
   };
   if (config.schema) adapter.schema = config.schema;
-  const { readAfter, getRow, upsertRow, readRows, insertRow, getByIdempotencyKeys } = config;
+  const { readAfter, getRow, upsertRow, readRows, insertRow, getByIdempotencyKeys, deleteEvents } = config;
+  if (deleteEvents) {
+    adapter.deleteEvents = async (ids) => {
+      let deleted = 0;
+      for (let i = 0; i < ids.length; i += DELETE_BATCH) {
+        deleted += await deleteEvents(ids.slice(i, i + DELETE_BATCH), { tableName });
+      }
+      return deleted;
+    };
+  }
   if (getByIdempotencyKeys) {
     adapter.getByIdempotencyKeys = async (keys, opts) => {
       if (keys.length === 0) return [];

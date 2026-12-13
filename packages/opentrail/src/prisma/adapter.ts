@@ -144,6 +144,10 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
     async get(id) {
       return ((await delegate(prisma).findUnique({ where: { id } })) as AdapterRow | null) ?? null;
     },
+    async deleteEvents(ids) {
+      const { count } = await delegate(prisma).deleteMany({ where: { id: { in: ids } } });
+      return Number(count);
+    },
     configure(next) {
       schema = next;
       jsonFields = [

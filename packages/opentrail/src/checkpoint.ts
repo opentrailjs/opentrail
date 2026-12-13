@@ -83,6 +83,12 @@ export type VerifyProblem =
       kind: "checkpoint";
       checkpoint: number;
       message: string;
+    }
+  | {
+      /** A retention record, which says which events retention removed, was changed or wasn't signed. */
+      kind: "retention";
+      checkpoint: number;
+      message: string;
     };
 
 export interface VerifyReport {
@@ -92,6 +98,11 @@ export interface VerifyReport {
   checkpoints: number;
   /** Events that checked out. */
   events: number;
+  /**
+   * Events that retention removed from the checked ranges, as its signed
+   * records say. They are gone on purpose, so they aren't a problem.
+   */
+  removed: number;
   /**
    * The last checkpoint that checked out. Compare its `seq` and `hash` with a
    * copy kept outside the database, to also catch checkpoints deleted from the end.
@@ -153,6 +164,8 @@ const toHex = (bytes: Uint8Array) => Array.from(bytes, (b) => b.toString(16).pad
 
 interface Hashed {
   root: string;
+  /** Each event's full hash, base64url. */
+  hashes: string[];
   /** The first DIGEST_BYTES of each event hash, as hex. */
   digests: string[];
   /** The same bytes, joined, base64url. */
@@ -163,14 +176,16 @@ async function hashEvents(events: readonly StoredEvent[]): Promise<Hashed> {
   const all = new Uint8Array(events.length * 32);
   const short = new Uint8Array(events.length * DIGEST_BYTES);
   const digests: string[] = [];
+  const hashes: string[] = [];
   for (let i = 0; i < events.length; i++) {
     const h = await hashEvent(events[i] as StoredEvent);
+    hashes.push(toBase64Url(h));
     all.set(h, i * 32);
     const prefix = h.subarray(0, DIGEST_BYTES);
     short.set(prefix, i * DIGEST_BYTES);
     digests.push(toHex(prefix));
   }
-  return { root: toBase64Url(await sha256(all)), digests, digestData: toBase64Url(short) };
+  return { root: toBase64Url(await sha256(all)), hashes, digests, digestData: toBase64Url(short) };
 }
 
 /** The checkpoint's own hash: its fields, the digests and the previous hash. */
@@ -333,10 +348,143 @@ function locate(
   return null;
 }
 
+/** One event a retention run kept, because a legal hold covers it. */
+export interface KeptEvent {
+  /** Its place in the checkpoint's range, from 0. */
+  i: number;
+  id: string;
+  /** Its full SHA-256, base64url, so `verify()` checks it as strictly as before. */
+  hash: string;
+}
+
+/**
+ * Written by `prune()` before it removes events from a checkpoint's range: which
+ * events are kept, signed with the checkpoint secret. `verify()` then accepts
+ * the missing events, and only those.
+ */
+interface RetentionRecord {
+  key: string;
+  seq: number;
+  run: number;
+  checkpointHash: string;
+  kept: KeptEvent[];
+  removed: number;
+  hash: string;
+  signature: string;
+  version: number;
+  createdAt: Date;
+}
+
+type RecordBody = Omit<RetentionRecord, "key" | "hash" | "signature" | "version">;
+
+/** Records sort by checkpoint, then by run. */
+const recordKey = (seq: number, run: number) => `${rowKey(seq)}.${String(run).padStart(6, "0")}`;
+
+async function recordHash(r: RecordBody): Promise<string> {
+  const body = {
+    v: CHECKPOINT_VERSION,
+    seq: r.seq,
+    run: r.run,
+    checkpointHash: r.checkpointHash,
+    kept: r.kept.map((k) => [k.i, k.id, k.hash]),
+    removed: r.removed,
+    createdAt: r.createdAt.toISOString(),
+  };
+  return toBase64Url(await sha256(`opentrail.retention.v${CHECKPOINT_VERSION}\n${canonicalJson(body)}`));
+}
+
+/** Reads a retention record row. Returns `null` when a field is missing or has the wrong type. */
+function parseRecord(row: Record<string, unknown>): RetentionRecord | null {
+  let kept = row.kept;
+  if (typeof kept === "string") {
+    try {
+      kept = JSON.parse(kept);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(kept)) return null;
+  const entries: KeptEvent[] = [];
+  for (const k of kept) {
+    if (!Array.isArray(k) || k.length !== 3) return null;
+    const [i, id, hash] = k as unknown[];
+    if (!Number.isSafeInteger(i) || typeof id !== "string" || typeof hash !== "string") return null;
+    entries.push({ i: i as number, id, hash });
+  }
+  const seq = Number(row.seq);
+  const run = Number(row.run);
+  const removed = Number(row.removed);
+  const version = Number(row.version);
+  const createdAt = asDate(row.createdAt);
+  const strings = [row.id, row.checkpointHash, row.hash, row.signature];
+  if (
+    !Number.isSafeInteger(seq) ||
+    !Number.isSafeInteger(run) ||
+    !Number.isSafeInteger(removed) ||
+    !Number.isSafeInteger(version) ||
+    !createdAt ||
+    !strings.every((v) => typeof v === "string" && v.length > 0)
+  ) {
+    return null;
+  }
+  return {
+    key: row.id as string,
+    seq,
+    run,
+    checkpointHash: row.checkpointHash as string,
+    kept: entries,
+    removed,
+    hash: row.hash as string,
+    signature: row.signature as string,
+    version,
+    createdAt,
+  };
+}
+
+function recordRow(r: RetentionRecord): Record<string, unknown> {
+  return {
+    id: r.key,
+    seq: r.seq,
+    run: r.run,
+    checkpointHash: r.checkpointHash,
+    kept: r.kept.map((k) => [k.i, k.id, k.hash]),
+    removed: r.removed,
+    hash: r.hash,
+    signature: r.signature,
+    version: r.version,
+    createdAt: r.createdAt,
+  };
+}
+
+/** What `prune()` asks the checkpoint code to do. */
+export interface PruneRequest {
+  /** Only checkpoints whose last event is below this id are touched. */
+  cutoff: string;
+  /** Events on legal hold, which stay. */
+  held(event: StoredEvent): boolean;
+  /** Called with each batch just before it is removed. */
+  archive?(events: StoredEvent[]): Promise<void>;
+  /** Stop once this many events were removed. */
+  maxEvents: number;
+}
+
+export interface PruneResult {
+  removed: number;
+  held: number;
+  /** `false` when `maxEvents` stopped the run early. */
+  done: boolean;
+  /** Old events not yet covered by a checkpoint, which wait for one. */
+  waiting: boolean;
+  /** Set when a checkpoint or its events don't check out. Nothing more is removed then. */
+  problem?: VerifyProblem;
+}
+
 interface Deps {
   adapter: OpentrailAdapter;
   config: CheckpointConfig;
   ensureInit(): Promise<void>;
+  /** The retention record table, when retention is on. */
+  retentionTable?: string;
 }
 
 type CheckpointAdapter = OpentrailAdapter &
@@ -463,72 +611,287 @@ export function createCheckpoints(deps: Deps) {
     }
   }
 
+  /** Reads the rows of `table` in key order, a page at a time. */
+  function rowReader(adapter: CheckpointAdapter, table: string | undefined) {
+    let after: string | undefined;
+    let buffer: Record<string, unknown>[] = [];
+    let finished = table === undefined;
+    return {
+      async peek(): Promise<Record<string, unknown> | undefined> {
+        if (buffer.length === 0 && !finished) {
+          buffer = await adapter.readRows(
+            table as string,
+            after === undefined ? { limit: ROW_PAGE } : { after, limit: ROW_PAGE },
+          );
+          if (buffer.length < ROW_PAGE) finished = true;
+          const last = buffer[buffer.length - 1];
+          if (last) after = String(last.id);
+        }
+        return buffer[0];
+      },
+      async next(): Promise<Record<string, unknown> | undefined> {
+        const row = await this.peek();
+        buffer.shift();
+        return row;
+      },
+    };
+  }
+
+  type CheckedRow = { cp: Checkpoint; digests: string[] } | { problem: VerifyProblem };
+
+  /** Checks one checkpoint row: its place, its link to `prev`, its hash and its signature. */
+  async function checkRow(row: Record<string, unknown>, prev: Checkpoint | null): Promise<CheckedRow> {
+    const expected = (prev?.seq ?? 0) + 1;
+    const bad = (message: string): CheckedRow => ({ problem: { kind: "checkpoint", checkpoint: expected, message } });
+    const parsed = parseRow(row);
+    if (!parsed) return bad(`Checkpoint ${expected} can't be read: a field is missing or has the wrong type.`);
+    const { checkpoint: cp } = parsed;
+    if (cp.seq > expected || parsed.key > rowKey(expected)) return bad(`Checkpoint ${expected} is missing.`);
+    if (cp.seq !== expected || parsed.key !== rowKey(cp.seq)) {
+      return bad(`Checkpoint ${expected} was changed: its number doesn't match its place.`);
+    }
+    if (parsed.version !== CHECKPOINT_VERSION) {
+      return bad(`Checkpoint ${cp.seq} has version ${parsed.version}, which this Opentrail can't check.`);
+    }
+    if (cp.afterId !== (prev?.toId ?? null) || cp.previousHash !== (prev?.hash ?? null)) {
+      return bad(`Checkpoint ${cp.seq} doesn't follow on from checkpoint ${cp.seq - 1}.`);
+    }
+    if ((await checkpointHash(cp, parsed.digestData)) !== cp.hash) {
+      return bad(`Checkpoint ${cp.seq} was changed after it was made.`);
+    }
+    if (!(await signedByUs(cp.hash, cp.signature))) {
+      return bad(
+        `Checkpoint ${cp.seq} wasn't signed with any of the checkpoint secrets. Check checkpoints.secret; otherwise it was forged.`,
+      );
+    }
+    const digests = splitDigests(parsed.digestData);
+    if (!digests || digests.length !== cp.count) return bad(`Checkpoint ${cp.seq} has damaged digests.`);
+    return { cp, digests };
+  }
+
+  /** Reads the retention records alongside the checkpoints. */
+  function recordReader(adapter: CheckpointAdapter) {
+    const rows = rowReader(adapter, deps.retentionTable);
+    /** The newest record for `cp`, checked, or `null` when retention never removed events from its range. */
+    return async (cp: Checkpoint): Promise<{ record: RetentionRecord | null } | { problem: VerifyProblem }> => {
+      const bad = (message: string) => ({ problem: { kind: "retention" as const, checkpoint: cp.seq, message } });
+      let latest: RetentionRecord | null = null;
+      for (let row = await rows.peek(); row; row = await rows.peek()) {
+        const r = parseRecord(row);
+        if (!r) return bad(`A retention record for checkpoint ${cp.seq} or later can't be read.`);
+        if (r.seq > cp.seq) break;
+        await rows.next();
+        if (r.seq === cp.seq) latest = r;
+      }
+      if (!latest) return { record: null };
+      const r = latest;
+      if (r.key !== recordKey(r.seq, r.run) || r.version !== CHECKPOINT_VERSION) {
+        return bad(`The retention record for checkpoint ${cp.seq} was changed.`);
+      }
+      if (r.checkpointHash !== cp.hash || (await recordHash(r)) !== r.hash) {
+        return bad(`The retention record for checkpoint ${cp.seq} was changed after it was made.`);
+      }
+      if (!(await signedByUs(r.hash, r.signature))) {
+        return bad(`The retention record for checkpoint ${cp.seq} wasn't signed with any of the checkpoint secrets.`);
+      }
+      let last = -1;
+      for (const k of r.kept) {
+        if (k.i <= last || k.i >= cp.count) return bad(`The retention record for checkpoint ${cp.seq} is damaged.`);
+        last = k.i;
+      }
+      return { record: r };
+    };
+  }
+
+  interface Matched {
+    event: StoredEvent;
+    /** Its place in the checkpoint's range. */
+    i: number;
+    hash: string;
+  }
+
+  /**
+   * Checks the events in a checkpoint's range as they are now. Without a
+   * retention record they must be exactly the ones it covered. With one, they
+   * may be fewer, but in order, unchanged, and every event the record kept
+   * must still be there.
+   */
+  async function checkRange(
+    cp: Checkpoint,
+    digests: string[],
+    record: RetentionRecord | null,
+    range: StoredEvent[],
+  ): Promise<{ matched: Matched[] } | { problem: VerifyProblem }> {
+    const hashed = await hashEvents(range);
+    if (!record) {
+      if (hashed.root !== cp.root || range.length !== cp.count) {
+        const now = range.map((e, i) => ({ id: e.id, digest: hashed.digests[i] as string }));
+        return {
+          problem: locate(cp.seq, now, digests) ?? {
+            kind: "checkpoint",
+            checkpoint: cp.seq,
+            message: `The events covered by checkpoint ${cp.seq} don't match it.`,
+          },
+        };
+      }
+      return { matched: range.map((event, i) => ({ event, i, hash: hashed.hashes[i] as string })) };
+    }
+    const matched: Matched[] = [];
+    let i = 0;
+    for (let j = 0; j < range.length; j++) {
+      const event = range[j] as StoredEvent;
+      while (i < digests.length && digests[i] !== hashed.digests[j]) i++;
+      if (i >= digests.length) {
+        return {
+          problem: {
+            kind: "changed",
+            checkpoint: cp.seq,
+            eventId: event.id,
+            message: `Event ${event.id} doesn't match checkpoint ${cp.seq}: it was changed, or added after the checkpoint was made.`,
+          },
+        };
+      }
+      matched.push({ event, i, hash: hashed.hashes[j] as string });
+      i++;
+    }
+    const byIndex = new Map(matched.map((m) => [m.i, m]));
+    for (const k of record.kept) {
+      const m = byIndex.get(k.i);
+      if (!m || m.event.id !== k.id) {
+        const after = [...matched].reverse().find((x) => x.i < k.i)?.event.id ?? null;
+        const before = matched.find((x) => x.i > k.i)?.event.id ?? null;
+        return {
+          problem: {
+            kind: "deleted",
+            checkpoint: cp.seq,
+            after,
+            before,
+            message: `Event ${k.id} was deleted. Retention kept it because a legal hold covered it.`,
+          },
+        };
+      }
+      if (m.hash !== k.hash) {
+        return {
+          problem: {
+            kind: "changed",
+            checkpoint: cp.seq,
+            eventId: k.id,
+            message: `Event ${k.id} was changed after retention kept it.`,
+          },
+        };
+      }
+    }
+    return { matched };
+  }
+
   async function verify(): Promise<VerifyReport> {
     await deps.ensureInit();
     const adapter = requireAdapter();
     let prev: Checkpoint | null = null;
     let checkpoints = 0;
     let events = 0;
+    let removed = 0;
     const report = (problem?: VerifyProblem): VerifyReport => ({
       ok: !problem,
       checkpoints,
       events,
+      removed,
       head: prev,
       coveredUntil: prev ? new Date(idTimestamp(prev.toId)) : null,
       ...(problem ? { problem } : {}),
     });
-    let after: string | undefined;
-    for (;;) {
-      const rows = await adapter.readRows(
-        tableName,
-        after === undefined ? { limit: ROW_PAGE } : { after, limit: ROW_PAGE },
-      );
-      for (const row of rows) {
-        const expected = (prev?.seq ?? 0) + 1;
-        const bad = (message: string) => report({ kind: "checkpoint", checkpoint: expected, message });
-        const parsed = parseRow(row);
-        if (!parsed) return bad(`Checkpoint ${expected} can't be read: a field is missing or has the wrong type.`);
-        const { checkpoint: cp } = parsed;
-        if (cp.seq > expected || parsed.key > rowKey(expected)) return bad(`Checkpoint ${expected} is missing.`);
-        if (cp.seq !== expected || parsed.key !== rowKey(cp.seq)) {
-          return bad(`Checkpoint ${expected} was changed: its number doesn't match its place.`);
-        }
-        if (parsed.version !== CHECKPOINT_VERSION) {
-          return bad(`Checkpoint ${cp.seq} has version ${parsed.version}, which this Opentrail can't check.`);
-        }
-        if (cp.afterId !== (prev?.toId ?? null) || cp.previousHash !== (prev?.hash ?? null)) {
-          return bad(`Checkpoint ${cp.seq} doesn't follow on from checkpoint ${cp.seq - 1}.`);
-        }
-        if ((await checkpointHash(cp, parsed.digestData)) !== cp.hash) {
-          return bad(`Checkpoint ${cp.seq} was changed after it was made.`);
-        }
-        if (!(await signedByUs(cp.hash, cp.signature))) {
-          return bad(
-            `Checkpoint ${cp.seq} wasn't signed with any of the checkpoint secrets. Check checkpoints.secret; otherwise it was forged.`,
-          );
-        }
-        const kept = splitDigests(parsed.digestData);
-        if (!kept || kept.length !== cp.count) return bad(`Checkpoint ${cp.seq} has damaged digests.`);
-        const range = await readRange(adapter, cp.afterId, cp.toId);
-        const hashed = await hashEvents(range);
-        if (hashed.root !== cp.root || range.length !== cp.count) {
-          const now = range.map((e, i) => ({ id: e.id, digest: hashed.digests[i] as string }));
-          return report(
-            locate(cp.seq, now, kept) ?? {
-              kind: "checkpoint",
-              checkpoint: cp.seq,
-              message: `The events covered by checkpoint ${cp.seq} don't match it.`,
-            },
-          );
-        }
-        checkpoints++;
-        events += range.length;
-        prev = cp;
-        after = parsed.key;
-      }
-      if (rows.length < ROW_PAGE) break;
+    const rows = rowReader(adapter, tableName);
+    const recordFor = recordReader(adapter);
+    for (let row = await rows.next(); row; row = await rows.next()) {
+      const checked = await checkRow(row, prev);
+      if ("problem" in checked) return report(checked.problem);
+      const { cp, digests } = checked;
+      const found = await recordFor(cp);
+      if ("problem" in found) return report(found.problem);
+      const range = await readRange(adapter, cp.afterId, cp.toId);
+      const result = await checkRange(cp, digests, found.record, range);
+      if ("problem" in result) return report(result.problem);
+      checkpoints++;
+      events += range.length;
+      if (found.record) removed += cp.count - range.length;
+      prev = cp;
     }
     return report();
+  }
+
+  /**
+   * Removes the events of whole checkpoints older than the cutoff, except
+   * those on legal hold. Each range is checked first, so retention never
+   * removes the evidence of an edit, and a signed record of what stays is
+   * written before anything is deleted.
+   */
+  async function prune(req: PruneRequest): Promise<PruneResult> {
+    await deps.ensureInit();
+    const adapter = requireAdapter();
+    const table = deps.retentionTable;
+    if (!adapter.deleteEvents || !table) {
+      throw new OpentrailError("CONFIG", `The ${adapter.id} adapter can't remove events: it needs deleteEvents.`);
+    }
+    let prev: Checkpoint | null = null;
+    let removed = 0;
+    let held = 0;
+    const result = (extra: Partial<PruneResult> = {}): PruneResult => ({
+      removed,
+      held,
+      done: true,
+      waiting: false,
+      ...extra,
+    });
+    const rows = rowReader(adapter, tableName);
+    const recordFor = recordReader(adapter);
+    for (let row = await rows.next(); row; row = await rows.next()) {
+      const checked = await checkRow(row, prev);
+      if ("problem" in checked) return result({ problem: checked.problem });
+      const { cp, digests } = checked;
+      // Only whole checkpoints are removed; this one and the ones after it aren't old enough yet.
+      if (cp.toId >= req.cutoff) return result();
+      prev = cp;
+      const found = await recordFor(cp);
+      if ("problem" in found) return result({ problem: found.problem });
+      const { record } = found;
+      if (record && record.kept.length === 0) continue;
+      if (removed >= req.maxEvents) return result({ done: false });
+      const range = await readRange(adapter, cp.afterId, cp.toId);
+      const checkedRange = await checkRange(cp, digests, record, range);
+      if ("problem" in checkedRange) return result({ problem: checkedRange.problem });
+      const keep: Matched[] = [];
+      const remove: Matched[] = [];
+      for (const m of checkedRange.matched) (req.held(m.event) ? keep : remove).push(m);
+      held += keep.length;
+      if (remove.length === 0) continue;
+      await req.archive?.(remove.map((m) => m.event));
+      const body: RecordBody = {
+        seq: cp.seq,
+        run: (record?.run ?? 0) + 1,
+        checkpointHash: cp.hash,
+        kept: keep.map((m) => ({ i: m.i, id: m.event.id, hash: m.hash })),
+        removed: cp.count - keep.length,
+        createdAt: new Date(),
+      };
+      const hash = await recordHash(body);
+      const rec: RetentionRecord = {
+        ...body,
+        key: recordKey(body.seq, body.run),
+        hash,
+        signature: await sign(hash),
+        version: CHECKPOINT_VERSION,
+      };
+      await adapter.insertRow(table, recordRow(rec));
+      const stored = await adapter.getRow(table, rec.key);
+      const back = stored ? parseRecord(stored) : null;
+      if (!back) throw new OpentrailError("WRITE_FAILED", `The retention record ${rec.key} wasn't stored in ${table}.`);
+      // Another prune wrote this record first, and removes these events itself.
+      if (back.hash !== rec.hash) continue;
+      removed += await adapter.deleteEvents(remove.map((m) => m.event.id));
+    }
+    // Every checkpoint is old enough. Old events after the newest one wait for the next checkpoint.
+    const [next] = await adapter.readAfter(prev ? { after: prev.toId, limit: 1 } : { limit: 1 });
+    return result({ waiting: next !== undefined && next.id < req.cutoff });
   }
 
   // One checkpoint run at a time in this process; a call made during a run waits for it.
@@ -541,5 +904,6 @@ export function createCheckpoints(deps: Deps) {
       return run;
     },
     verify,
+    prune,
   };
 }
