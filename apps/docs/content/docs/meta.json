@@ -12,6 +12,7 @@
     "---Integrations---",
     "better-auth",
     "frameworks",
+    "queues",
     "---Activity feed---",
     "feed",
     "react",

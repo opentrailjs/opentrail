@@ -21,12 +21,19 @@ export interface Target<T extends string = string> {
 /** Field-level before and after values. */
 export type Changes = Record<string, { before: unknown; after: unknown }>;
 
+/** How a context header from another process checked out. */
+export type ContextHeaderStatus = "verified" | "invalid" | "expired";
+
 /** Where an event came from. */
 export interface EventContext {
   ip?: string;
   userAgent?: string;
   requestId?: string;
+  /** Shared by every event of one piece of work, across requests, queues and workers. */
+  traceId?: string;
   source?: string;
+  /** Set on events inside `audit.withHeaders`, when a context header was present. */
+  contextHeader?: ContextHeaderStatus;
 }
 
 export type Outcome = "success" | "failure";
@@ -118,7 +125,11 @@ export interface RequestContext {
   ip?: string;
   userAgent?: string;
   requestId?: string;
+  /** Shared by every event of one piece of work, across requests, queues and workers. */
+  traceId?: string;
   source?: string;
+  /** Set by `audit.withHeaders` when a context header was present. */
+  contextHeader?: ContextHeaderStatus;
 }
 
 /** An extra column a plugin needs. The CLI adds it to the table. */

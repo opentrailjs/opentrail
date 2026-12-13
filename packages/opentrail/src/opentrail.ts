@@ -5,6 +5,15 @@ import { OpentrailError } from "./errors";
 import { type Authorize, createHandler, normalizeBasePath } from "./handler";
 import { generateId, isEventId } from "./id";
 import type { Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
+import {
+  CONTEXT_HEADER,
+  createContextSigner,
+  DEFAULT_CONTEXT_MAX_AGE,
+  generateTraceId,
+  type HeaderSource,
+  normalizeSecrets,
+  readContextHeader,
+} from "./propagation";
 import { createRedactor, type RedactOptions } from "./redact";
 import { truncateIp } from "./request";
 import { fromStoredEvent, toStoredEvent } from "./stored";
@@ -45,6 +54,20 @@ export interface OpentrailOptions {
   authorize?: Authorize;
   /** Where `audit.handler` is mounted. Default `"/api/audit"`. */
   basePath?: string;
+  /**
+   * Signs the context header that `contextHeaders()` makes and `withHeaders()`
+   * checks, so a queue message can't claim to come from someone else. At least
+   * 32 characters; every service that shares the queue needs the same one.
+   * Pass a list to rotate: the first one signs, all of them are accepted.
+   */
+  contextSecret?: string | readonly string[];
+  /** How long a context header stays valid, in seconds. Default 7 days. */
+  contextMaxAge?: number;
+}
+
+export interface WithHeadersOptions {
+  /** `context.source` for events inside, e.g. `"queue:invoice-jobs"`. */
+  source?: string;
 }
 
 type ActionsOf<O> = O extends { actions: infer A extends ActionMap } ? A : Record<never, never>;
@@ -114,6 +137,23 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
   withContext<T>(ctx: RequestContext, fn: () => T): T;
   /** Reads the current context. */
   context(): RequestContext | undefined;
+  /**
+   * Returns the `opentrail-context` header for a queue message or a call to
+   * another service: the current actor, organization, request id, trace id
+   * and IP, signed with `contextSecret`.
+   *
+   * ```ts
+   * await producer.send({ topic: "jobs", messages: [{ value, headers: await audit.contextHeaders() }] });
+   * ```
+   */
+  contextHeaders(): Promise<Record<typeof CONTEXT_HEADER, string>>;
+  /**
+   * Checks the context header in `headers` and runs `fn` with that context,
+   * so events in a worker get the person who started the work. A header that
+   * is missing a valid signature or too old is not trusted: events record the
+   * system actor and `context.contextHeader` says why.
+   */
+  withHeaders<T>(headers: HeaderSource | null | undefined, fn: () => T, opts?: WithHeadersOptions): Promise<Awaited<T>>;
   /**
    * A standard `Request` to `Response` handler for the feed endpoints:
    * `GET {basePath}/feed` and `GET {basePath}/events/:id`, plus plugin endpoints.
@@ -186,6 +226,17 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   const store = createContextStore();
   const redactor = createRedactor(options.redact);
   const ipMode = options.ip ?? "full";
+  const secrets = normalizeSecrets(options.contextSecret);
+  const signer = secrets ? createContextSigner(secrets, options.contextMaxAge ?? DEFAULT_CONTEXT_MAX_AGE) : undefined;
+  function requireSigner(method: string) {
+    if (!signer) {
+      throw new OpentrailError(
+        "CONFIG",
+        `${method} needs the contextSecret option. Make one with \`openssl rand -base64 32\`.`,
+      );
+    }
+    return signer;
+  }
 
   const pluginCtx: OpentrailContext = { options, adapter, context: () => store.get(), logger };
 
@@ -212,7 +263,9 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       ip,
       userAgent: input.context?.userAgent ?? ctx?.userAgent,
       requestId: input.context?.requestId ?? ctx?.requestId,
+      traceId: input.context?.traceId ?? ctx?.traceId,
       source: input.context?.source ?? ctx?.source,
+      contextHeader: input.context?.contextHeader ?? ctx?.contextHeader,
     });
     const event: AuditEvent = {
       id,
@@ -364,6 +417,36 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     },
     withContext: (ctx, fn) => store.run(ctx, fn),
     context: () => store.get(),
+    async contextHeaders() {
+      const s = requireSigner("contextHeaders()");
+      const ctx = store.get() ?? {};
+      let ip = ipMode === "off" ? undefined : ctx.ip;
+      if (ip !== undefined && ipMode === "truncate") ip = truncateIp(ip);
+      const value = await s.sign({ ...ctx, ip, traceId: ctx.traceId ?? generateTraceId() });
+      return { [CONTEXT_HEADER]: value };
+    },
+    async withHeaders<T>(
+      headers: HeaderSource | null | undefined,
+      fn: () => T,
+      opts?: WithHeadersOptions,
+    ): Promise<Awaited<T>> {
+      const s = requireSigner("withHeaders()");
+      const value = readContextHeader(headers);
+      let restored: RequestContext = {};
+      if (value !== undefined) {
+        const result = await s.verify(value);
+        if (result.status === "verified") {
+          restored = { ...result.context, contextHeader: "verified" };
+        } else {
+          // Never trust what an unchecked header claims, and don't let an outer actor stand in for it.
+          restored = { actor: { ...SYSTEM_ACTOR }, contextHeader: result.status };
+          logger.warn(`[opentrail] Ignored a context header that is ${result.status}; events use the system actor.`);
+        }
+      }
+      if (!restored.traceId && !store.get()?.traceId) restored.traceId = generateTraceId();
+      if (opts?.source !== undefined) restored.source = opts.source;
+      return await store.run(restored, fn);
+    },
     handler,
     options,
     $Infer: {} as Opentrail<O>["$Infer"],

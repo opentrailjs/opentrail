@@ -8,12 +8,12 @@ For the Better Auth plugin, see [Better Auth](/docs/better-auth).
 
 ## Writing a plugin
 
-A plugin is a plain object with an `id` and optional hooks. Plugins run in the order they are listed.
+A plugin is a plain object with an `id` and optional hooks. Plugins run in the order they are listed. `definePlugin` returns the object unchanged and gives you autocomplete and type checks on every field.
 
 ```ts
-import type { OpentrailPlugin } from "opentrail";
+import { definePlugin } from "opentrail";
 
-export const region = (name: string): OpentrailPlugin => ({
+export const region = (name: string) => definePlugin({
   id: "region",
   hooks: {
     // Change, enrich or drop an event before it is written. Return null to drop it.

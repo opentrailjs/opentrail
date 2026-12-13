@@ -17,7 +17,7 @@ interface AuditEvent {
   actor: { type: "user" | "system" | "api_key" | "agent"; id: string; name?: string; onBehalfOf?: string };
   target?: { type: string; id: string; name?: string };
   changes?: Record<string, { before: unknown; after: unknown }>;
-  context?: { ip?: string; userAgent?: string; requestId?: string; source?: string };
+  context?: { ip?: string; userAgent?: string; requestId?: string; traceId?: string; source?: string };
   organizationId?: string; // the tenant: every query can be scoped by it
   metadata?: Record<string, unknown>;
   schemaVersion: 1;
@@ -66,7 +66,7 @@ await audit.withContext(
 );
 ```
 
-Context uses AsyncLocalStorage, so it follows `await` and works in Node, Bun, Deno, Next.js and Cloudflare Workers (with the `nodejs_als` or `nodejs_compat` flag). The [framework helpers](/docs/frameworks) set it for you.
+Context uses AsyncLocalStorage, so it follows `await` and works in Node, Bun, Deno, Next.js and Cloudflare Workers (with the `nodejs_als` or `nodejs_compat` flag). The [framework helpers](/docs/frameworks) set it for you. To carry it into a queue worker, see [Queues and jobs](/docs/queues).
 
 ## Redaction
 

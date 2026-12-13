@@ -14,7 +14,13 @@ describe("requestContext", () => {
     const ctx = requestContext(
       request({ "x-forwarded-for": "203.0.113.7, 10.0.0.1", "user-agent": "test", "x-request-id": "r1" }),
     );
-    expect(ctx).toEqual({ ip: "203.0.113.7", userAgent: "test", requestId: "r1" });
+    expect(ctx).toEqual({ ip: "203.0.113.7", userAgent: "test", requestId: "r1", traceId: expect.any(String) });
+  });
+
+  it("takes the trace id from traceparent, or makes one", () => {
+    const traced = requestContext(request({ traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" }));
+    expect(traced.traceId).toBe("4bf92f3577b34da6a3ce929d0e0e4736");
+    expect(requestContext(request({ traceparent: "broken" })).traceId).toMatch(/^[0-9a-f]{32}$/);
   });
 
   it("prefers cf-connecting-ip and makes a request id when none is sent", () => {

@@ -1,0 +1,12 @@
+{
+  "name": "@opentrail/example-queue-memory",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node index.ts",
+    "example": "node index.ts"
+  },
+  "dependencies": {
+    "opentrail": "workspace:*"
+  }
+}

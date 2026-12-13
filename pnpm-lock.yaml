@@ -203,6 +203,12 @@ importers:
         specifier: ^7.0.2
         version: 7.0.2
 
+  examples/queue-memory:
+    dependencies:
+      opentrail:
+        specifier: workspace:*
+        version: link:../../packages/opentrail
+
   packages/opentrail:
     devDependencies:
       '@electric-sql/pglite':

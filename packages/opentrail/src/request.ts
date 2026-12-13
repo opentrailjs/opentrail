@@ -1,3 +1,4 @@
+import { generateTraceId, parseTraceparent } from "./propagation";
 import type { RequestContext } from "./types";
 
 function firstForwarded(value: string | null): string | undefined {
@@ -5,20 +6,25 @@ function firstForwarded(value: string | null): string | undefined {
   return first ? first : undefined;
 }
 
+type FromHeaders = Pick<RequestContext, "ip" | "userAgent" | "requestId" | "traceId">;
+
 /**
- * Reads IP, user agent and request id from a standard `Request`.
+ * Reads IP, user agent, request id and trace id from a standard `Request`.
+ * The trace id comes from a W3C `traceparent` header when there is one, so
+ * events line up with OpenTelemetry traces; otherwise a new one is made.
  * Forwarded headers can be set by anyone unless a trusted proxy overwrites
  * them, so only rely on the IP behind a proxy you control.
  */
-export function requestContext(request: Request): Pick<RequestContext, "ip" | "userAgent" | "requestId"> {
+export function requestContext(request: Request): FromHeaders {
   return headersContext(request.headers);
 }
 
 /** Like `requestContext`, for code that only has the headers, such as a Better Auth hook. */
-export function headersContext(h: Headers): Pick<RequestContext, "ip" | "userAgent" | "requestId"> {
+export function headersContext(h: Headers): FromHeaders {
   const ip = h.get("cf-connecting-ip") ?? h.get("x-real-ip") ?? firstForwarded(h.get("x-forwarded-for")) ?? undefined;
-  const out: Pick<RequestContext, "ip" | "userAgent" | "requestId"> = {
+  const out: FromHeaders = {
     requestId: h.get("x-request-id") ?? crypto.randomUUID(),
+    traceId: parseTraceparent(h.get("traceparent")) ?? generateTraceId(),
   };
   if (ip) out.ip = ip;
   const ua = h.get("user-agent");

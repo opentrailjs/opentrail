@@ -1,6 +1,6 @@
 import type { BetterAuthPlugin } from "better-auth";
 import { createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
-import { type Actor, type Authorize, defineActions, headersContext } from "../index";
+import { type Actor, type Authorize, defineActions, headersContext, parseTraceparent } from "../index";
 
 /**
  * The actions this plugin records. Spread them into `defineActions` when the
@@ -193,6 +193,8 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
         userAgent: fromHeaders.userAgent,
         // Only a real request id; otherwise one set by the app's own middleware stays.
         requestId: headers.get("x-request-id") ?? undefined,
+        // Likewise only a real trace id, from a W3C traceparent header.
+        traceId: parseTraceparent(headers.get("traceparent")),
       };
     }
     const metadata = event.metadata ? defined(event.metadata) : undefined;

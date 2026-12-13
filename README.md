@@ -40,7 +40,8 @@ const { events, nextCursor } = await audit.query({ target: { type: "invoice", id
 - **Safe by default.** Keys like `password`, `token`, `secret`, `apiKey`, `privateKey`, `authorization`, `cookie`, `otp` and `cardNumber` become `"[REDACTED]"` at any depth, in any spelling. Redaction always runs, after every plugin.
 - **Request context for free.** Set the actor, IP and request id once per request; every `log()` inside picks them up.
 - **Append-only.** The core has no update or delete.
-- **Pluggable.** Plugins can change, enrich or drop events before they are written, and react after.
+- **Pluggable.** Plugins can change, enrich or drop events before they are written, and react after. `definePlugin` types them.
+- **Follows the work.** A signed header carries the actor and trace id through Kafka, RabbitMQ or any queue, so a worker's events show who started the work.
 
 ## One package
 
@@ -152,6 +153,10 @@ export const POST = withOpentrail(
 
 // Anywhere else: jobs, server actions, scripts
 await audit.withContext({ actor: { type: "system", id: "billing-job" } }, () => runJob());
+
+// Through a queue: the worker's events keep the person who started the work
+const headers = await audit.contextHeaders(); // signed with contextSecret
+await audit.withHeaders(message.headers, () => payInvoice(job), { source: "kafka:invoice-jobs" });
 ```
 
 Context uses AsyncLocalStorage, which works in Node, Bun, Deno, Next.js and Cloudflare Workers (with the `nodejs_als` or `nodejs_compat` flag).

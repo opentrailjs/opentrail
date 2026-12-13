@@ -36,3 +36,19 @@ export interface OpentrailPlugin {
   /** Extra types for the client. */
   $Infer?: Record<string, unknown>;
 }
+
+/**
+ * Types a plugin without changing it, so plugin authors get autocomplete and
+ * checks on every field.
+ *
+ * ```ts
+ * export const region = (name: string) =>
+ *   definePlugin({
+ *     id: "region",
+ *     hooks: { before: (event) => ({ ...event, metadata: { ...event.metadata, region: name } }) },
+ *   });
+ * ```
+ */
+export function definePlugin<const P extends OpentrailPlugin>(plugin: P): P {
+  return plugin;
+}

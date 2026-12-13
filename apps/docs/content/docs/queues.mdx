@@ -1,0 +1,85 @@
+---
+title: Queues and jobs
+description: Keep the person who started some work on every event, through Kafka, RabbitMQ and background jobs.
+icon: Workflow
+---
+
+An API call often hands work to a queue. Without help, the worker's events say "system", and nothing links them to the request that started them. Opentrail carries the context across in one signed header, so the worker's events get the same actor, organization, request id and trace id.
+
+## Set a secret
+
+Every service that writes to or reads from the queue needs the same secret, at least 32 characters:
+
+```ts title="lib/audit.ts"
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  contextSecret: process.env.AUDIT_CONTEXT_SECRET, // openssl rand -base64 32
+});
+```
+
+The header is signed with HMAC-SHA256, so a message can't claim to come from someone else. To rotate the secret, pass a list: the first one signs, and all of them are accepted, so messages already in the queue keep working.
+
+```ts
+contextSecret: [process.env.AUDIT_CONTEXT_SECRET_NEW, process.env.AUDIT_CONTEXT_SECRET_OLD],
+```
+
+## Send the context with the message
+
+`audit.contextHeaders()` returns `{ "opentrail-context": "..." }` for the current context. Add it to the message's headers:
+
+```ts
+// Kafka
+await producer.send({
+  topic: "invoice-jobs",
+  messages: [{ value: JSON.stringify(job), headers: await audit.contextHeaders() }],
+});
+
+// RabbitMQ (amqplib)
+channel.sendToQueue("invoice-jobs", Buffer.from(JSON.stringify(job)), {
+  headers: await audit.contextHeaders(),
+});
+```
+
+The header holds the actor, organization, request id, trace id and IP, and stays under 1 KB. With `ip: "off"` the IP is left out; with `ip: "truncate"` it is shortened first.
+
+## Restore it in the worker
+
+`audit.withHeaders(headers, fn, { source })` checks the header and runs `fn` with that context. Every event inside, including the row changes `withAudit` records, gets the original actor:
+
+```ts
+// Kafka
+await consumer.run({
+  eachMessage: ({ topic, message }) =>
+    audit.withHeaders(message.headers, () => payInvoice(JSON.parse(String(message.value))), {
+      source: `kafka:${topic}`,
+    }),
+});
+
+// RabbitMQ (amqplib)
+channel.consume("invoice-jobs", async (msg) => {
+  if (!msg) return;
+  await audit.withHeaders(msg.properties.headers, () => payInvoice(JSON.parse(msg.content.toString())), {
+    source: "rabbitmq:invoice-jobs",
+  });
+  channel.ack(msg);
+});
+```
+
+It accepts a `Headers` object or a plain object of header values, as strings or bytes, with the name in any case.
+
+## When the header can't be trusted
+
+| Header                                   | Actor on the events         | `context.contextHeader` |
+| ---------------------------------------- | --------------------------- | ----------------------- |
+| Signed with a listed secret, not too old | The original actor          | `"verified"`            |
+| Changed, malformed or signed elsewhere   | `{ type: "system", id: "system" }` | `"invalid"`      |
+| Older than `contextMaxAge` (default 7 days) | `{ type: "system", id: "system" }` | `"expired"`      |
+| Missing                                  | The worker's own context    | not set                 |
+
+A refused header also logs a warning. Set `contextMaxAge` in seconds if jobs can wait longer than a week.
+
+## Trace ids
+
+Every event can carry a `context.traceId`, shared by all the events of one piece of work. `requestContext` and the framework helpers read it from a W3C `traceparent` header when there is one, so events line up with your OpenTelemetry traces, and make a new one otherwise. A worker that gets no header starts a new trace for the job.
+
+The [queue example](https://github.com/opentrailjs/opentrail/tree/main/examples/queue-memory) runs the whole flow in memory, including a forged message.

@@ -58,6 +58,8 @@ jobs:
         run: pnpm --filter @opentrail/example-better-auth-feed example
       - name: Run the phase 4 example with Hono and Prisma on SQLite
         run: pnpm --filter @opentrail/example-hono-prisma example
+      - name: Run the queue example (context through a queue)
+        run: pnpm --filter @opentrail/example-queue-memory example
 
   e2e:
     name: Browser tests (Next.js example)

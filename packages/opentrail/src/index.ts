@@ -24,9 +24,17 @@ export {
   opentrail,
   type QueryInput,
   type QueryResult,
+  type WithHeadersOptions,
   type WriteOptions,
 } from "./opentrail";
-export type { Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
+export { definePlugin, type Logger, type OpentrailContext, type OpentrailPlugin } from "./plugin";
+export {
+  CONTEXT_HEADER,
+  generateTraceId,
+  type HeaderSource,
+  type HeaderValue,
+  parseTraceparent,
+} from "./propagation";
 export { createRedactor, DEFAULT_REDACT_KEYS, REDACTED, type RedactKey, type RedactOptions } from "./redact";
 export { headersContext, requestContext, truncateIp } from "./request";
 export { fromStoredEvent, toStoredEvent } from "./stored";
@@ -36,6 +44,7 @@ export type {
   AdapterQueryResult,
   AuditEvent,
   Changes,
+  ContextHeaderStatus,
   EventContext,
   FieldDef,
   JsonObject,
