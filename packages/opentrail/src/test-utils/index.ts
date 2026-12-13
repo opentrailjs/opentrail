@@ -6,6 +6,11 @@ export interface AdapterTestOptions {
   name?: string;
   /** Runs before each test. Empty the table here so tests don't see each other's events. */
   reset?: () => void | Promise<void>;
+  /**
+   * Set to `true` when the adapter can't search for `%` and `_` as plain
+   * characters, so they match any text (Prisma on SQLite). Skips that test.
+   */
+  searchWildcards?: boolean;
 }
 
 type AdapterSource = OpentrailAdapter | (() => OpentrailAdapter | Promise<OpentrailAdapter>);
@@ -131,6 +136,67 @@ export function runAdapterTests(source: AdapterSource, options: AdapterTestOptio
       ]);
       expect(await ids({ organizationId: "org_2" })).toEqual([c.id]);
       expect(await ids({ targetType: "invoice", targetId: "inv_1", organizationId: "org_1" })).toEqual([a.id]);
+    });
+
+    it("filters by outcome", async () => {
+      const ok = makeEvent();
+      const failed = makeEvent({ outcome: "failure" });
+      await adapter.insert([ok, failed]);
+      expect((await adapter.query({ limit: 10, outcome: "failure" })).events.map((e) => e.id)).toEqual([failed.id]);
+      expect((await adapter.query({ limit: 10, outcome: "success" })).events.map((e) => e.id)).toEqual([ok.id]);
+    });
+
+    it("searches the action, actor and target, ignoring case", async () => {
+      const a = makeEvent({ action: "invoice.paid", actorName: "Abebe Kebede", targetName: "INV-1001" });
+      const b = makeEvent({ action: "member.added", actorId: "user_almaz", targetType: "member", targetId: "mem_7" });
+      const c = makeEvent({
+        action: "project.renamed",
+        targetType: "project",
+        targetId: "proj_1",
+        targetName: "Launch",
+      });
+      await adapter.insert([a, b, c]);
+      const ids = async (search: string, q: Omit<Parameters<OpentrailAdapter["query"]>[0], "limit"> = {}) =>
+        (await adapter.query({ limit: 10, search, ...q })).events.map((e) => e.id);
+
+      expect(await ids("abebe")).toEqual([a.id]);
+      expect(await ids("inv-10")).toEqual([a.id]);
+      expect(await ids("ALMAZ")).toEqual([b.id]);
+      expect(await ids("mem_7")).toEqual([b.id]);
+      expect(await ids("Renamed")).toEqual([c.id]);
+      expect(await ids("launch")).toEqual([c.id]);
+      expect(await ids("e")).toEqual([c.id, b.id, a.id]);
+      expect(await ids("e", { targetType: "member" })).toEqual([b.id]);
+      expect(await ids("nobody")).toEqual([]);
+    });
+
+    it("searches for %, _, [ and ! as plain characters", async (ctx) => {
+      if (options.searchWildcards) ctx.skip();
+      const percent = makeEvent({ targetName: "50% off" });
+      const plain = makeEvent({ targetName: "500 off" });
+      const underscore = makeEvent({ targetId: "a_b" });
+      const other = makeEvent({ targetId: "axb" });
+      const bracket = makeEvent({ targetName: "[draft] plan" });
+      const bang = makeEvent({ targetName: "Go!" });
+      await adapter.insert([percent, plain, underscore, other, bracket, bang]);
+      const ids = async (search: string) => (await adapter.query({ limit: 10, search })).events.map((e) => e.id);
+
+      expect(await ids("50%")).toEqual([percent.id]);
+      expect(await ids("a_b")).toEqual([underscore.id]);
+      expect(await ids("[draft]")).toEqual([bracket.id]);
+      expect(await ids("go!")).toEqual([bang.id]);
+    });
+
+    it("keeps the search while paging", async () => {
+      const matching = [
+        makeEvent({ actorName: "Sara" }),
+        makeEvent({ actorName: "Other" }),
+        makeEvent({ actorName: "sara t" }),
+        makeEvent({ actorName: "SARA" }),
+      ];
+      await adapter.insert(matching);
+      const all = await drain(adapter, { limit: 1, search: "sara" });
+      expect(all.map((e) => e.id)).toEqual([matching[3]?.id, matching[2]?.id, matching[0]?.id]);
     });
 
     it("stores the trace id and idempotency key and filters by trace", async () => {

@@ -15,6 +15,19 @@
           "type": "registry:component"
         }
       ]
+    },
+    {
+      "name": "log-explorer",
+      "type": "registry:component",
+      "title": "Log explorer",
+      "description": "A searchable audit log for admins and customers: search, filters, event details and CSV download, styled with Tailwind.",
+      "dependencies": ["opentrail"],
+      "files": [
+        {
+          "path": "registry/log-explorer.tsx",
+          "type": "registry:component"
+        }
+      ]
     }
   ]
 }

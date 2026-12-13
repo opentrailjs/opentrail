@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, gte, inArray, lt, lte, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, lt, lte, or, type SQL, sql } from "drizzle-orm";
 import {
   type AdapterOptions,
   createAdapter,
@@ -6,6 +6,8 @@ import {
   type OpentrailAdapter,
   OpentrailError,
   type OpentrailSchema,
+  SEARCH_FIELDS,
+  searchPattern,
 } from "../index";
 import { type AnyDrizzle, detectProvider } from "./dialect";
 import { pluginTable } from "./fields";
@@ -86,6 +88,11 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
       if (q.actions !== undefined) where.push(inArray(table.action, q.actions));
       if (q.organizationId !== undefined) where.push(eq(table.organizationId, q.organizationId));
       if (q.traceId !== undefined) where.push(eq(table.traceId, q.traceId));
+      if (q.outcome !== undefined) where.push(eq(table.outcome, q.outcome));
+      if (q.search !== undefined) {
+        const pattern = searchPattern(q.search);
+        where.push(or(...SEARCH_FIELDS.map((f) => sql`lower(${table[f]}) like ${pattern} escape '!'`)));
+      }
       if (q.from !== undefined) where.push(gte(table.occurredAt, q.from));
       if (q.to !== undefined) where.push(lt(table.occurredAt, q.to));
       if (q.cursor !== undefined) {

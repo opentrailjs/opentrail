@@ -6,6 +6,7 @@ import {
   type OpentrailAdapter,
   OpentrailError,
   type OpentrailSchema,
+  SEARCH_FIELDS,
   type TableDef,
 } from "../index";
 import { type AnyPrisma, delegateName, readProvider } from "./client";
@@ -128,6 +129,16 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       if (q.actions !== undefined) and.push({ action: { in: q.actions } });
       if (q.organizationId !== undefined) and.push({ organizationId: q.organizationId });
       if (q.traceId !== undefined) and.push({ traceId: q.traceId });
+      if (q.outcome !== undefined) and.push({ outcome: q.outcome });
+      if (q.search !== undefined) {
+        // Prisma passes % and _ to LIKE as they are. Postgres and MySQL treat a backslash before them
+        // as "this character itself"; SQLite has no such default, so there they still match any text.
+        const provider = readProvider(prisma);
+        const text = provider === "sqlite" ? q.search : q.search.replace(/[\\%_]/g, "\\$&");
+        // Postgres compares case by case unless told otherwise; MySQL's and SQLite's LIKE already ignore case.
+        const contains = provider === "pg" ? { contains: text, mode: "insensitive" } : { contains: text };
+        and.push({ OR: SEARCH_FIELDS.map((f) => ({ [f]: contains })) });
+      }
       if (q.from !== undefined) and.push({ occurredAt: { gte: q.from } });
       if (q.to !== undefined) and.push({ occurredAt: { lt: q.to } });
       if (q.cursor !== undefined) {

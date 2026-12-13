@@ -18,6 +18,7 @@ export { OpentrailError, type OpentrailErrorCode } from "./errors";
 export type { ExportFormat } from "./export";
 export type {
   AccessScope,
+  ActionsResponse,
   Authorize,
   AuthorizeResult,
   EndpointContext,
@@ -68,6 +69,7 @@ export {
   retentionTable,
 } from "./retention-config";
 export { camelName, columnName, DEFAULT_DELIVERY_TABLE, deliveryTable, opentrailSchema } from "./schema";
+export { MAX_SEARCH_LENGTH, SEARCH_FIELDS, searchPattern } from "./search";
 export { fromStoredEvent, toStoredEvent } from "./stored";
 export type {
   Actor,

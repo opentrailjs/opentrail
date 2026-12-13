@@ -22,6 +22,8 @@ for (const target of testDatabases) {
   runAdapterTests(async () => prismaAdapter((await ready()).prisma), {
     name: `prisma on ${target.name}`,
     reset: async () => (await ready()).truncate(),
+    // Prisma can't escape % and _ for SQLite's LIKE.
+    searchWildcards: target.provider === "sqlite",
   });
 
   describe(`prismaAdapter on ${target.name}`, () => {

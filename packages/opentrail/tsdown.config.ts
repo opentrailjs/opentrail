@@ -50,9 +50,10 @@ export default defineConfig([
     external: peers,
   },
   {
-    // The React entry imports only types from the core and must start with
-    // "use client" for Next.js, so it is built on its own.
-    entry: { react: "src/react/index.ts" },
+    // The React entries import only types from the core and must start with
+    // "use client" for Next.js, so they are built on their own. Built together,
+    // the explorer shares the feed's client and hooks instead of a second copy.
+    entry: { react: "src/react/index.ts", explorer: "src/explorer/index.ts" },
     format: ["esm", "cjs"],
     dts: true,
     sourcemap: true,

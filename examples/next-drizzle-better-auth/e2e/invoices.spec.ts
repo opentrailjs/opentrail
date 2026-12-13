@@ -82,3 +82,56 @@ test("a wrong password shows an error", async ({ page }) => {
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByRole("main").getByRole("alert")).toHaveText("Wrong email or password.");
 });
+
+test("the audit log searches, filters and opens one event", async ({ browser }) => {
+  const page = await newTeamMember(browser, "Abebe", "Orbit");
+  await createInvoice(page, "Selam PLC", 100);
+  await page.getByLabel("Amount").fill("120");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByText("Saved")).toBeVisible();
+  await page.getByRole("link", { name: "All invoices" }).click();
+  await createInvoice(page, "Abay Bank", 50);
+
+  await page.getByRole("link", { name: "Audit log" }).click();
+  await expect(page).toHaveURL(/\/activity$/);
+  const rows = page.getByRole("row").filter({ hasNot: page.getByRole("columnheader") });
+  // Sign-up, sign-in and team events come from Better Auth; the invoice events from withAudit.
+  await expect(rows.filter({ hasText: "INV-002" }).first()).toBeVisible();
+
+  await page.getByLabel("Search").fill("inv-001");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first()).toContainText("Abebe changed amount on invoice INV-001 from 100 to 120");
+
+  await page.getByLabel("Search").fill("");
+  await page.getByLabel("Action").selectOption("invoice.created");
+  await expect(rows).toHaveCount(2);
+
+  await rows.filter({ hasText: "INV-002" }).getByRole("button").click();
+  const detail = page.getByRole("region", { name: "Event details" });
+  await expect(detail.getByText("customer: empty → Abay Bank")).toBeVisible();
+  await detail.getByRole("button", { name: "Only this record" }).click();
+  await expect(page.getByText("Record: INV-002")).toBeVisible();
+  await expect(rows).toHaveCount(1);
+
+  await page.getByRole("button", { name: "Clear filters" }).click();
+  await page.getByLabel("Result").selectOption("failure");
+  await expect(page.getByText("No events match these filters.")).toBeVisible();
+
+  await page.getByRole("button", { name: "Clear filters" }).click();
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download CSV" }).click();
+  expect((await download).suggestedFilename()).toMatch(/^audit-events-\d{4}-\d{2}-\d{2}\.csv$/);
+});
+
+test("the audit log of one team never shows another team's events", async ({ browser }) => {
+  const abebe = await newTeamMember(browser, "Abebe", "Orbit");
+  await createInvoice(abebe, "Selam PLC", 100);
+
+  const sara = await newTeamMember(browser, "Sara", "Another team");
+  // Asking for Orbit's organization by hand changes nothing: authorize forces Sara's own.
+  const feed = await sara.request.get("/api/audit/feed?search=selam");
+  expect((await feed.json()).events).toEqual([]);
+  await sara.goto("/activity");
+  await sara.getByLabel("Search").fill("abebe");
+  await expect(sara.getByText("No events match these filters.")).toBeVisible();
+});

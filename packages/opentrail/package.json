@@ -33,7 +33,8 @@
     "express",
     "fastify",
     "nestjs",
-    "trpc"
+    "trpc",
+    "audit-log-viewer"
   ],
   "sideEffects": false,
   "files": [
@@ -104,6 +105,16 @@
       "require": {
         "types": "./dist/react.d.cts",
         "default": "./dist/react.cjs"
+      }
+    },
+    "./explorer": {
+      "import": {
+        "types": "./dist/explorer.d.ts",
+        "default": "./dist/explorer.js"
+      },
+      "require": {
+        "types": "./dist/explorer.d.cts",
+        "default": "./dist/explorer.cjs"
       }
     },
     "./hono": {

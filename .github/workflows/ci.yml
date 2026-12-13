@@ -31,6 +31,8 @@ jobs:
       - run: pnpm lint
       - name: The example's activity feed matches the registry copy
         run: diff packages/opentrail/registry/activity-feed.tsx examples/next-drizzle-better-auth/components/activity-feed.tsx
+      - name: The example's log explorer matches the registry copy
+        run: diff packages/opentrail/registry/log-explorer.tsx examples/next-drizzle-better-auth/components/log-explorer.tsx
 
   test:
     name: Test (Node ${{ matrix.node }})

@@ -12,9 +12,14 @@ export async function Header({ organizationId, userName }: { organizationId: str
   return (
     <header className="border-b border-border">
       <div className="mx-auto flex max-w-5xl items-center justify-between px-6 py-4">
-        <Link href="/invoices" className="font-semibold">
-          {team?.name ?? "Your team"} · Invoices
-        </Link>
+        <nav className="flex items-center gap-4">
+          <Link href="/invoices" className="font-semibold">
+            {team?.name ?? "Your team"} · Invoices
+          </Link>
+          <Link href="/activity" className="text-sm text-muted-foreground hover:text-foreground">
+            Audit log
+          </Link>
+        </nav>
         <form action={signOut} className="flex items-center gap-3 text-sm">
           <span className="text-muted-foreground">{userName}</span>
           <button type="submit" className="button-outline">

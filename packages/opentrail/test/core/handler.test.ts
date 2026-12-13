@@ -377,3 +377,86 @@ describe("per-user limit", () => {
     expect(body).toEqual({ count: 2, scope: { actor: { id: "u_alice", type: "user" } } });
   });
 });
+
+describe("explorer filters", () => {
+  it("searches and filters by outcome inside the forced organization", async () => {
+    const { audit } = setup({ authorize: () => ({ organizationId: "org_a" }) });
+    await seed(audit);
+    await audit.log({
+      action: "invoice.paid",
+      outcome: "failure",
+      actor: { type: "user", id: "u_carol", name: "Carol" },
+      target: { type: "invoice", id: "1" },
+      organizationId: "org_a",
+    });
+    const feed = async (qs: string) =>
+      ((await (await audit.handler(get(`/api/audit/feed?${qs}`))).json()) as FeedResponse).events;
+
+    expect((await feed("search=alice")).map((e) => e.action)).toEqual(["invoice.paid", "invoice.updated"]);
+    // Bob is in org_b, which this caller can't read.
+    expect(await feed("search=bob")).toEqual([]);
+    expect((await feed("outcome=failure")).map((e) => e.actor.id)).toEqual(["u_carol"]);
+    expect((await feed("search=PAID&outcome=success")).map((e) => e.actor.id)).toEqual(["u_alice"]);
+    expect((await feed("search=%20%20")).length).toBe(3);
+  });
+
+  it("passes search and outcome to authorize", async () => {
+    const authorize = vi.fn<Authorize>(() => true);
+    const { audit } = setup({ authorize });
+    await audit.handler(get("/api/audit/feed?search=inv&outcome=failure"));
+    expect(authorize.mock.calls[0]?.[1]).toMatchObject({ search: "inv", outcome: "failure" });
+  });
+
+  it("answers 400 for an unknown outcome or a search that is too long", async () => {
+    const { audit } = setup({ authorize: () => true });
+    expect((await audit.handler(get("/api/audit/feed?outcome=maybe"))).status).toBe(400);
+    const res = await audit.handler(get(`/api/audit/feed?search=${"x".repeat(101)}`));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: { code: "INVALID_QUERY", message: expect.stringContaining("100") } });
+  });
+
+  it("applies search and outcome to the export too", async () => {
+    const { audit } = setup({ authorize: () => true });
+    await seed(audit);
+    const res = await audit.handler(get("/api/audit/export?format=ndjson&search=bob"));
+    const lines = (await res.text()).trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0] as string).actor.id).toBe("u_bob");
+  });
+});
+
+describe("GET /actions", () => {
+  it("lists every defined action once authorize allows it", async () => {
+    const authorize = vi.fn<Authorize>(() => ({ organizationId: "org_a" }));
+    const { audit } = setup({ authorize });
+    const res = await audit.handler(get("/api/audit/actions"));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(await res.json()).toEqual({
+      actions: {
+        "invoice.updated": { target: "invoice", message: "{actor} updated invoice {target}" },
+        "invoice.paid": { target: "invoice" },
+      },
+    });
+    expect(authorize.mock.calls[0]?.[1]).toMatchObject({ endpoint: "actions" });
+  });
+
+  it("is refused without authorize, returns an empty map without actions, and only allows GET", async () => {
+    expect((await setup({ authorize: undefined }).audit.handler(get("/api/audit/actions"))).status).toBe(403);
+    const plain = opentrail({ database: memoryAdapter(), authorize: () => true });
+    expect(await (await plain.handler(get("/api/audit/actions"))).json()).toEqual({ actions: {} });
+    const post = await plain.handler(get("/api/audit/actions", { method: "POST" }));
+    expect(post.status).toBe(405);
+  });
+});
+
+describe("audit.query search", () => {
+  it("trims the search, ignores a blank one and refuses a bad outcome", async () => {
+    const { audit } = setup();
+    await seed(audit);
+    expect((await audit.query({ search: "  alice " })).events).toHaveLength(2);
+    expect((await audit.query({ search: "   " })).events).toHaveLength(4);
+    await expect(audit.query({ outcome: "maybe" as never })).rejects.toThrow(/outcome/);
+    await expect(audit.query({ search: "x".repeat(101) })).rejects.toThrow(/100/);
+  });
+});

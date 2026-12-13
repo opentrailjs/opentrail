@@ -9,6 +9,8 @@ import {
   type OpentrailAdapter,
   OpentrailError,
   type OpentrailSchema,
+  SEARCH_FIELDS,
+  searchPattern,
 } from "../index";
 import { migrationPlan } from "./migrate";
 import { checkTableName, EVENT_COLUMN_NAMES, generateKyselySchema, type KyselyProvider } from "./sql";
@@ -245,6 +247,13 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
       if (q.actions !== undefined) qb = qb.where("action", "in", q.actions);
       if (q.organizationId !== undefined) qb = qb.where("organization_id", "=", q.organizationId);
       if (q.traceId !== undefined) qb = qb.where("trace_id", "=", q.traceId);
+      if (q.outcome !== undefined) qb = qb.where("outcome", "=", q.outcome);
+      if (q.search !== undefined) {
+        const pattern = searchPattern(q.search);
+        qb = qb.where((eb: AnyKysely) =>
+          eb.or(SEARCH_FIELDS.map((f) => sql<boolean>`lower(${sql.ref(columnName(f))}) like ${pattern} escape '!'`)),
+        );
+      }
       if (q.from !== undefined) qb = qb.where("occurred_at", ">=", at(q.from));
       if (q.to !== undefined) qb = qb.where("occurred_at", "<", at(q.to));
       if (q.cursor !== undefined) {

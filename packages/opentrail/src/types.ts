@@ -110,6 +110,14 @@ export interface NormalizedQuery {
   organizationId?: string;
   /** Events of one trace, from `context.traceId`. */
   traceId?: string;
+  /** Only events with this outcome. */
+  outcome?: Outcome;
+  /**
+   * Text to look for, trimmed and 1 to 100 characters. An event matches when
+   * one of `SEARCH_FIELDS` contains it, ignoring case. SQL adapters compare
+   * `LOWER(column) LIKE searchPattern(search) ESCAPE '!'`.
+   */
+  search?: string;
   /** Inclusive. */
   from?: Date;
   /** Exclusive. */

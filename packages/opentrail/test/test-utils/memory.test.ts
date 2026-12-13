@@ -1,4 +1,4 @@
-import { type AdapterRow, createAdapter, memoryAdapter } from "../../src/index";
+import { type AdapterRow, createAdapter, memoryAdapter, SEARCH_FIELDS } from "../../src/index";
 import { runAdapterTests } from "../../src/test-utils/index";
 
 runAdapterTests(() => memoryAdapter(), { name: "memory" });
@@ -32,6 +32,13 @@ const textOnly = () =>
             (q.actions === undefined || q.actions.includes(r.action)) &&
             (q.organizationId === undefined || r.organizationId === q.organizationId) &&
             (q.traceId === undefined || r.traceId === q.traceId) &&
+            (q.outcome === undefined || r.outcome === q.outcome) &&
+            (q.search === undefined ||
+              SEARCH_FIELDS.some((f) =>
+                String(r[f] ?? "")
+                  .toLowerCase()
+                  .includes((q.search as string).toLowerCase()),
+              )) &&
             (q.from === undefined || t >= q.from.getTime()) &&
             (q.to === undefined || t < q.to.getTime()) &&
             (q.cursor === undefined || r.id < q.cursor)

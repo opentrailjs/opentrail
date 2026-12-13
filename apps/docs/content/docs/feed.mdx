@@ -19,8 +19,9 @@ export const GET = (request: Request) => audit.handler(request);
 | `GET {basePath}/feed`       | `{ events, nextCursor, actions }`, newest first |
 | `GET {basePath}/events/:id` | One event, or 404                               |
 | `GET {basePath}/export`     | The events as a CSV or NDJSON file. See [Export](/docs/retention#export) |
+| `GET {basePath}/actions`    | `{ actions }`: every action from `defineActions`, for a filter list |
 
-`/feed` takes `targetType` with `targetId`, `actorId`, `actorType`, `action` (repeat for several), `organizationId`, `traceId`, `from`, `to`, `limit` (up to 100) and `cursor`. `basePath` defaults to `/api/audit`. Set it in `opentrail()` to mount the feed somewhere else.
+`/feed` takes `targetType` with `targetId`, `actorId`, `actorType`, `action` (repeat for several), `organizationId`, `traceId`, `outcome` (`success` or `failure`), `search` (up to 100 characters, see [Search](/docs/explorer#search)), `from`, `to`, `limit` (up to 100) and `cursor`. `/export` takes the same filters. `basePath` defaults to `/api/audit`. Set it in `opentrail()` to mount the feed somewhere else.
 
 ## Who can read what
 

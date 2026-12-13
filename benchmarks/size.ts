@@ -15,6 +15,7 @@ const BUDGETS: Record<string, number> = {
   prisma: 30,
   "better-auth": 26,
   react: 8,
+  explorer: 12,
   webhook: 5,
   kafka: 5,
   rabbitmq: 5,

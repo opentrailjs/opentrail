@@ -17,7 +17,7 @@ import {
 import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
 import type { ExportFormat } from "./export";
-import { type Authorize, createHandler, normalizeBasePath } from "./handler";
+import type { Authorize } from "./handler";
 import { generateId, isEventId } from "./id";
 import type { Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
 import {
@@ -34,6 +34,7 @@ import { truncateIp } from "./request";
 import type { Holds, PruneReport } from "./retention";
 import { isRetentionAction, type RetentionOptions, resolveRetentionOptions } from "./retention-config";
 import { checkFieldValues, DEFAULT_DELIVERY_TABLE, opentrailSchema } from "./schema";
+import { MAX_SEARCH_LENGTH } from "./search";
 import { fromStoredEvent, toStoredEvent } from "./stored";
 import type {
   Actor,
@@ -157,6 +158,14 @@ export interface QueryInput<A extends string = string> {
   organizationId?: string;
   /** Every event of one piece of work: an API call and the queue jobs it started. */
   traceId?: string;
+  /** Only successes, or only failures. */
+  outcome?: Outcome;
+  /**
+   * Text to look for in the action, the actor's id and name, and the
+   * target's type, id and name, ignoring case. Up to 100 characters; blank
+   * means no search.
+   */
+  search?: string;
   /** Inclusive. */
   from?: Date;
   /** Exclusive. */
@@ -553,6 +562,16 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       if (!isNonEmptyString(q.traceId)) bad("traceId must be a non-empty string.");
       out.traceId = q.traceId;
     }
+    if (q.outcome !== undefined) {
+      if (q.outcome !== "success" && q.outcome !== "failure") bad('outcome must be "success" or "failure".');
+      out.outcome = q.outcome;
+    }
+    if (q.search !== undefined) {
+      if (typeof q.search !== "string") bad("search must be text.");
+      const search = q.search.trim();
+      if (search.length > MAX_SEARCH_LENGTH) bad(`search must be at most ${MAX_SEARCH_LENGTH} characters.`);
+      if (search !== "") out.search = search;
+    }
     for (const key of ["from", "to"] as const) {
       const d = q[key];
       if (d === undefined) continue;
@@ -624,17 +643,22 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     );
   }
 
-  const handler = createHandler({
-    basePath: normalizeBasePath(options.basePath),
-    authorize: options.authorize,
-    actions: options.actions,
-    plugins,
-    pluginCtx,
-    logger,
-    query: async (q) => audit.query(q as QueryInput<ActionName<O>>),
-    get: async (id) => audit.get(id),
-    export: async ({ format, max, ...q }) => exportEvents({ ...(q as QueryInput<string>), format, max }),
-  });
+  // The feed endpoints load on the first request, so apps that only log don't carry them.
+  let handler: Promise<(request: Request) => Promise<Response>> | undefined;
+  const loadHandler = () =>
+    (handler ??= import("./handler").then((m) =>
+      m.createHandler({
+        basePath: m.normalizeBasePath(options.basePath),
+        authorize: options.authorize,
+        actions: options.actions,
+        plugins,
+        pluginCtx,
+        logger,
+        query: async (q) => audit.query(q as QueryInput<ActionName<O>>),
+        get: async (id) => audit.get(id),
+        export: async ({ format, max, ...q }) => exportEvents({ ...(q as QueryInput<string>), format, max }),
+      }),
+    ));
 
   const audit: Opentrail<O> = {
     async log(event, opts) {
@@ -698,7 +722,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       if (opts?.source !== undefined) restored.source = opts.source;
       return await store.run(restored, fn);
     },
-    handler,
+    handler: async (request) => (await loadHandler())(request),
     deliver: (opts) => delivery.deliver(opts),
     startDelivery: (opts) => delivery.start(opts),
     checkpoint: async (opts) => (await requireCheckpoints("checkpoint()")).checkpoint(opts),

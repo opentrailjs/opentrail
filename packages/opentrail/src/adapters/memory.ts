@@ -1,4 +1,5 @@
 import { type AdapterRow, createAdapter } from "../adapter";
+import { SEARCH_FIELDS } from "../search";
 import type { NormalizedQuery, OpentrailAdapter, StoredEvent } from "../types";
 
 export interface MemoryAdapter extends OpentrailAdapter {
@@ -18,6 +19,18 @@ function matches(e: AdapterRow, q: NormalizedQuery): boolean {
   if (q.actions !== undefined && !q.actions.includes(e.action)) return false;
   if (q.organizationId !== undefined && e.organizationId !== q.organizationId) return false;
   if (q.traceId !== undefined && e.traceId !== q.traceId) return false;
+  if (q.outcome !== undefined && e.outcome !== q.outcome) return false;
+  if (q.search !== undefined) {
+    const needle = q.search.toLowerCase();
+    if (
+      !SEARCH_FIELDS.some((f) =>
+        String(e[f] ?? "")
+          .toLowerCase()
+          .includes(needle),
+      )
+    )
+      return false;
+  }
   const at = new Date(e.occurredAt).getTime();
   if (q.from !== undefined && at < q.from.getTime()) return false;
   if (q.to !== undefined && at >= q.to.getTime()) return false;

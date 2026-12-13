@@ -1,4 +1,4 @@
-import type { ActionMap, ActorType, AuditEvent, FeedResponse, WireEvent } from "../index";
+import type { ActionMap, ActionsResponse, ActorType, AuditEvent, FeedResponse, Outcome, WireEvent } from "../index";
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -23,6 +23,10 @@ export interface FeedParams<A extends string = string> {
   organizationId?: string;
   /** Every event of one trace: an API call and the jobs it started. */
   traceId?: string;
+  /** Only successes, or only failures. */
+  outcome?: Outcome;
+  /** Text to look for in the action, the actor's id and name, and the target's type, id and name. */
+  search?: string;
   /** Inclusive. */
   from?: Date | string;
   /** Exclusive. */
@@ -54,6 +58,8 @@ export interface OpentrailClient<A extends string = string> {
   feed(params?: FeedParams<A>, options?: RequestOptions): Promise<FeedPage<A>>;
   /** One event by id. */
   event(id: string, options?: RequestOptions): Promise<EventResult<A>>;
+  /** Every action from `defineActions`, with its wording, for a filter list. `authorize` sees the endpoint `"actions"`. */
+  actions(options?: RequestOptions): Promise<ActionMap>;
   /**
    * The events that match, as a CSV or NDJSON file from `GET {basePath}/export`
    * (up to 10,000 events). `authorize` sees the endpoint `"export"`.
@@ -112,6 +118,8 @@ export function feedSearchParams(params: FeedParams = {}): URLSearchParams {
   for (const a of actions) sp.append("action", a);
   if (params.organizationId) sp.set("organizationId", params.organizationId);
   if (params.traceId) sp.set("traceId", params.traceId);
+  if (params.outcome) sp.set("outcome", params.outcome);
+  if (params.search?.trim()) sp.set("search", params.search.trim());
   if (params.from !== undefined) sp.set("from", toIso(params.from));
   if (params.to !== undefined) sp.set("to", toIso(params.to));
   if (params.limit !== undefined) sp.set("limit", String(params.limit));
@@ -199,6 +207,9 @@ export function createOpentrailClient<F = unknown>(options: OpentrailClientOptio
         signal: opts?.signal,
       });
       return { event: reviveEvent<A>(body.event), actions: body.actions ?? {} };
+    },
+    async actions(opts) {
+      return (await request<ActionsResponse>("/actions", { signal: opts?.signal })).actions ?? {};
     },
     download(params, opts) {
       const search = feedSearchParams(params as FeedParams | undefined);

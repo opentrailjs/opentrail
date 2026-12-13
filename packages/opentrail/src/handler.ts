@@ -1,13 +1,13 @@
 import type { ActionMap } from "./actions";
 import { OpentrailError } from "./errors";
 import type { Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
-import type { ActorType, AuditEvent } from "./types";
+import type { ActorType, AuditEvent, Outcome } from "./types";
 
 type MaybePromise<T> = T | Promise<T>;
 
 /** What a feed request asks for, parsed from the URL. `authorize` sees this before anything is read. */
 export interface HandlerQuery {
-  /** `"feed"`, `"event"`, `"export"`, or the key of a plugin endpoint. */
+  /** `"feed"`, `"event"`, `"export"`, `"actions"`, or the key of a plugin endpoint. */
   endpoint: string;
   target?: { type: string; id: string };
   actor?: { id: string; type?: ActorType };
@@ -15,6 +15,10 @@ export interface HandlerQuery {
   organizationId?: string;
   /** Events of one trace. */
   traceId?: string;
+  /** `"success"` or `"failure"`. */
+  outcome?: Outcome;
+  /** Text to look for in the action, actor and target, from `?search=`. */
+  search?: string;
   /** Inclusive. */
   from?: Date;
   /** Exclusive. */
@@ -74,6 +78,8 @@ export interface ScopedQuery {
   action?: string | string[];
   organizationId?: string;
   traceId?: string;
+  outcome?: Outcome;
+  search?: string;
   from?: Date;
   to?: Date;
   limit?: number;
@@ -102,6 +108,11 @@ export interface OpentrailEndpoint {
 
 /** Event as sent over the wire: `occurredAt` is an ISO string. */
 export type WireEvent = Omit<AuditEvent, "occurredAt"> & { occurredAt: string };
+
+/** What `GET {basePath}/actions` returns: every action from `defineActions`, for a filter list. */
+export interface ActionsResponse {
+  actions: ActionMap;
+}
 
 /** What `GET {basePath}/feed` returns. */
 export interface FeedResponse {
@@ -172,6 +183,13 @@ function parseQuery(url: URL, endpoint: string, params: Record<string, string>):
   if (organizationId !== undefined) q.organizationId = organizationId;
   const traceId = text("traceId");
   if (traceId !== undefined) q.traceId = traceId;
+  const outcome = text("outcome");
+  if (outcome !== undefined) {
+    if (outcome !== "success" && outcome !== "failure") throw new BadRequest('outcome must be "success" or "failure".');
+    q.outcome = outcome;
+  }
+  const search = text("search");
+  if (search !== undefined) q.search = search;
   for (const key of ["from", "to"] as const) {
     const v = text(key);
     if (v === undefined) continue;
@@ -286,6 +304,8 @@ function toScopedQuery(q: HandlerQuery): ScopedQuery {
   if (q.action) out.action = q.action;
   if (q.organizationId !== undefined) out.organizationId = q.organizationId;
   if (q.traceId !== undefined) out.traceId = q.traceId;
+  if (q.outcome !== undefined) out.outcome = q.outcome;
+  if (q.search !== undefined) out.search = q.search;
   if (q.from) out.from = q.from;
   if (q.to) out.to = q.to;
   if (q.limit !== undefined) out.limit = q.limit;
@@ -370,6 +390,14 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
           "cache-control": "no-store",
         },
       });
+    }
+
+    if (sub === "/actions") {
+      if (method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET.", { allow: "GET" });
+      const scope = await authorizeRequest(request, parseQuery(url, "actions", {}));
+      if (!scope) return forbidden();
+      const body: ActionsResponse = { actions: deps.actions ?? {} };
+      return json(body);
     }
 
     const eventParams = matchPath("/events/:id", sub);

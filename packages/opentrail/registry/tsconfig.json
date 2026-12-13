@@ -3,7 +3,10 @@
   "compilerOptions": {
     "noEmit": true,
     "jsx": "react-jsx",
-    "paths": { "opentrail/react": ["../src/react/index.ts"] }
+    "paths": {
+      "opentrail/react": ["../src/react/index.ts"],
+      "opentrail/explorer": ["../src/explorer/index.ts"]
+    }
   },
   "include": ["."]
 }
