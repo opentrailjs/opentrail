@@ -8,7 +8,7 @@
     },
     "test": {
       "dependsOn": ["^build"],
-      "env": ["OPENTRAIL_PG_URL", "OPENTRAIL_MYSQL_URL", "TZ"]
+      "env": ["OPENTRAIL_PG_URL", "OPENTRAIL_MYSQL_URL", "OPENTRAIL_KAFKA_BROKERS", "OPENTRAIL_AMQP_URL", "TZ"]
     },
     "typecheck": {
       "dependsOn": ["^build"]

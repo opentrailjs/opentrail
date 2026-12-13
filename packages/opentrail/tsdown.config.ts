@@ -15,6 +15,8 @@ export default defineConfig([
       "better-auth": "src/better-auth/index.ts",
       hono: "src/hono.ts",
       next: "src/next.ts",
+      kafka: "src/kafka/index.ts",
+      rabbitmq: "src/rabbitmq/index.ts",
       "test-utils": "src/test-utils/index.ts",
     },
     format: ["esm", "cjs"],

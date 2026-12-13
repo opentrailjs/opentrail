@@ -13,6 +13,8 @@
     "better-auth",
     "frameworks",
     "queues",
+    "kafka",
+    "rabbitmq",
     "---Activity feed---",
     "feed",
     "react",

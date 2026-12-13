@@ -1,0 +1,189 @@
+import { describe, expect, it, vi } from "vitest";
+import { memoryAdapter } from "../../src/adapters/memory";
+import { OpentrailError } from "../../src/errors";
+import { type KafkaHeaders, kafkaProducer, kafkaSource } from "../../src/kafka";
+import { opentrail } from "../../src/opentrail";
+import { CONTEXT_HEADER } from "../../src/propagation";
+
+const SECRET = "test-secret-that-is-at-least-32-characters";
+const abebe = { type: "user" as const, id: "user_1", name: "Abebe" };
+const TRACE = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+function setup() {
+  const logger = { warn: vi.fn() };
+  const audit = opentrail({ database: memoryAdapter(), contextSecret: SECRET, logger });
+  return { audit, logger };
+}
+
+type Sent = { topic: string; messages: { value: string; headers?: KafkaHeaders }[] };
+
+/** A producer that keeps what it was given, like KafkaJS's plain object. */
+function fakeProducer() {
+  const sent: Sent[] = [];
+  return {
+    sent,
+    async send(record: Sent) {
+      sent.push(record);
+      return [];
+    },
+    async sendBatch(batch: { topicMessages?: Sent[] }) {
+      for (const t of batch.topicMessages ?? []) sent.push(t);
+      return [];
+    },
+    connect: vi.fn(async () => {}),
+  };
+}
+
+/** What a consumer would get back for a sent message: header values as bytes, like KafkaJS. */
+function delivered(record: Sent, i = 0) {
+  const m = record.messages[i];
+  const headers: KafkaHeaders = {};
+  for (const [k, v] of Object.entries(m?.headers ?? {})) headers[k] = typeof v === "string" ? Buffer.from(v) : v;
+  return { topic: record.topic, partition: 0, message: { value: Buffer.from(m?.value ?? ""), headers } };
+}
+
+const inApi = <T>(audit: ReturnType<typeof setup>["audit"], fn: () => T) =>
+  audit.withContext({ actor: abebe, organizationId: "org_1", requestId: "req_1", traceId: TRACE, source: "api" }, fn);
+
+describe("kafkaProducer and kafkaSource", () => {
+  it("carries the actor, organization and trace from the API to the worker", async () => {
+    const { audit } = setup();
+    const raw = fakeProducer();
+    const producer = kafkaProducer(audit, raw);
+    await inApi(audit, () => producer.send({ topic: "invoice-jobs", messages: [{ value: "{}" }] }));
+
+    const [record] = raw.sent;
+    expect(record?.messages[0]?.headers?.[CONTEXT_HEADER]).toMatch(/^v1\./);
+
+    const eachMessage = kafkaSource(audit, async () => {
+      await audit.log({ action: "invoice.paid", target: { type: "invoice", id: "inv_1" } });
+    });
+    await eachMessage(delivered(record as Sent));
+
+    const [event] = (await audit.query()).events;
+    expect(event?.actor).toEqual(abebe);
+    expect(event?.organizationId).toBe("org_1");
+    expect(event?.context).toMatchObject({
+      traceId: TRACE,
+      requestId: "req_1",
+      source: "kafka:invoice-jobs",
+      contextHeader: "verified",
+    });
+  });
+
+  it("records a forged header as the system actor", async () => {
+    const { audit, logger } = setup();
+    const handler = kafkaSource(audit, () => audit.log({ action: "invoice.paid" }));
+    const claim = btoa(JSON.stringify({ iat: Math.floor(Date.now() / 1000), a: { type: "user", id: "admin" } }));
+    await handler({
+      topic: "jobs",
+      partition: 0,
+      message: { headers: { [CONTEXT_HEADER]: Buffer.from(`v1.${claim}.${"A".repeat(43)}`) } },
+    });
+    const [event] = (await audit.query()).events;
+    expect(event?.actor).toEqual({ type: "system", id: "system" });
+    expect(event?.context?.contextHeader).toBe("invalid");
+    expect(logger.warn).toHaveBeenCalledOnce();
+  });
+
+  it("starts a new trace for a message with no header", async () => {
+    const { audit } = setup();
+    const handler = kafkaSource(audit, () => audit.log({ action: "invoice.paid" }));
+    await handler({ topic: "jobs", partition: 0, message: {} });
+    await handler({ topic: "jobs", partition: 0, message: { headers: { other: "x" } } });
+    const [second, first] = (await audit.query()).events;
+    expect(first?.actor.id).toBe("system");
+    expect(first?.context?.contextHeader).toBeUndefined();
+    expect(first?.context?.traceId).toMatch(/^[0-9a-f]{32}$/);
+    expect(second?.context?.traceId).not.toBe(first?.context?.traceId);
+  });
+
+  it("takes a source as a string or a function of the payload", async () => {
+    const { audit } = setup();
+    const log = () => audit.log({ action: "invoice.paid" });
+    await kafkaSource(audit, log, { source: "billing-worker" })({ topic: "jobs", partition: 3, message: {} });
+    await kafkaSource(audit, log, { source: (p) => `kafka:${p.topic}/${p.partition}` })({
+      topic: "jobs",
+      partition: 3,
+      message: {},
+    });
+    const [second, first] = (await audit.query()).events;
+    expect(first?.context?.source).toBe("billing-worker");
+    expect(second?.context?.source).toBe("kafka:jobs/3");
+  });
+
+  it("passes the handler's error on, so the client retries", async () => {
+    const { audit } = setup();
+    const boom = new Error("boom");
+    const handler = kafkaSource(audit, async () => {
+      throw boom;
+    });
+    await expect(handler({ topic: "jobs", partition: 0, message: {} })).rejects.toBe(boom);
+  });
+
+  it("keeps the app's own headers and replaces an old context header in any case", async () => {
+    const { audit } = setup();
+    const raw = fakeProducer();
+    const producer = kafkaProducer(audit, raw);
+    const original = { value: "{}", headers: { "x-tenant": "t1", "OpenTrail-Context": "v1.old.sig" } };
+    await inApi(audit, () => producer.send({ topic: "jobs", messages: [original] }));
+    const headers = raw.sent[0]?.messages[0]?.headers ?? {};
+    expect(Object.keys(headers).sort()).toEqual([CONTEXT_HEADER, "x-tenant"]);
+    expect(headers[CONTEXT_HEADER]).not.toBe("v1.old.sig");
+    // The caller's message is not changed.
+    expect(original.headers).toEqual({ "x-tenant": "t1", "OpenTrail-Context": "v1.old.sig" });
+  });
+
+  it("adds the header in sendBatch too", async () => {
+    const { audit } = setup();
+    const raw = fakeProducer();
+    const producer = kafkaProducer(audit, raw);
+    await inApi(audit, () =>
+      producer.sendBatch({
+        topicMessages: [
+          { topic: "a", messages: [{ value: "1" }, { value: "2" }] },
+          { topic: "b", messages: [{ value: "3" }] },
+        ],
+      }),
+    );
+    const values = raw.sent.flatMap((t) => t.messages.map((m) => m.headers?.[CONTEXT_HEADER]));
+    expect(values).toHaveLength(3);
+    for (const v of values) expect(v).toMatch(/^v1\./);
+
+    const handler = kafkaSource(audit, () => audit.log({ action: "invoice.paid" }));
+    await handler(delivered(raw.sent[1] as Sent));
+    expect((await audit.query()).events[0]?.actor).toEqual(abebe);
+  });
+
+  it("leaves the rest of the producer working, with `this` bound for class-based clients", async () => {
+    const { audit } = setup();
+    class ClassProducer {
+      connected = false;
+      sent: Sent[] = [];
+      async connect() {
+        this.connected = true;
+      }
+      async send(record: Sent) {
+        if (!this.connected) throw new Error("not connected");
+        this.sent.push(record);
+      }
+    }
+    const raw = new ClassProducer();
+    const producer = kafkaProducer(audit, raw);
+    expect("sendBatch" in raw).toBe(false);
+    await producer.connect();
+    await producer.send({ topic: "jobs", messages: [{ value: "{}" }] });
+    expect(raw.connected).toBe(true);
+    expect(raw.sent[0]?.messages[0]?.headers?.[CONTEXT_HEADER]).toMatch(/^v1\./);
+    expect(producer.connected).toBe(true);
+  });
+
+  it("needs contextSecret", async () => {
+    const audit = opentrail({ database: memoryAdapter() });
+    const producer = kafkaProducer(audit, fakeProducer());
+    await expect(producer.send({ topic: "jobs", messages: [] })).rejects.toBeInstanceOf(OpentrailError);
+    await expect(kafkaSource(audit, () => {})({ topic: "jobs", partition: 0, message: {} })).rejects.toMatchObject({
+      code: "CONFIG",
+    });
+  });
+});

@@ -1,6 +1,6 @@
 ---
-
-## "opentrail": minor
+"opentrail": minor
+---
 
 First release. Opentrail records who changed what, when and from where, stores it in your own database, and shows it back as an activity feed.
 

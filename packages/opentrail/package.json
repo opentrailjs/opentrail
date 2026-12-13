@@ -19,7 +19,10 @@
     "drizzle",
     "prisma",
     "better-auth",
-    "react"
+    "react",
+    "kafka",
+    "rabbitmq",
+    "queues"
   ],
   "sideEffects": false,
   "files": [
@@ -102,6 +105,26 @@
         "default": "./dist/next.cjs"
       }
     },
+    "./kafka": {
+      "import": {
+        "types": "./dist/kafka.d.ts",
+        "default": "./dist/kafka.js"
+      },
+      "require": {
+        "types": "./dist/kafka.d.cts",
+        "default": "./dist/kafka.cjs"
+      }
+    },
+    "./rabbitmq": {
+      "import": {
+        "types": "./dist/rabbitmq.d.ts",
+        "default": "./dist/rabbitmq.js"
+      },
+      "require": {
+        "types": "./dist/rabbitmq.d.cts",
+        "default": "./dist/rabbitmq.cjs"
+      }
+    },
     "./test-utils": {
       "import": {
         "types": "./dist/test-utils.d.ts",
@@ -149,6 +172,7 @@
     "node": ">=22"
   },
   "devDependencies": {
+    "@confluentinc/kafka-javascript": "^1.11.1",
     "@electric-sql/pglite": "^0.6.3",
     "@libsql/client": "^0.18.0",
     "@prisma/adapter-better-sqlite3": "7.10.1",
@@ -161,11 +185,13 @@
     "@types/pg": "^8.23.1",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
+    "amqplib": "^2.4.4",
     "better-auth": "1.7.30",
     "better-sqlite3": "^13.2.0",
     "drizzle-kit": "^0.31.11",
     "drizzle-orm": "^0.45.4",
     "jsdom": "^31.2.0",
+    "kafkajs": "^2.2.4",
     "mysql2": "^3.26.6",
     "pg": "^8.23.1",
     "pglite-prisma-adapter": "^0.7.2",

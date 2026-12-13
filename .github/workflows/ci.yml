@@ -142,3 +142,42 @@ jobs:
         run: pnpm --filter @opentrail/example-drizzle-invoices example
       - name: Run the phase 4 example on SQLite, Postgres and MySQL
         run: pnpm --filter @opentrail/example-hono-prisma example
+
+  queues:
+    name: Queue tests (Kafka, RabbitMQ)
+    runs-on: ubuntu-latest
+    services:
+      kafka:
+        image: apache/kafka:4.1.1
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 30
+      rabbitmq:
+        image: rabbitmq:4-alpine
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 30
+    env:
+      OPENTRAIL_KAFKA_BROKERS: localhost:9092
+      OPENTRAIL_AMQP_URL: amqp://localhost
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build --filter opentrail
+      - name: Kafka (KafkaJS and Confluent's client) and RabbitMQ (amqplib) tests
+        run: pnpm --filter opentrail exec vitest run --project node test/queues
+      - name: Run the broker example
+        run: pnpm --filter @opentrail/example-queue-brokers example

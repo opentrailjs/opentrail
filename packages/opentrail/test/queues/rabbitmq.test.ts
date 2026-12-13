@@ -1,0 +1,182 @@
+import { describe, expect, it, vi } from "vitest";
+import { memoryAdapter } from "../../src/adapters/memory";
+import { opentrail } from "../../src/opentrail";
+import { CONTEXT_HEADER } from "../../src/propagation";
+import { type RabbitPublishOptions, rabbitPublisher, rabbitSource } from "../../src/rabbitmq";
+
+const SECRET = "test-secret-that-is-at-least-32-characters";
+const abebe = { type: "user" as const, id: "user_1", name: "Abebe" };
+const TRACE = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+function setup() {
+  const logger = { warn: vi.fn() };
+  const audit = opentrail({ database: memoryAdapter(), contextSecret: SECRET, logger });
+  return { audit, logger };
+}
+
+interface FakeMessage {
+  content: Buffer;
+  fields: { exchange: string; routingKey: string; redelivered: boolean };
+  properties: { headers?: Record<string, unknown> };
+}
+
+/** A channel that keeps what it was given and turns it into delivered messages. */
+function fakeChannel() {
+  const published: FakeMessage[] = [];
+  const calls: unknown[][] = [];
+  const store = (exchange: string, routingKey: string, content: Buffer, options?: RabbitPublishOptions) => {
+    published.push({ content, fields: { exchange, routingKey, redelivered: false }, properties: { ...options } });
+  };
+  return {
+    published,
+    calls,
+    publish(...args: [string, string, Buffer, RabbitPublishOptions?, unknown?]) {
+      calls.push(args);
+      store(args[0], args[1], args[2], args[3]);
+      return true;
+    },
+    sendToQueue(queue: string, content: Buffer, options?: RabbitPublishOptions) {
+      store("", queue, content, options);
+      return false;
+    },
+    ack: vi.fn(),
+    nack: vi.fn(),
+  };
+}
+
+const inApi = <T>(audit: ReturnType<typeof setup>["audit"], fn: () => T) =>
+  audit.withContext({ actor: abebe, organizationId: "org_1", requestId: "req_1", traceId: TRACE, source: "api" }, fn);
+
+const bare = (headers?: Record<string, unknown>): FakeMessage => ({
+  content: Buffer.from("{}"),
+  fields: { exchange: "", routingKey: "jobs", redelivered: false },
+  properties: headers ? { headers } : {},
+});
+
+describe("rabbitPublisher and rabbitSource", () => {
+  it("carries the actor, organization and trace from the API to the worker", async () => {
+    const { audit } = setup();
+    const channel = fakeChannel();
+    const publisher = rabbitPublisher(audit, channel);
+    const ok = await inApi(audit, () =>
+      publisher.sendToQueue("invoice-jobs", Buffer.from("{}"), { persistent: true, headers: { "x-tenant": "t1" } }),
+    );
+    expect(ok).toBe(false); // amqplib's own return value, passed through
+    const [msg] = channel.published;
+    expect(msg?.properties).toMatchObject({ persistent: true, headers: { "x-tenant": "t1" } });
+
+    const onMessage = rabbitSource(audit, () =>
+      audit.log({ action: "invoice.paid", target: { type: "invoice", id: "inv_1" } }),
+    );
+    await onMessage(msg as FakeMessage);
+    const [event] = (await audit.query()).events;
+    expect(event?.actor).toEqual(abebe);
+    expect(event?.organizationId).toBe("org_1");
+    expect(event?.context).toMatchObject({
+      traceId: TRACE,
+      source: "rabbitmq:invoice-jobs",
+      contextHeader: "verified",
+    });
+  });
+
+  it("names the exchange and routing key in the source for a published message", async () => {
+    const { audit } = setup();
+    const channel = fakeChannel();
+    const callback = () => {};
+    await inApi(audit, () =>
+      rabbitPublisher(audit, channel).publish("billing", "invoice.pay", Buffer.from("{}"), {}, callback),
+    );
+    expect(channel.calls[0]?.[4]).toBe(callback);
+    await rabbitSource(audit, () => audit.log({ action: "invoice.paid" }))(channel.published[0] as FakeMessage);
+    expect((await audit.query()).events[0]?.context?.source).toBe("rabbitmq:billing:invoice.pay");
+  });
+
+  it("does not pass an undefined callback to amqplib", async () => {
+    const { audit } = setup();
+    const channel = fakeChannel();
+    await inApi(audit, () => rabbitPublisher(audit, channel).publish("billing", "k", Buffer.from("{}")));
+    expect(channel.calls[0]).toHaveLength(4);
+  });
+
+  it("records a forged header as the system actor", async () => {
+    const { audit } = setup();
+    const claim = btoa(JSON.stringify({ iat: Math.floor(Date.now() / 1000), a: { type: "user", id: "admin" } }));
+    await rabbitSource(audit, () => audit.log({ action: "invoice.paid" }))(
+      bare({ [CONTEXT_HEADER]: `v1.${claim}.${"A".repeat(43)}` }),
+    );
+    const [event] = (await audit.query()).events;
+    expect(event?.actor).toEqual({ type: "system", id: "system" });
+    expect(event?.context?.contextHeader).toBe("invalid");
+  });
+
+  it("acks after the handler when a channel is given", async () => {
+    const { audit } = setup();
+    const channel = fakeChannel();
+    const msg = bare();
+    await rabbitSource(audit, () => {}, { channel })(msg);
+    expect(channel.ack).toHaveBeenCalledWith(msg);
+    expect(channel.nack).not.toHaveBeenCalled();
+  });
+
+  it("nacks without requeue, logs, and doesn't throw when the handler fails", async () => {
+    const { audit, logger } = setup();
+    const channel = fakeChannel();
+    const msg = bare();
+    const boom = new Error("boom");
+    await rabbitSource(
+      audit,
+      () => {
+        throw boom;
+      },
+      { channel },
+    )(msg);
+    expect(channel.nack).toHaveBeenCalledWith(msg, false, false);
+    expect(channel.ack).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("rabbitmq:jobs"), boom);
+  });
+
+  it("lets requeue decide per message", async () => {
+    const { audit } = setup();
+    const channel = fakeChannel();
+    const fail = () => {
+      throw new Error("boom");
+    };
+    const onMessage = rabbitSource(audit, fail, { channel, requeue: (m) => !m.fields.redelivered });
+    const first = bare();
+    const again = { ...bare(), fields: { exchange: "", routingKey: "jobs", redelivered: true } };
+    await onMessage(first);
+    await onMessage(again);
+    expect(channel.nack.mock.calls).toEqual([
+      [first, false, true],
+      [again, false, false],
+    ]);
+  });
+
+  it("logs instead of throwing when the channel closed before the ack", async () => {
+    const { audit, logger } = setup();
+    const channel = fakeChannel();
+    channel.ack.mockImplementation(() => {
+      throw new Error("Channel closed");
+    });
+    await expect(rabbitSource(audit, () => {}, { channel })(bare())).resolves.toBeUndefined();
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("Could not settle"), expect.any(Error));
+  });
+
+  it("passes the handler's error on when no channel is given", async () => {
+    const { audit } = setup();
+    const boom = new Error("boom");
+    const onMessage = rabbitSource(audit, async () => {
+      throw boom;
+    });
+    await expect(onMessage(bare())).rejects.toBe(boom);
+  });
+
+  it("calls onCancel for the null message amqplib sends when the broker cancels the consumer", async () => {
+    const { audit } = setup();
+    const onCancel = vi.fn();
+    const handler = vi.fn();
+    await rabbitSource(audit, handler, { onCancel })(null);
+    expect(onCancel).toHaveBeenCalledOnce();
+    expect(handler).not.toHaveBeenCalled();
+  });
+});

@@ -1,0 +1,14 @@
+{
+  "name": "@opentrail/example-queue-brokers",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node index.ts",
+    "example": "node index.ts"
+  },
+  "dependencies": {
+    "amqplib": "^2.4.4",
+    "kafkajs": "^2.2.4",
+    "opentrail": "workspace:*"
+  }
+}

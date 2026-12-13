@@ -45,7 +45,7 @@ const { events, nextCursor } = await audit.query({ target: { type: "invoice", id
 
 ## One package
 
-Everything ships in `opentrail`. Import what you use; the ORMs, Better Auth and React are optional peer dependencies.
+Everything ships in `opentrail`. Import what you use; the ORMs, Better Auth and React are optional peer dependencies, and the queue helpers work with the Kafka or RabbitMQ client you already have.
 
 | Import                  | What it gives you                                                                                                                                                          |
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -55,6 +55,8 @@ Everything ships in `opentrail`. Import what you use; the ORMs, Better Auth and 
 | `opentrail/better-auth` | `opentrailAudit({ audit })` for sign-ins, password changes and team changes, `betterAuthContext(auth)`, and `ownActivity(auth)` for a personal feed                        |
 | `opentrail/next`        | `withOpentrail` for route handlers                                                                                                                                         |
 | `opentrail/hono`        | `opentrailHono` middleware                                                                                                                                                 |
+| `opentrail/kafka`       | `kafkaSource` and `kafkaProducer`, which carry the actor and trace through Kafka with KafkaJS or Confluent's client                                                        |
+| `opentrail/rabbitmq`    | `rabbitSource` and `rabbitPublisher`, which do the same for RabbitMQ with amqplib, and ack or nack each message                                                            |
 | `opentrail/react`       | `createOpentrailClient`, `ActivityFeed`, `ActivityItem`, `ChangeList` and the headless `useActivity` hook, plus a shadcn/ui version to copy into your app                  |
 | `opentrail/test-utils`  | `runAdapterTests()`, the shared suite every adapter must pass                                                                                                              |
 
@@ -155,8 +157,8 @@ export const POST = withOpentrail(
 await audit.withContext({ actor: { type: "system", id: "billing-job" } }, () => runJob());
 
 // Through a queue: the worker's events keep the person who started the work
-const headers = await audit.contextHeaders(); // signed with contextSecret
-await audit.withHeaders(message.headers, () => payInvoice(job), { source: "kafka:invoice-jobs" });
+const producer = kafkaProducer(audit, kafka.producer()); // adds a header signed with contextSecret
+await consumer.run({ eachMessage: kafkaSource(audit, ({ message }) => payInvoice(message)) });
 ```
 
 Context uses AsyncLocalStorage, which works in Node, Bun, Deno, Next.js and Cloudflare Workers (with the `nodejs_als` or `nodejs_compat` flag).

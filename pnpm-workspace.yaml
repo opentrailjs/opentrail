@@ -4,6 +4,7 @@ packages:
   - apps/*
 
 onlyBuiltDependencies:
+  - "@confluentinc/kafka-javascript"
   - "@prisma/engines"
   - better-sqlite3
   - esbuild
