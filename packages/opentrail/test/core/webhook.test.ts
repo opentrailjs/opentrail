@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
+import { type CloudEvent, cloudEvents } from "../../src/formats";
 import { opentrail } from "../../src/opentrail";
 import { SIGNATURE_HEADER, signWebhook, verifyWebhook, type WebhookPayload, webhookSink } from "../../src/webhook";
 
@@ -116,6 +117,23 @@ describe("webhookSink", () => {
     expect(() => webhookSink({ url: "ftp://x" })).toThrow("http or https URL");
     expect(() => webhookSink({ url: "https://x", secret: "short" })).toThrow("at least 32");
     expect(() => webhookSink({ url: "https://x", timeout: "soon" as never })).toThrow();
+  });
+
+  it("sends events in the format it is given", async () => {
+    const { url, received } = await receiver();
+    const audit = setup(url, { format: cloudEvents({ source: "/billing" }) });
+    await audit.log({ action: "invoice.created", target: { type: "invoice", id: "1" } });
+    await audit.deliver();
+    const payload = await verifyWebhook<CloudEvent>(
+      received[0]?.body ?? "",
+      received[0]?.headers[SIGNATURE_HEADER] as string,
+      { secret: SECRET },
+    );
+    expect(payload?.events[0]).toMatchObject({
+      specversion: "1.0",
+      type: "opentrail.invoice.created",
+      source: "/billing",
+    });
   });
 });
 

@@ -4,10 +4,11 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
+import { cloudEvents } from "../../src/formats";
 import { EVENT_ID_HEADER, kafkaProducer, kafkaSink, kafkaSource } from "../../src/kafka";
 import { opentrail } from "../../src/opentrail";
 import { CONTEXT_HEADER } from "../../src/propagation";
-import { rabbitPublisher, rabbitSource } from "../../src/rabbitmq";
+import { rabbitPublisher, rabbitSink, rabbitSource } from "../../src/rabbitmq";
 
 const KAFKA_BROKERS = process.env.OPENTRAIL_KAFKA_BROKERS?.split(",").filter(Boolean);
 const AMQP_URL = process.env.OPENTRAIL_AMQP_URL;
@@ -299,5 +300,43 @@ describe.skipIf(!AMQP_URL)("RabbitMQ", () => {
     expect(await confirmed).toBeFalsy();
     const got = await channel.get(queue, { noAck: true });
     expect(got && typeof got.properties.headers?.[CONTEXT_HEADER]).toBe("string");
+  });
+
+  it("amqplib: rabbitSink delivers committed events through a topic exchange, confirmed by the broker", async () => {
+    const amqp = await import("amqplib");
+    const connection = await amqp.connect(AMQP_URL as string);
+    cleanups.push(() => connection.close());
+    const channel = await connection.createConfirmChannel();
+    const exchange = `opentrail-audit-${randomUUID()}`;
+    await channel.assertExchange(exchange, "topic", { durable: false, autoDelete: true });
+    const invoices = (await channel.assertQueue("", { exclusive: true })).queue;
+    await channel.bindQueue(invoices, exchange, "invoice.*");
+
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [rabbitSink({ channel, exchange, batchSize: 2, format: cloudEvents() })],
+      logger: { warn: () => {} },
+    });
+    await audit.log({ action: "invoice.created", organizationId: "org_1", target: { type: "invoice", id: "inv_1" } });
+    await audit.log({ action: "user.signed_in" });
+    await audit.log({ action: "invoice.paid", target: { type: "invoice", id: "inv_1" } });
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ id: "rabbitmq", sent: 3, caughtUp: true });
+
+    const got: { body: Record<string, unknown>; properties: { headers?: unknown } }[] = [];
+    await waitFor(async () => {
+      const msg = await channel.get(invoices, { noAck: true });
+      if (msg) got.push({ body: JSON.parse(msg.content.toString()), properties: msg.properties });
+      return got.length === 2;
+    }, "two invoice events");
+    // user.signed_in didn't match the binding, so only the invoice events arrived, in order.
+    expect(got.map((m) => m.body.type)).toEqual(["opentrail.invoice.created", "opentrail.invoice.paid"]);
+    expect(got[0]?.body).toMatchObject({ specversion: "1.0", subject: "invoice/inv_1", organizationid: "org_1" });
+    expect(got[0]?.properties).toMatchObject({
+      messageId: got[0]?.body.id,
+      contentType: "application/cloudevents+json",
+      deliveryMode: 2,
+      type: "invoice.created",
+    });
+    expect(got[0]?.properties.headers).toMatchObject({ "opentrail-event-id": got[0]?.body.id });
   });
 });

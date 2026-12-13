@@ -18,6 +18,9 @@ const BUDGETS: Record<string, number> = {
   webhook: 5,
   kafka: 5,
   rabbitmq: 5,
+  formats: 3,
+  s3: 5,
+  datadog: 3,
 };
 
 /**

@@ -28,3 +28,9 @@ services:
     image: rabbitmq:4-alpine
     ports:
       - "5672:5672"
+  minio:
+    # S3 for the S3 sink tests: OPENTRAIL_S3_URL=http://localhost:9000
+    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: server /data
+    ports:
+      - "9000:9000"

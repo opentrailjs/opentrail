@@ -1,5 +1,8 @@
+import { OpentrailError } from "../errors";
+import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import { CONTEXT_HEADER } from "../propagation";
 import { mergeContextHeader, type QueueAudit, warn } from "../queue";
+import type { AuditEvent } from "../types";
 
 // These types describe only what Opentrail reads, so it works with amqplib
 // without depending on it.
@@ -164,6 +167,102 @@ export function rabbitPublisher<C extends Uint8Array>(
       const args: unknown[] = [queue, content, await withHeader(options)];
       if (callback) args.push(callback);
       return (channel.sendToQueue as Call).apply(channel, args);
+    },
+  };
+}
+
+/** The header on each sink message that holds the event id, for consumers that skip repeats. */
+export const EVENT_ID_HEADER = "opentrail-event-id";
+
+/** The parts of an amqplib confirm channel the sink uses. */
+export interface RabbitConfirmChannelLike {
+  publish(exchange: string, routingKey: string, content: Uint8Array, options?: RabbitPublishOptions): boolean;
+  /** Resolves once the broker has taken every message published so far, and rejects if it refused one. */
+  waitForConfirms(): Promise<unknown>;
+}
+
+export interface RabbitSinkOptions {
+  /**
+   * A confirm channel, from `connection.createConfirmChannel()`, so a batch
+   * counts as sent only once the broker has taken it. Opentrail doesn't open
+   * or close it.
+   */
+  channel: RabbitConfirmChannelLike;
+  /** The exchange to publish to. `""` is the default exchange, where the routing key is the queue name. */
+  exchange: string;
+  /** The routing key. Default the action, such as `invoice.updated`, which suits a topic exchange. */
+  routingKey?: string | ((event: AuditEvent) => string);
+  /** The sink's id, which names its delivery mark. Default `"rabbitmq"`. Give each RabbitMQ sink its own id. */
+  id?: string;
+  /**
+   * Writes each message in another shape, such as `ocsf()` or `cloudEvents()`
+   * from `opentrail/formats`. Default Opentrail's own JSON.
+   */
+  format?: EventFormat;
+  /** Events per batch. Default 100. */
+  batchSize?: number;
+  /** Where to start the first time: every stored event, or only new ones. Default `"beginning"`. */
+  startFrom?: "beginning" | "now";
+  /** Waits between tries after a failure. Default 1s, doubling up to 5m. */
+  retry?: { base?: Duration; max?: Duration };
+}
+
+const encoder = new TextEncoder();
+
+/** amqplib wants a Buffer where there is one; elsewhere, plain bytes. */
+function bytes(text: string): Uint8Array {
+  return typeof Buffer === "undefined" ? encoder.encode(text) : Buffer.from(text);
+}
+
+/**
+ * Sends events to a RabbitMQ exchange after they commit, one persistent
+ * message per event, with the event as JSON in the body and its id as the
+ * message id and in the `opentrail-event-id` header. A batch counts as sent
+ * once the broker confirms it. Messages can arrive more than once, so
+ * consumers should skip ids they have seen.
+ *
+ * ```ts
+ * const channel = await connection.createConfirmChannel();
+ * await channel.assertExchange("audit", "topic", { durable: true });
+ * const audit = opentrail({ database, plugins: [rabbitSink({ channel, exchange: "audit" })] });
+ * audit.startDelivery();
+ * ```
+ */
+export function rabbitSink(options: RabbitSinkOptions): OpentrailPlugin {
+  const { channel, format } = options;
+  if (!channel || typeof channel.publish !== "function") {
+    throw new OpentrailError("CONFIG", "rabbitSink() needs a channel with a publish() method.");
+  }
+  if (typeof channel.waitForConfirms !== "function") {
+    throw new OpentrailError(
+      "CONFIG",
+      "rabbitSink() needs a confirm channel, so it knows the broker took each batch: connection.createConfirmChannel().",
+    );
+  }
+  if (typeof options.exchange !== "string") throw new OpentrailError("CONFIG", "rabbitSink() needs an exchange.");
+  const routingKey = options.routingKey ?? ((event: AuditEvent) => event.action);
+  const contentType = format?.contentType ?? "application/json";
+  return {
+    id: options.id ?? "rabbitmq",
+    sink: {
+      batchSize: options.batchSize ?? 100,
+      startFrom: options.startFrom,
+      retry: options.retry,
+      async send(events) {
+        for (const event of events) {
+          const key = typeof routingKey === "function" ? routingKey(event) : routingKey;
+          // A false return only asks to slow down; the confirms below say whether the broker took it.
+          channel.publish(options.exchange, key, bytes(JSON.stringify(format ? format.format(event) : event)), {
+            persistent: true,
+            messageId: event.id,
+            contentType,
+            timestamp: Math.floor(event.occurredAt.getTime() / 1000),
+            type: event.action,
+            headers: { [EVENT_ID_HEADER]: event.id },
+          });
+        }
+        await channel.waitForConfirms();
+      },
     },
   };
 }

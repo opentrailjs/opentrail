@@ -229,3 +229,40 @@ jobs:
         run: pnpm --filter opentrail exec vitest run --project node test/queues
       - name: Run the broker example
         run: pnpm --filter @opentrail/example-queue-brokers example
+
+  storage:
+    name: Storage tests (S3 with Object Lock)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # MinIO can't run as a service container: it needs the `server` command. MinIO left
+      # Docker Hub, so try its own registry first, then RustFS, another S3 server with Object Lock.
+      - name: Start an S3 server
+        run: |
+          start() { docker rm -f s3 >/dev/null 2>&1; docker run -d --name s3 -p 9000:9000 "$@"; }
+          if start -e MINIO_ROOT_USER=opentrail -e MINIO_ROOT_PASSWORD=opentrail-secret quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z server /data \
+            || start -e MINIO_ROOT_USER=opentrail -e MINIO_ROOT_PASSWORD=opentrail-secret quay.io/minio/minio:latest server /data; then
+            echo "Using MinIO"
+          else
+            start -e RUSTFS_ACCESS_KEY=opentrail -e RUSTFS_SECRET_KEY=opentrail-secret rustfs/rustfs:latest /data
+            echo "Using RustFS"
+          fi
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:9000/ || true)
+            if [ "$code" != "000" ]; then exit 0; fi
+            sleep 1
+          done
+          docker logs s3
+          exit 1
+      - name: S3 sink with Object Lock
+        run: pnpm --filter opentrail exec vitest run --project node test/core/s3.test.ts
+        env:
+          OPENTRAIL_S3_URL: http://localhost:9000
+          OPENTRAIL_S3_ACCESS_KEY: opentrail
+          OPENTRAIL_S3_SECRET_KEY: opentrail-secret

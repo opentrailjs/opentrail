@@ -43,6 +43,7 @@ export {
 export {
   type Duration,
   definePlugin,
+  type EventFormat,
   type Logger,
   type OpentrailContext,
   type OpentrailPlugin,

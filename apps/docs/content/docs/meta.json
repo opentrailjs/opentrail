@@ -16,6 +16,7 @@
     "kafka",
     "rabbitmq",
     "delivery",
+    "security-tools",
     "---Trust---",
     "tamper-proof",
     "retention",

@@ -1,5 +1,5 @@
 import { OpentrailError } from "../errors";
-import type { Duration, OpentrailPlugin } from "../plugin";
+import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import { CONTEXT_HEADER } from "../propagation";
 import { mergeContextHeader, type QueueAudit } from "../queue";
 import type { AuditEvent } from "../types";
@@ -136,6 +136,12 @@ export interface KafkaSinkOptions {
   startFrom?: "beginning" | "now";
   /** Waits between tries after a failure. Default 1s, doubling up to 5m. */
   retry?: { base?: Duration; max?: Duration };
+  /**
+   * Writes each message's value in another shape, such as `ocsf()` or
+   * `cloudEvents()` from `opentrail/formats`, and sets the `content-type`
+   * header. Default Opentrail's own JSON.
+   */
+  format?: EventFormat;
 }
 
 /**
@@ -159,6 +165,9 @@ export function kafkaSink(options: KafkaSinkOptions): OpentrailPlugin {
     throw new OpentrailError("CONFIG", "kafkaSink() needs a topic.");
   }
   const key = options.key ?? ((event: AuditEvent) => event.organizationId ?? event.id);
+  const { format } = options;
+  const headers = (event: AuditEvent): Record<string, string> =>
+    format ? { [EVENT_ID_HEADER]: event.id, "content-type": format.contentType } : { [EVENT_ID_HEADER]: event.id };
   return {
     id: options.id ?? "kafka",
     sink: {
@@ -170,8 +179,8 @@ export function kafkaSink(options: KafkaSinkOptions): OpentrailPlugin {
           topic: options.topic,
           messages: events.map((event) => ({
             key: key(event) ?? null,
-            value: JSON.stringify(event),
-            headers: { [EVENT_ID_HEADER]: event.id },
+            value: JSON.stringify(format ? format.format(event) : event),
+            headers: headers(event),
           })),
         });
       },

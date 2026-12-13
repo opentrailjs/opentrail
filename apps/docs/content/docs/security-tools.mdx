@@ -1,0 +1,241 @@
+---
+title: Security tools and archives
+description: Send events to Datadog, in OCSF or CloudEvents, archive them to S3 with Object Lock, and publish them to RabbitMQ.
+icon: Radar
+---
+
+Security teams want audit events in the tools they already watch, in a shape those tools understand, and kept somewhere nobody can quietly change. This page covers the pieces for that. They are all [sinks](/docs/delivery), so they send events only after they commit, retry on failure and catch up after an outage.
+
+## Formats
+
+By default a sink sends each event as Opentrail's own JSON. Pass a `format` to send it in a standard shape instead. Every sink that ships with Opentrail takes one: webhook, Kafka, RabbitMQ, S3 and Datadog.
+
+```ts
+import { cloudEvents, ocsf } from "opentrail/formats";
+import { kafkaSink } from "opentrail/kafka";
+import { webhookSink } from "opentrail/webhook";
+
+opentrail({
+  database,
+  plugins: [
+    kafkaSink({ producer, topic: "security-events", format: ocsf({ product: { name: "Acme Billing" } }) }),
+    webhookSink({ url, secret, format: cloudEvents({ source: "https://billing.acme.com" }) }),
+  ],
+});
+```
+
+### OCSF
+
+[OCSF](https://schema.ocsf.io), the Open Cybersecurity Schema Framework, is the shape that Splunk, Datadog, Amazon Security Lake, Microsoft Sentinel and most other security tools read. `ocsf()` writes OCSF 1.6.0.
+
+Every event uses the Entity Management class (3004): the record the event happened to is the entity. The last word of the action picks the activity:
+
+| Last word of the action                                   | Activity     |
+| --------------------------------------------------------- | ------------ |
+| `created`, `added`, `invited`                             | 1 Create     |
+| `read`, `viewed`, `accessed`, `exported`, `downloaded`    | 2 Read       |
+| `updated`, `changed`, `edited`, `renamed`                 | 3 Update     |
+| `deleted`, `removed`                                      | 4 Delete     |
+| Anything else                                             | 99 Other     |
+
+The other fields:
+
+| Opentrail                       | OCSF                                   |
+| ------------------------------- | -------------------------------------- |
+| `id`                            | `metadata.uid`                         |
+| `action`                        | `metadata.event_code` and `message`    |
+| `occurredAt`                    | `time` (milliseconds) and `metadata.original_time` |
+| `outcome`                       | `status_id`: 1 Success or 2 Failure    |
+| `actor`                         | `actor.user`, with `type_id` 1 User, 3 System or 99 Other for API keys and agents |
+| `target`                        | `entity.uid`, `entity.name`, `entity.type` |
+| `organizationId`                | `metadata.tenant_uid`                  |
+| `context.traceId`               | `metadata.correlation_uid`             |
+| `context.ip`                    | `src_endpoint.ip`                      |
+| `context.requestId`, `userAgent`| `http_request.uid`, `http_request.user_agent` |
+| Changes, metadata, the rest     | `unmapped`                             |
+
+`severity_id` is always 1 (Informational): decide what deserves an alert in your security tool's rules. To change any of this for some events, for example to use the Authentication class for sign-ins, pass `map`:
+
+```ts
+ocsf({
+  product: { name: "Acme Billing", vendorName: "Acme" },
+  map: (event, original) => (original.action.startsWith("role.") ? { ...event, severity_id: 3 } : event),
+});
+```
+
+### CloudEvents
+
+[CloudEvents](https://cloudevents.io) is the envelope that many queues, Knative, Azure Event Grid and webhook receivers read. `cloudEvents()` writes version 1.0 in structured JSON:
+
+```json
+{
+  "specversion": "1.0",
+  "id": "0193b1f2-7c00-7000-8000-000000000001",
+  "source": "https://billing.acme.com",
+  "type": "opentrail.invoice.updated",
+  "time": "2026-12-13T10:00:00.123Z",
+  "subject": "invoice/inv_12",
+  "datacontenttype": "application/json",
+  "data": { "action": "invoice.updated", "actor": { "type": "user", "id": "user_1" } },
+  "traceid": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "organizationid": "org_1"
+}
+```
+
+`data` holds the whole event. `source` defaults to `"/opentrail"` and can be a function of the event. `typePrefix` defaults to `"opentrail."`.
+
+The Kafka and RabbitMQ sinks set each message's content type to the format's own (`application/cloudevents+json` for CloudEvents). A webhook body stays `{ "events": [...] }`, with each event in the format.
+
+## Datadog
+
+`datadogSink` sends events to Datadog as logs, through Datadog's log intake. Each log carries Datadog's standard attributes, so Cloud SIEM detection rules, log facets and dashboards work on it without a pipeline of your own.
+
+```ts
+import { datadogSink } from "opentrail/datadog";
+
+opentrail({
+  database,
+  plugins: [
+    datadogSink({
+      apiKey: process.env.DD_API_KEY!,
+      site: "datadoghq.eu",
+      service: "billing",
+      tags: ["env:prod"],
+    }),
+  ],
+});
+```
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `apiKey` | | A Datadog API key, not an application key. |
+| `site` | `"datadoghq.com"` | Your Datadog site, as in the address you sign in at: `datadoghq.eu`, `us3.datadoghq.com`, `ap1.datadoghq.com`, `ddog-gov.com` and so on. |
+| `url` | | Sends somewhere else instead, such as a proxy. |
+| `service`, `source`, `hostname`, `tags` | `"opentrail"`, `"opentrail"`, none, none | The log's `service`, `ddsource`, `hostname` and `ddtags`. |
+| `format` | Opentrail's JSON | Also writes the event as OCSF or CloudEvents. |
+| `startFrom` | `"now"` | Datadog drops logs more than 18 hours old, so the sink starts with new events. |
+| `compress` | `true` | Gzips each request, as Datadog recommends. |
+| `batchSize` | `1000` | Logs per request. 1000 is Datadog's limit. |
+
+Each log looks like this:
+
+```json
+{
+  "ddsource": "opentrail",
+  "service": "billing",
+  "ddtags": "env:prod",
+  "message": "invoice.updated by user user_1 on invoice inv_12",
+  "timestamp": 1797156000123,
+  "status": "info",
+  "evt": { "name": "invoice.updated", "outcome": "success" },
+  "usr": { "id": "user_1", "name": "Abebe" },
+  "network": { "client": { "ip": "192.0.2.4" } },
+  "http": { "useragent": "Firefox" },
+  "opentrail": { "id": "0193b1f2-7c00-7000-8000-000000000001", "action": "invoice.updated" }
+}
+```
+
+- `status` is `warn` for a failed action and `info` otherwise.
+- `usr` is the person: the user, or the user an agent or admin acted for. Events from a system or an API key have no `usr`.
+- The whole event is under `opentrail` (shortened above). With `format: ocsf()` it is under `ocsf` instead, which is where Datadog keeps OCSF fields.
+
+Each request is 5 MB or less, Datadog's limit, so a large batch is split into several requests. Datadog cuts a single log at 1 MB, so keep big values out of `metadata` and `changes`. Datadog answers 202 once it has the logs; any other answer is a failure and the batch is sent again later. A 401 or 403 means the API key or the site is wrong.
+
+Datadog keeps logs only as long as your plan's retention. For a copy you keep for years, add the [S3 archive](#s3-archive) next to it.
+
+## S3 archive
+
+`s3Sink` writes events to an S3 bucket, one object per batch with one event per line (NDJSON). It is the cheapest place to keep events for years, and with Object Lock nobody can change or delete them, not even a database admin.
+
+```ts title="lib/audit.ts"
+import { s3Sink } from "opentrail/s3";
+
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  plugins: [
+    s3Sink({
+      bucket: "acme-audit-archive",
+      region: "eu-west-1",
+      credentials: {
+        accessKeyId: process.env.AWS_ACCESS_KEY_ID!,
+        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY!,
+      },
+      objectLock: { mode: "COMPLIANCE", retain: "400d" },
+    }),
+  ],
+});
+```
+
+Objects are named `opentrail/events/<yyyy>/<mm>/<dd>/<first id>_<last id>.ndjson`, by the day of the first event. A batch sent again goes to the same name.
+
+Opentrail signs the requests itself with Web Crypto, so you don't need the AWS SDK, and it runs in Node, Bun, Deno and Cloudflare Workers. It works with other S3-compatible stores too:
+
+```ts
+// Cloudflare R2
+s3Sink({ bucket, region: "auto", endpoint: `https://${accountId}.r2.cloudflarestorage.com`, credentials });
+
+// MinIO
+s3Sink({ bucket, region: "us-east-1", endpoint: "http://localhost:9000", credentials });
+```
+
+| Option           | Default            | Meaning                                                             |
+| ---------------- | ------------------ | ------------------------------------------------------------------- |
+| `bucket`         |                    | Required                                                            |
+| `region`         |                    | Required. `"auto"` for R2                                           |
+| `credentials`    |                    | Access keys, or a function that returns them, for keys that expire  |
+| `endpoint`       | Amazon S3          | Another S3-compatible service                                       |
+| `forcePathStyle` | `true` with `endpoint` | Bucket in the path instead of the host name                     |
+| `prefix`         | `"opentrail/"`     | Put before every object name                                        |
+| `objectLock`     |                    | `{ mode, retain }`: lock each object for this long                  |
+| `format`         | Opentrail JSON     | `ocsf()` or `cloudEvents()`                                         |
+| `batchSize`      | `1000`             | Events per object                                                   |
+
+### Object Lock
+
+Turn on Object Lock for the bucket first. It needs versioning, which S3 turns on with it. Each object is then locked until `retain` has passed:
+
+- `COMPLIANCE`: nobody can change or delete the object before then, the account's root user included. Use it for logs a contract or regulation says you must keep.
+- `GOVERNANCE`: users with the `s3:BypassGovernanceRetention` permission can still delete it. Use it while you test.
+
+Every upload carries a SHA-256 checksum, which Object Lock requires, so S3 also rejects a body that arrived changed.
+
+Pick `retain` to match your [retention](/docs/retention) setting. `audit.prune()` removes old events from your database, and the archive keeps them as long as you need.
+
+### Checkpoints in S3
+
+With [checkpoints](/docs/tamper-proof) on, copy each new checkpoint to the same locked bucket. Someone who can rewrite both the events and the checkpoint table still can't rewrite this copy, so comparing them shows the change:
+
+```ts title="jobs/checkpoint.ts"
+import { archiveCheckpoints } from "opentrail/s3";
+
+const { created } = await audit.checkpoint();
+await archiveCheckpoints(created, {
+  bucket: "acme-audit-archive",
+  region: "eu-west-1",
+  credentials,
+  objectLock: { mode: "COMPLIANCE", retain: "400d" },
+});
+```
+
+Each one is written to `opentrail/checkpoints/<seq>.json`.
+
+## RabbitMQ sink
+
+`rabbitSink` publishes each event to an exchange as one persistent message. It needs a confirm channel, so a batch counts as sent only once the broker has taken it.
+
+```ts
+import { rabbitSink } from "opentrail/rabbitmq";
+
+const channel = await connection.createConfirmChannel();
+await channel.assertExchange("audit", "topic", { durable: true });
+
+opentrail({ database, plugins: [rabbitSink({ channel, exchange: "audit" })] });
+```
+
+The routing key is the action, such as `invoice.updated`, so a topic exchange can route by it: bind a queue to `invoice.*` to get only invoice events. Pass `routingKey` as a string or a function to change it. To send straight to one queue, use the default exchange, `exchange: ""`, with the queue's name as the routing key.
+
+Each message has the event id as its `messageId` and in the `opentrail-event-id` header, the action as its `type`, and the event as JSON in the body. Messages can arrive more than once, so consumers should skip ids they have already seen.
+
+## Tested
+
+The formats are checked field by field in unit tests. The S3 sink is tested against MinIO with Object Lock in CI, including that a locked object can't be deleted, and its request signing is checked against the signer the AWS SDK uses. The RabbitMQ sink is tested against a real RabbitMQ 4 broker. The Datadog sink is tested against a stand-in for Datadog's intake: the request it sends, gzip, the API key, splitting at 5 MB and sending again after a refusal.

@@ -80,3 +80,5 @@ rabbitSource(audit, handler, { channel, requeue: (msg) => !msg.fields.redelivere
 Without `channel`, acking is up to you and the handler's errors are passed on. `onCancel` is called when the broker cancels the consumer, which amqplib reports as a `null` message.
 
 amqplib is tested against a real RabbitMQ 4 broker in CI.
+
+To send your audit events to RabbitMQ, the other way round, see the [RabbitMQ sink](/docs/security-tools#rabbitmq-sink).

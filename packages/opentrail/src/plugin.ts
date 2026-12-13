@@ -38,6 +38,20 @@ export interface OpentrailSink {
   retry?: { base?: Duration; max?: Duration };
 }
 
+/**
+ * How a sink writes each event, for receivers that expect a standard shape.
+ * `opentrail/formats` has OCSF and CloudEvents. Without one, sinks send the
+ * event as Opentrail's own JSON.
+ */
+export interface EventFormat<T = unknown> {
+  /** A short name, such as `"ocsf"`. */
+  id: string;
+  /** The media type of one formatted event, such as `"application/cloudevents+json"`. */
+  contentType: string;
+  /** Turns one event into the JSON value to send. */
+  format(event: AuditEvent): T;
+}
+
 /** Milliseconds, or text such as `"500ms"`, `"5s"`, `"1m"`, `"1h"` or `"1d"`. */
 export type Duration = number | `${number}${"ms" | "s" | "m" | "h" | "d"}`;
 

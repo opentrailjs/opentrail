@@ -22,7 +22,12 @@
     "react",
     "kafka",
     "rabbitmq",
-    "queues"
+    "queues",
+    "ocsf",
+    "cloudevents",
+    "s3",
+    "siem",
+    "datadog"
   ],
   "sideEffects": false,
   "files": [
@@ -133,6 +138,36 @@
       "require": {
         "types": "./dist/webhook.d.cts",
         "default": "./dist/webhook.cjs"
+      }
+    },
+    "./formats": {
+      "import": {
+        "types": "./dist/formats.d.ts",
+        "default": "./dist/formats.js"
+      },
+      "require": {
+        "types": "./dist/formats.d.cts",
+        "default": "./dist/formats.cjs"
+      }
+    },
+    "./datadog": {
+      "import": {
+        "types": "./dist/datadog.d.ts",
+        "default": "./dist/datadog.js"
+      },
+      "require": {
+        "types": "./dist/datadog.d.cts",
+        "default": "./dist/datadog.cjs"
+      }
+    },
+    "./s3": {
+      "import": {
+        "types": "./dist/s3.d.ts",
+        "default": "./dist/s3.js"
+      },
+      "require": {
+        "types": "./dist/s3.d.cts",
+        "default": "./dist/s3.cjs"
       }
     },
     "./test-utils": {

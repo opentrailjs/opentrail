@@ -123,6 +123,10 @@ opentrail({ database, plugins: [kafkaSink({ producer, topic: "audit-events" })] 
 
 The message key is the organization id, or the event id when there is none, so events of one organization stay in order on one partition. Pass `key: (event) => ...` to choose your own.
 
+## More sinks
+
+[Security tools and archives](/docs/security-tools) covers the Datadog sink, the S3 sink, the RabbitMQ sink and the OCSF and CloudEvents formats that every sink can send.
+
 ## Your own sink
 
 A sink is a plugin with a `sink`. `send` gets a batch of events, oldest first, with secrets already redacted. Throw to fail the batch:

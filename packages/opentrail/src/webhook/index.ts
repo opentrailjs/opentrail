@@ -1,6 +1,6 @@
 import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
-import type { Duration, OpentrailPlugin } from "../plugin";
+import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import { MIN_SECRET_LENGTH } from "../propagation";
 import type { AuditEvent, JsonObject } from "../types";
 
@@ -12,9 +12,9 @@ export const ATTEMPT_HEADER = "opentrail-attempt";
 /** An event as it arrives in a webhook: `occurredAt` is an ISO string. */
 export type WebhookEvent = Omit<AuditEvent, "occurredAt"> & { occurredAt: string };
 
-/** The JSON body of every webhook request. */
-export interface WebhookPayload {
-  events: WebhookEvent[];
+/** The JSON body of every webhook request. With a `format`, each event is in that format. */
+export interface WebhookPayload<E = WebhookEvent> {
+  events: E[];
 }
 
 export interface WebhookSinkOptions {
@@ -39,6 +39,12 @@ export interface WebhookSinkOptions {
   retry?: { base?: Duration; max?: Duration };
   /** The fetch to use. Default the global `fetch`. */
   fetch?: typeof fetch;
+  /**
+   * Writes each event in another shape, such as `ocsf()` or `cloudEvents()`
+   * from `opentrail/formats`. The body is still `{ "events": [...] }`.
+   * Default Opentrail's own JSON.
+   */
+  format?: EventFormat;
 }
 
 const encoder = new TextEncoder();
@@ -93,6 +99,7 @@ export function webhookSink(options: WebhookSinkOptions): OpentrailPlugin {
   const timeout = parseDuration(options.timeout ?? "10s", "timeout");
   const send = options.fetch ?? globalThis.fetch;
   if (typeof send !== "function") throw new OpentrailError("CONFIG", "webhookSink() needs fetch. Pass `fetch`.");
+  const wire = options.format ? (event: AuditEvent) => options.format?.format(event) : toWire;
 
   return {
     id: options.id ?? "webhook",
@@ -101,7 +108,7 @@ export function webhookSink(options: WebhookSinkOptions): OpentrailPlugin {
       startFrom: options.startFrom,
       retry: options.retry,
       async send(events, { attempt }) {
-        const body = JSON.stringify({ events: events.map(toWire) } satisfies WebhookPayload);
+        const body = JSON.stringify({ events: events.map(wire) });
         const extra = typeof options.headers === "function" ? await options.headers() : (options.headers ?? {});
         const headers: Record<string, string> = {
           ...extra,
@@ -139,11 +146,11 @@ export interface VerifyWebhookOptions {
  * for (const event of payload.events) if (!(await seen(event.id))) await store(event);
  * ```
  */
-export async function verifyWebhook(
+export async function verifyWebhook<E = WebhookEvent>(
   body: string,
   signature: string | null | undefined,
   options: VerifyWebhookOptions,
-): Promise<WebhookPayload | null> {
+): Promise<WebhookPayload<E> | null> {
   const secrets = typeof options.secret === "string" ? [options.secret] : [...options.secret];
   if (secrets.length === 0) throw new OpentrailError("CONFIG", "verifyWebhook() needs a secret.");
   for (const s of secrets) checkSecret(s, "verifyWebhook()");
@@ -169,7 +176,7 @@ export async function verifyWebhook(
     if (await crypto.subtle.verify("HMAC", key, mac, encoder.encode(`${t}.${body}`))) {
       try {
         const parsed = JSON.parse(body) as JsonObject;
-        return Array.isArray(parsed.events) ? (parsed as unknown as WebhookPayload) : null;
+        return Array.isArray(parsed.events) ? (parsed as unknown as WebhookPayload<E>) : null;
       } catch {
         return null;
       }

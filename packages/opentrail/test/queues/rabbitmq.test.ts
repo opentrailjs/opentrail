@@ -2,7 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
 import { opentrail } from "../../src/opentrail";
 import { CONTEXT_HEADER } from "../../src/propagation";
-import { type RabbitPublishOptions, rabbitPublisher, rabbitSource } from "../../src/rabbitmq";
+import {
+  EVENT_ID_HEADER,
+  type RabbitPublishOptions,
+  rabbitPublisher,
+  rabbitSink,
+  rabbitSource,
+} from "../../src/rabbitmq";
 
 const SECRET = "test-secret-that-is-at-least-32-characters";
 const abebe = { type: "user" as const, id: "user_1", name: "Abebe" };
@@ -178,5 +184,73 @@ describe("rabbitPublisher and rabbitSource", () => {
     await rabbitSource(audit, handler, { onCancel })(null);
     expect(onCancel).toHaveBeenCalledOnce();
     expect(handler).not.toHaveBeenCalled();
+  });
+});
+
+/** A confirm channel that keeps what it was given; `refuse` makes the next confirm fail. */
+function fakeConfirmChannel() {
+  const published: { exchange: string; routingKey: string; content: Uint8Array; options?: RabbitPublishOptions }[] = [];
+  let refuse = false;
+  return {
+    published,
+    refuseNext() {
+      refuse = true;
+    },
+    publish(exchange: string, routingKey: string, content: Uint8Array, options?: RabbitPublishOptions) {
+      published.push({ exchange, routingKey, content, options });
+      return true;
+    },
+    async waitForConfirms() {
+      if (refuse) {
+        refuse = false;
+        throw new Error("nacked by the broker");
+      }
+    },
+  };
+}
+
+describe("rabbitSink", () => {
+  it("publishes each committed event as a persistent message, routed by action", async () => {
+    const channel = fakeConfirmChannel();
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [rabbitSink({ channel, exchange: "audit" })],
+      logger: { warn: () => {} },
+    });
+    await audit.log({ action: "invoice.created" });
+    await audit.log({ action: "user.signed_in" });
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ id: "rabbitmq", sent: 2, caughtUp: true });
+    expect(channel.published.map((m) => [m.exchange, m.routingKey])).toEqual([
+      ["audit", "invoice.created"],
+      ["audit", "user.signed_in"],
+    ]);
+    const body = JSON.parse(Buffer.from(channel.published[0]?.content ?? []).toString());
+    expect(body.action).toBe("invoice.created");
+    expect(channel.published[0]?.options).toMatchObject({
+      persistent: true,
+      messageId: body.id,
+      contentType: "application/json",
+      type: "invoice.created",
+      headers: { [EVENT_ID_HEADER]: body.id },
+    });
+  });
+
+  it("sends the batch again when the broker refuses it", async () => {
+    const channel = fakeConfirmChannel();
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [rabbitSink({ channel, exchange: "", routingKey: "audit-events", retry: { base: 0 } })],
+      logger: { warn: () => {} },
+    });
+    await audit.log({ action: "invoice.created" });
+    channel.refuseNext();
+    expect((await audit.deliver()).sinks[0]?.error).toBeInstanceOf(Error);
+    expect((await audit.deliver({ force: true })).sinks[0]).toMatchObject({ sent: 1, caughtUp: true });
+    expect(channel.published.map((m) => m.routingKey)).toEqual(["audit-events", "audit-events"]);
+  });
+
+  it("needs a confirm channel", () => {
+    const { waitForConfirms: _, ...plain } = fakeConfirmChannel();
+    expect(() => rabbitSink({ channel: plain as never, exchange: "audit" })).toThrow(/confirm channel/);
   });
 });
