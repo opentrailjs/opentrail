@@ -1,6 +1,6 @@
 ---
 title: CLI
-description: Write the audit table and the append-only guard, make and verify checkpoints, remove old events and export.
+description: Write or create the audit table, write the append-only guard, make and verify checkpoints, remove old events and export.
 icon: Terminal
 ---
 
@@ -12,14 +12,16 @@ For Drizzle it writes the `audit_event` table to `./audit-schema.ts`. Then run `
 
 For Prisma (`--adapter prisma`) it writes an `AuditEvent` model to `./audit-model.prisma`. Copy it into your `schema.prisma`, or keep the file beside it if your schema is a folder, and run `prisma migrate dev`.
 
+For [Kysely](/docs/kysely) (`--adapter kysely`) it writes the SQL that creates the tables to `./audit-schema.sql`, and `--provider` also takes `mssql` for SQL Server. With Kysely, `opentrail migrate` can create the tables for you instead.
+
 | Flag             | Default                                       | Meaning                              |
 | ---------------- | --------------------------------------------- | ------------------------------------ |
-| `--adapter`      | `drizzle`                                     | `drizzle` or `prisma`                |
-| `--provider`     |                                               | `pg`, `mysql` or `sqlite`. Required  |
+| `--adapter`      | `drizzle`                                     | `drizzle`, `prisma` or `kysely`      |
+| `--provider`     |                                               | `pg`, `mysql` or `sqlite`, and `mssql` with Kysely. Required |
 | `--table`        | `audit_event`                                 | Table name                           |
 | `--model`        | from the table name                           | Prisma model name                    |
 | `--config`       |                                               | File that exports your `audit`, for plugin columns and tables |
-| `--output`, `-o` | `./audit-schema.ts` or `./audit-model.prisma` | File to write, or `-` for stdout     |
+| `--output`, `-o` | `./audit-schema.ts`, `./audit-model.prisma` or `./audit-schema.sql` | File to write, or `-` for stdout     |
 | `--force`        |                                               | Overwrite an existing file           |
 
 ## Plugin columns and tables
@@ -40,10 +42,11 @@ Run the command again after adding a plugin, then create a migration.
 
 | Command                | What it does                                                             |
 | ---------------------- | ------------------------------------------------------------------------ |
+| `opentrail migrate`    | Kysely only: creates the audit tables, or adds the tables and columns new plugins need. Shows the SQL and asks first. Takes `--yes` to skip the question and `--output` to write the SQL instead. Needs `--config` |
 | `opentrail guard`      | Writes `./audit-guard.sql`, triggers that make the audit tables append-only. Takes `--provider`, `--table`, `--config`, `--output` and `--force` |
 | `opentrail checkpoint` | Makes checkpoints over the events written since the last one. Needs `--config` |
 | `opentrail verify`     | Checks every checkpoint and the events they cover. Exits with 1 when something doesn't match. Needs `--config` |
 | `opentrail prune`      | Removes events older than `retention.keep`, except those on legal hold, until none are left. Needs `--config` |
 | `opentrail export`     | Writes events to `./audit-export.csv`. Takes `--format csv` or `ndjson`, `--organization`, `--from`, `--to`, `--output` and `--force`. Needs `--config` |
 
-`guard`, `checkpoint` and `verify` are explained on [Tamper-proof log](/docs/tamper-proof), and `prune` and `export` on [Retention and legal hold](/docs/retention). With `retention` in the config, `guard` lets old events be deleted.
+`migrate` is explained on [Kysely](/docs/kysely). `guard`, `checkpoint` and `verify` are explained on [Tamper-proof log](/docs/tamper-proof), and `prune` and `export` on [Retention and legal hold](/docs/retention). With `retention` in the config, `guard` lets old events be deleted.

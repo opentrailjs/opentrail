@@ -259,3 +259,94 @@ export const audit = opentrail({ database, retention: { keep: "365d", maxEvents:
     expect(sql).toContain('CREATE TRIGGER "audit_retention_append_only"');
   });
 });
+
+describe("opentrail generate --adapter kysely and migrate", () => {
+  const src = join(__dirname, "../../src");
+
+  it("writes SQL for each database", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const t = io(cwd);
+    expect(await run(["generate", "--adapter", "kysely", "--provider", "mssql"], t)).toBe(0);
+    const source = readFileSync(join(cwd, "audit-schema.sql"), "utf8");
+    expect(source).toContain("CREATE TABLE [audit_event]");
+    expect(source).toContain("datetime2(3)");
+    expect(source).toContain("\nGO\n");
+    expect(t.stdout.join("")).toContain("opentrail migrate");
+    const pg = io(cwd);
+    expect(await run(["generate", "--adapter", "kysely", "--provider", "pg", "-o", "-"], pg)).toBe(0);
+    expect(pg.stdout.join("")).toContain("jsonb");
+    const prisma = io(cwd);
+    expect(await run(["generate", "--adapter", "prisma", "--provider", "mssql", "-o", "-"], prisma)).toBe(1);
+    expect(prisma.stderr.join("")).toContain("Kysely adapter only");
+  });
+
+  it("creates the tables, then adds what a new plugin needs", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const file = join(cwd, "audit.mjs");
+    const db = join(cwd, "app.db");
+    const config = (plugins: string) => `
+import Database from "better-sqlite3";
+import { Kysely, SqliteDialect } from "kysely";
+import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
+import { kyselyAdapter } from ${JSON.stringify(join(src, "kysely/index.ts"))};
+export const db = new Kysely({ dialect: new SqliteDialect({ database: new Database(${JSON.stringify(db)}) }) });
+export const audit = opentrail({ database: kyselyAdapter(db), plugins: [${plugins}] });
+`;
+    writeFileSync(file, config(""));
+
+    const asked: string[] = [];
+    const no = {
+      ...io(cwd),
+      confirm: async (q: string) => {
+        asked.push(q);
+        return false;
+      },
+    };
+    expect(await run(["migrate", "--config", "audit.mjs"], no)).toBe(1);
+    expect(no.stdout.join("")).toContain('CREATE TABLE "audit_event"');
+    expect(no.stdout.join("")).toContain("Nothing was changed.");
+    expect(asked).toEqual(["Run it now?"]);
+
+    const script = io(cwd);
+    expect(await run(["migrate", "--config", "audit.mjs"], script)).toBe(1);
+    expect(script.stderr.join("")).toContain("Pass --yes");
+
+    const saved = io(cwd);
+    expect(await run(["migrate", "--config", "audit.mjs", "-o", "migration.sql"], saved)).toBe(0);
+    expect(readFileSync(join(cwd, "migration.sql"), "utf8")).toContain('CREATE TABLE "audit_event"');
+
+    const yes = io(cwd);
+    expect(await run(["migrate", "--config", "audit.mjs", "--yes"], yes)).toBe(0);
+    expect(yes.stdout.join("")).toMatch(/Done: ran \d+ statements\./);
+    const done = io(cwd);
+    expect(await run(["migrate", "--config", "audit.mjs", "-y"], done)).toBe(0);
+    expect(done.stdout.join("")).toContain("up to date");
+
+    // A plugin with a new column: migrate adds it, and the table keeps its rows.
+    writeFileSync(
+      join(cwd, "audit2.mjs"),
+      config(`{ id: "region", schema: { region: { type: "string", required: true, index: true } } }`),
+    );
+    const more = io(cwd);
+    expect(await run(["migrate", "--config", "audit2.mjs", "--yes"], more)).toBe(0);
+    expect(more.stdout.join("")).toContain('ALTER TABLE "audit_event" ADD COLUMN "region"');
+    expect(more.stdout.join("")).toContain("Note:");
+  });
+
+  it("explains that other adapters use their own migrations", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    writeFileSync(
+      join(cwd, "audit.mjs"),
+      `import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
+import { memoryAdapter } from ${JSON.stringify(join(src, "adapters/memory.ts"))};
+export const audit = opentrail({ database: memoryAdapter() });
+`,
+    );
+    const t = io(cwd);
+    expect(await run(["migrate", "--config", "audit.mjs", "--yes"], t)).toBe(1);
+    expect(t.stderr.join("")).toContain("migrate works with the Kysely adapter");
+    const flags = io(cwd);
+    expect(await run(["migrate", "--provider", "pg", "--config", "audit.mjs"], flags)).toBe(1);
+    expect(flags.stderr.join("")).toContain("leave out --adapter");
+  });
+});

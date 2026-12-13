@@ -52,16 +52,21 @@ Everything ships in `opentrail`. Import what you use; the ORMs, Better Auth and 
 | `opentrail`             | `opentrail()`, `defineActions`, `log`, `logMany`, `query` with cursor paging, `get`, redaction, context, plugins, the memory adapter, `createAdapter` and the feed handler |
 | `opentrail/drizzle`     | `drizzleAdapter(db)` for Postgres, MySQL and SQLite, and `withAudit(db, audit, { tables })`, which records inserts, updates and deletes with their before and after values |
 | `opentrail/prisma`      | `prismaAdapter(prisma)` for Prisma 7 on Postgres, MySQL and SQLite, and `opentrailExtension(audit, { models })`, a client extension that records the same changes          |
+| `opentrail/kysely`      | `kyselyAdapter(db)` for Kysely on Postgres, MySQL, SQLite and SQL Server, with no ORM, and `opentrail migrate` to create the tables                                        |
 | `opentrail/better-auth` | `opentrailAudit({ audit })` for sign-ins, password changes and team changes, `betterAuthContext(auth)`, and `ownActivity(auth)` for a personal feed                        |
 | `opentrail/next`        | `withOpentrail` for route handlers                                                                                                                                         |
 | `opentrail/hono`        | `opentrailHono` middleware                                                                                                                                                 |
+| `opentrail/express`     | `opentrailExpress` middleware                                                                                                                                              |
+| `opentrail/fastify`     | the `opentrailFastify` plugin                                                                                                                                              |
+| `opentrail/nestjs`      | `OpentrailInterceptor`, which runs after guards                                                                                                                            |
+| `opentrail/trpc`        | `opentrailTrpc` middleware for procedures                                                                                                                                  |
 | `opentrail/kafka`       | `kafkaSource` and `kafkaProducer`, which carry the actor and trace through Kafka with KafkaJS or Confluent's client, and `kafkaSink`                                       |
 | `opentrail/rabbitmq`    | `rabbitSource` and `rabbitPublisher`, which do the same for RabbitMQ with amqplib, and ack or nack each message                                                            |
 | `opentrail/webhook`     | `webhookSink`, which sends every event to a URL after it commits, signed, with retries, and `verifyWebhook` for the receiver                                               |
 | `opentrail/react`       | `createOpentrailClient`, `ActivityFeed`, `ActivityItem`, `ChangeList` and the headless `useActivity` hook, plus a shadcn/ui version to copy into your app                  |
 | `opentrail/test-utils`  | `runAdapterTests()`, the shared suite every adapter must pass                                                                                                              |
 
-The package also ships the `opentrail` CLI: `npx opentrail generate --adapter drizzle --provider pg` (or `--adapter prisma`) writes the audit table for your schema.
+The package also ships the `opentrail` CLI: `npx opentrail generate --adapter drizzle --provider pg` (or `--adapter prisma`, or `--adapter kysely` for SQL) writes the audit table for your schema, and with Kysely `npx opentrail migrate --config lib/audit.ts` creates it.
 
 ### Drizzle
 
@@ -144,6 +149,10 @@ See [the React page](apps/docs/content/docs/react.mdx) for the hook, custom word
 import { opentrailHono } from "opentrail/hono";
 app.use(opentrailHono(audit, { getActor: (c) => ({ type: "user", id: c.get("userId") }) }));
 
+// Express (also opentrail/fastify, opentrail/nestjs and opentrail/trpc)
+import { opentrailExpress } from "opentrail/express";
+app.use(opentrailExpress(audit, { getActor: (req) => req.user && { type: "user", id: req.user.id } }));
+
 // Next.js route handler
 import { withOpentrail } from "opentrail/next";
 export const POST = withOpentrail(
@@ -185,8 +194,9 @@ runAdapterTests(() => myAdapter(db), { reset: () => db.exec("delete from audit_e
 4. **Prisma** (done): adapter, `opentrail generate --adapter prisma`, and `opentrailExtension` auto-capture.
 5. **Docs, examples and 0.1.0** (ready, not published): the docs site, the Next.js invoices example with browser tests, a security review and the release setup.
 6. **One package** (ready, not published): everything in `opentrail` with subpath imports, and a per-user limit for the feed.
+7. **Plugins and enterprise features** (ready, not published): context through queues, sinks and delivery, traces, signed checkpoints, retention and export, security tool formats, the Kysely adapter with `opentrail migrate`, and Express, Fastify, NestJS and tRPC helpers.
 
-Later: Kysely and MongoDB adapters, SIEM streaming, a tamper-evident hash chain, retention and export, a customer log viewer, and AI agent actions.
+Later: a MongoDB adapter, Splunk and other SIEM sinks, a customer log viewer, and AI agent actions.
 
 ## Development
 
@@ -205,12 +215,13 @@ pnpm --filter @opentrail/docs dev                           # the docs site on l
 
 The Next.js example has its own [README](examples/next-drizzle-better-auth/README.md), with browser tests run by Playwright.
 
-The Drizzle and Prisma tests run on SQLite and PGlite with no setup. For Postgres and MySQL too:
+The Drizzle, Prisma and Kysely tests run on SQLite and PGlite with no setup. For Postgres, MySQL and SQL Server too:
 
 ```sh
 docker compose up -d
 export OPENTRAIL_PG_URL=postgres://postgres:opentrail@localhost:5432/opentrail
 export OPENTRAIL_MYSQL_URL=mysql://root:opentrail@localhost:3306/opentrail
+export OPENTRAIL_MSSQL_URL=mssql://sa:Opentrail-Test-1@localhost:1433/opentrail
 pnpm test
 ```
 

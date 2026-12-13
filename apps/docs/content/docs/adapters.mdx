@@ -4,7 +4,7 @@ description: The memory adapter for tests, and how to write an adapter for anoth
 icon: Puzzle
 ---
 
-Opentrail ships adapters for [Drizzle](/docs/drizzle) and [Prisma](/docs/prisma). For anything else, an adapter is short to write.
+Opentrail ships adapters for [Drizzle](/docs/drizzle), [Prisma](/docs/prisma) and [Kysely](/docs/kysely). For anything else, an adapter is short to write.
 
 ## The memory adapter
 
@@ -49,4 +49,4 @@ Plugins can add columns to the event table and tables of their own. `createAdapt
 
 [Retention](/docs/retention) needs all of those, `upsertRow` for releasing a hold, and `deleteEvents(ids)`, which deletes the events with these ids and returns how many it deleted. `createAdapter` passes it at most 500 ids at a time.
 
-Kysely and MongoDB adapters are on the [roadmap](/docs/roadmap).
+The [Kysely adapter](/docs/kysely) covers Postgres, MySQL, SQLite and SQL Server without an ORM. A MongoDB adapter is on the [roadmap](/docs/roadmap).

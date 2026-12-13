@@ -1,0 +1,295 @@
+/**
+ * The SQL for Opentrail's tables, for databases used through Kysely. Plain
+ * strings, with no import from kysely, so the CLI can write them without
+ * loading the app's database driver. `opentrail migrate` runs the same SQL.
+ *
+ * The tables match the ones `opentrail generate` writes for Drizzle and
+ * Prisma (column names, types and index names), so the append-only guard
+ * and every feature work the same on them.
+ */
+
+import { camelName, columnName } from "../schema";
+import type { FieldDef, OpentrailSchema, TableDef } from "../types";
+
+/** The databases the Kysely adapter supports. */
+export type KyselyProvider = "pg" | "mysql" | "sqlite" | "mssql";
+
+export const KYSELY_PROVIDERS: readonly KyselyProvider[] = ["pg", "mysql", "sqlite", "mssql"];
+
+const TABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+export function checkTableName(name: string): void {
+  if (!TABLE_NAME_PATTERN.test(name)) {
+    throw new Error(`[opentrail] Invalid table name "${name}". Use letters, digits and underscores.`);
+  }
+}
+
+/** Quotes a name that has already passed the table or field name check. */
+export function quoteName(provider: KyselyProvider, name: string): string {
+  if (provider === "mysql") return `\`${name}\``;
+  if (provider === "mssql") return `[${name}]`;
+  return `"${name}"`;
+}
+
+/** Column types, by kind. `key` is a short string that may be indexed. */
+type Kind = FieldDef["type"] | "key" | "id" | "short" | "text" | "int";
+
+const TYPES: Record<KyselyProvider, Record<Kind, string>> = {
+  pg: {
+    id: "text",
+    key: "text",
+    short: "text",
+    text: "text",
+    string: "text",
+    int: "integer",
+    number: "double precision",
+    boolean: "boolean",
+    date: "timestamp(3) with time zone",
+    json: "jsonb",
+  },
+  mysql: {
+    id: "varchar(36)",
+    key: "varchar(255)",
+    short: "varchar(16)",
+    text: "text",
+    string: "varchar(255)",
+    int: "int",
+    number: "double",
+    boolean: "boolean",
+    date: "datetime(3)",
+    json: "json",
+  },
+  sqlite: {
+    id: "text",
+    key: "text",
+    short: "text",
+    text: "text",
+    string: "text",
+    int: "integer",
+    number: "real",
+    boolean: "integer",
+    date: "integer",
+    json: "text",
+  },
+  mssql: {
+    id: "nvarchar(36)",
+    key: "nvarchar(255)",
+    short: "nvarchar(16)",
+    text: "nvarchar(max)",
+    string: "nvarchar(max)",
+    int: "int",
+    number: "float",
+    boolean: "bit",
+    date: "datetime2(3)",
+    json: "nvarchar(max)",
+  },
+};
+
+interface Column {
+  name: string;
+  kind: Kind;
+  notNull?: boolean;
+  primaryKey?: boolean;
+  default?: string;
+}
+
+/** The event table's own columns, in order. */
+const EVENT_COLUMNS: Column[] = [
+  { name: "id", kind: "id", primaryKey: true },
+  { name: "occurred_at", kind: "date", notNull: true },
+  { name: "action", kind: "key", notNull: true },
+  { name: "outcome", kind: "short", notNull: true },
+  { name: "actor_type", kind: "short", notNull: true },
+  { name: "actor_id", kind: "key", notNull: true },
+  { name: "actor_name", kind: "text" },
+  { name: "on_behalf_of", kind: "key" },
+  { name: "target_type", kind: "key" },
+  { name: "target_id", kind: "key" },
+  { name: "target_name", kind: "text" },
+  { name: "organization_id", kind: "key" },
+  { name: "trace_id", kind: "key" },
+  { name: "idempotency_key", kind: "key" },
+  { name: "changes", kind: "json" },
+  { name: "context", kind: "json" },
+  { name: "metadata", kind: "json" },
+  { name: "schema_version", kind: "int", notNull: true, default: "1" },
+];
+
+/** Event table column names, by field name, for the adapter. */
+export const EVENT_COLUMN_NAMES = EVENT_COLUMNS.map((c) => c.name);
+
+/** A plugin field as a column. Indexed and key strings get a short type, so every database can index them. */
+function fieldColumn(name: string, def: FieldDef, primaryKey = false): Column {
+  const kind: Kind = def.type === "string" && (primaryKey || def.index) ? "key" : def.type;
+  return { name: columnName(name), kind, notNull: primaryKey || def.required, primaryKey };
+}
+
+function columnSql(provider: KyselyProvider, c: Column, forAdd = false): string {
+  let s = `${quoteName(provider, c.name)} ${TYPES[provider][c.kind]}`;
+  if (c.notNull && !forAdd) s += " NOT NULL";
+  if (c.primaryKey) s += " PRIMARY KEY";
+  if (c.default !== undefined) s += ` DEFAULT ${c.default}`;
+  return s;
+}
+
+interface Index {
+  name: string;
+  columns: { name: string; desc?: boolean }[];
+  unique?: boolean;
+}
+
+function eventIndexes(table: string, fields: Record<string, FieldDef>): Index[] {
+  const at = { name: "occurred_at", desc: true };
+  return [
+    { name: `${table}_organization_idx`, columns: [{ name: "organization_id" }, at] },
+    { name: `${table}_target_idx`, columns: [{ name: "target_type" }, { name: "target_id" }, at] },
+    { name: `${table}_actor_idx`, columns: [{ name: "actor_id" }, at] },
+    { name: `${table}_action_idx`, columns: [{ name: "action" }, at] },
+    { name: `${table}_trace_idx`, columns: [{ name: "trace_id" }, at] },
+    { name: `${table}_idempotency_key_idx`, columns: [{ name: "idempotency_key" }], unique: true },
+    ...fieldIndexes(table, fields),
+  ];
+}
+
+function fieldIndexes(table: string, fields: Record<string, FieldDef>): Index[] {
+  return Object.entries(fields)
+    .filter(([, def]) => def.index)
+    .map(([name]) => ({ name: `${table}_${columnName(name)}_idx`, columns: [{ name: columnName(name) }] }));
+}
+
+function indexSql(provider: KyselyProvider, table: string, index: Index): string {
+  const q = (n: string) => quoteName(provider, n);
+  // Only Postgres reads a descending index faster for the feed's newest-first order.
+  const cols = index.columns.map((c) => `${q(c.name)}${c.desc && provider === "pg" ? " DESC" : ""}`).join(", ");
+  let s = `CREATE ${index.unique ? "UNIQUE " : ""}INDEX ${q(index.name)} ON ${q(table)} (${cols})`;
+  // SQL Server lets a unique index hold one NULL only, so leave events without a key out of it.
+  if (index.unique && provider === "mssql") s += ` WHERE ${q(index.columns[0]?.name as string)} IS NOT NULL`;
+  return s;
+}
+
+function createTableSql(provider: KyselyProvider, table: string, columns: Column[]): string {
+  const lines = columns.map((c) => `  ${columnSql(provider, c)}`).join(",\n");
+  return `CREATE TABLE ${quoteName(provider, table)} (\n${lines}\n)`;
+}
+
+function addColumnSql(provider: KyselyProvider, table: string, column: Column): string {
+  const add = provider === "mssql" ? "ADD" : "ADD COLUMN";
+  return `ALTER TABLE ${quoteName(provider, table)} ${add} ${columnSql(provider, column, true)}`;
+}
+
+export interface KyselySchemaOptions {
+  provider: KyselyProvider;
+  /** Event table name. Default `audit_event`. */
+  tableName?: string;
+  /** Plugin columns and tables, from `opentrailSchema(options)`. */
+  schema?: Partial<OpentrailSchema>;
+  /**
+   * Tables already in the database, with their column names. A table in it is
+   * only given its missing columns; one not in it is created.
+   */
+  existing?: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+export interface KyselySchemaPlan {
+  /** SQL statements, in the order to run them. */
+  statements: string[];
+  /** Things to know about the plan, such as a required column added as optional. */
+  notes: string[];
+}
+
+/** Everything one table needs: its columns, primary key and indexes. */
+interface TablePlan {
+  name: string;
+  columns: Column[];
+  indexes: Index[];
+}
+
+function tablePlans(tableName: string, schema: Partial<OpentrailSchema>): TablePlan[] {
+  const fields = schema.fields ?? {};
+  const plans: TablePlan[] = [
+    {
+      name: tableName,
+      columns: [...EVENT_COLUMNS, ...Object.entries(fields).map(([n, d]) => fieldColumn(n, d))],
+      indexes: eventIndexes(tableName, fields),
+    },
+  ];
+  for (const [name, def] of Object.entries(schema.tables ?? {}) as [string, TableDef][]) {
+    checkTableName(name);
+    if (name === tableName || camelName(name) === camelName(tableName)) {
+      throw new Error(`[opentrail] The plugin table "${name}" has the same name as the event table.`);
+    }
+    plans.push({
+      name,
+      columns: Object.entries(def.fields).map(([f, fd]) => fieldColumn(f, fd, f === def.primaryKey)),
+      indexes: fieldIndexes(name, def.fields),
+    });
+  }
+  return plans;
+}
+
+/**
+ * The SQL that creates Opentrail's tables, or, with `existing`, only what is
+ * missing: new tables, and new columns (with their indexes) on tables that are
+ * there. It never drops or changes a column.
+ */
+export function kyselySchemaPlan(options: KyselySchemaOptions): KyselySchemaPlan {
+  const tableName = options.tableName ?? "audit_event";
+  checkTableName(tableName);
+  const { provider } = options;
+  if (!KYSELY_PROVIDERS.includes(provider)) {
+    throw new Error(`[opentrail] Unknown provider "${String(provider)}". Use "pg", "mysql", "sqlite" or "mssql".`);
+  }
+  const statements: string[] = [];
+  const notes: string[] = [];
+  for (const plan of tablePlans(tableName, options.schema ?? {})) {
+    const have = findTable(options.existing, plan.name);
+    if (!have) {
+      statements.push(createTableSql(provider, plan.name, plan.columns));
+      for (const index of plan.indexes) statements.push(indexSql(provider, plan.name, index));
+      continue;
+    }
+    for (const column of plan.columns) {
+      if (have.has(column.name.toLowerCase())) continue;
+      if (column.primaryKey) {
+        throw new Error(
+          `[opentrail] The table "${plan.name}" exists without its key column "${column.name}". Rename or drop the old table first.`,
+        );
+      }
+      statements.push(addColumnSql(provider, plan.name, column));
+      if (column.notNull) {
+        notes.push(
+          `"${plan.name}.${column.name}" is added as optional, because the table already has rows. Opentrail still requires it on every new event.`,
+        );
+      }
+      for (const index of plan.indexes) {
+        if (index.columns.length === 1 && index.columns[0]?.name === column.name) {
+          statements.push(indexSql(provider, plan.name, index));
+        }
+      }
+    }
+  }
+  return { statements, notes };
+}
+
+/** Finds a table by name, case-insensitively, and returns its columns in lower case. */
+function findTable(
+  existing: ReadonlyMap<string, ReadonlySet<string>> | undefined,
+  name: string,
+): Set<string> | undefined {
+  if (!existing) return undefined;
+  for (const [table, columns] of existing) {
+    if (table.toLowerCase() === name.toLowerCase()) return new Set([...columns].map((c) => c.toLowerCase()));
+  }
+  return undefined;
+}
+
+/** The SQL file `opentrail generate --adapter kysely` writes. */
+export function generateKyselySchema(options: Omit<KyselySchemaOptions, "existing">): string {
+  const { statements } = kyselySchemaPlan(options);
+  const separator = options.provider === "mssql" ? "\nGO\n\n" : ";\n\n";
+  return `-- Opentrail audit log tables. Generated by \`opentrail generate --adapter kysely\`.
+-- Run it once, or add it to your migrations. \`opentrail migrate\` can also apply it for you.
+-- Opentrail only inserts and reads events: give the app's database role INSERT and SELECT on them, not UPDATE or DELETE.
+
+${statements.join(separator)}${options.provider === "mssql" ? "\nGO\n" : ";\n"}`;
+}

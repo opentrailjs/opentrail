@@ -1,0 +1,58 @@
+---
+title: Kysely
+description: Store events with Kysely on Postgres, MySQL, SQLite or SQL Server, with no ORM, and create the tables with opentrail migrate.
+icon: Database
+---
+
+For apps that write SQL with [Kysely](https://kysely.dev), or that use no ORM at all. Works on Postgres, MySQL, SQLite and SQL Server with Kysely 0.29. Tested with node-postgres, PGlite, mysql2, better-sqlite3 and tedious.
+
+<Install packages="opentrail kysely" />
+
+## Store events
+
+```ts title="lib/audit.ts"
+import { opentrail } from "opentrail";
+import { kyselyAdapter } from "opentrail/kysely";
+import { db } from "./db";
+
+export const audit = opentrail({ database: kyselyAdapter(db), actions });
+```
+
+The adapter reads the database from Kysely's dialect. With a dialect it doesn't know, such as one for Turso or Cloudflare D1, say which: `kyselyAdapter(db, { provider: "sqlite" })`. `{ tableName: "team_audit" }` uses another table.
+
+Write the event in the same transaction as the change, so both happen or neither does:
+
+```ts
+await db.transaction().execute(async (tx) => {
+  await tx.updateTable("invoices").set({ amount: 120 }).where("id", "=", id).execute();
+  await audit.log(
+    { action: "invoice.updated", target: { type: "invoice", id }, changes: { amount: { before: 100, after: 120 } } },
+    { tx },
+  );
+});
+```
+
+Kysely has no hooks, so nothing is recorded automatically: you log each change, and say what changed.
+
+## Create the tables
+
+<Run command="opentrail migrate --config lib/audit.ts" />
+
+`migrate` loads your `audit`, compares the database with what Opentrail and your plugins need, prints the SQL and asks before running it. Run it again after adding a plugin, and it adds only what is missing: new tables, new columns and their indexes. It never drops or changes anything.
+
+- `--yes` runs it without asking, for scripts and deploys. Without a terminal to ask in, it needs `--yes`.
+- `--output audit.sql` writes the SQL to a file instead, to add to your own migrations.
+- A required column added to a table that already has rows is added as optional, and the command says so.
+
+If you keep migrations in Kysely's `Migrator`, write the full SQL with `opentrail generate --adapter kysely --provider pg` and run it in a migration. `--provider` takes `pg`, `mysql`, `sqlite` or `mssql`.
+
+The table only ever gets inserts and selects. Where your database allows it, give the app's user only `INSERT` and `SELECT` on it.
+
+## Details
+
+- **SQL Server** is supported by the Kysely adapter only. Dates are stored as `datetime2(3)` in UTC. The [append-only guard](/docs/tamper-proof) isn't available for it yet; give the app's user only `INSERT` and `SELECT` instead.
+- **MySQL and SQL Server dates** are written and read as UTC, whatever the server's or the app's time zone.
+- **SQLite** stores dates as milliseconds and JSON as text, the same as the Drizzle adapter, so a table made by either works with both.
+- **Repeated events:** with an `idempotencyKey`, a second insert of the same key stores nothing, also when two run at once.
+
+An [Express example](https://github.com/opentrailjs/opentrail/tree/main/examples/express-kysely) runs `migrate` and records invoice changes on all four databases.

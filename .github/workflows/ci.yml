@@ -62,6 +62,8 @@ jobs:
         run: pnpm --filter @opentrail/example-queue-memory example
       - name: Run the delivery example (webhook sink on SQLite)
         run: pnpm --filter @opentrail/example-delivery-webhook example
+      - name: Run the Express and Kysely example on SQLite
+        run: pnpm --filter @opentrail/example-express-kysely example
 
   e2e:
     name: Browser tests (Next.js example)
@@ -100,7 +102,7 @@ jobs:
         run: pnpm --filter @opentrail/benchmarks size
 
   databases:
-    name: Database tests (Postgres, MySQL)
+    name: Database tests (Postgres, MySQL, SQL Server)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -127,9 +129,23 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 30
+      mssql:
+        # For the Kysely adapter, the only one that supports SQL Server.
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Opentrail-Test-1
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Opentrail-Test-1 -Q 'SELECT 1'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 40
     env:
       OPENTRAIL_PG_URL: postgres://postgres:opentrail@localhost:5432/opentrail
       OPENTRAIL_MYSQL_URL: mysql://root:opentrail@localhost:3306/opentrail
+      OPENTRAIL_MSSQL_URL: mssql://sa:Opentrail-Test-1@localhost:1433/opentrail
       # Not UTC, so a time zone bug in date handling shows up.
       TZ: Africa/Addis_Ababa
     steps:
@@ -146,6 +162,8 @@ jobs:
         run: pnpm --filter @opentrail/example-drizzle-invoices example
       - name: Run the phase 4 example on SQLite, Postgres and MySQL
         run: pnpm --filter @opentrail/example-hono-prisma example
+      - name: Run the Express and Kysely example on SQLite, Postgres, MySQL and SQL Server
+        run: pnpm --filter @opentrail/example-express-kysely example
 
   benchmarks:
     name: Benchmarks (SQLite, Postgres, MySQL)
@@ -175,6 +193,19 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 30
+      mssql:
+        # For the Kysely adapter, the only one that supports SQL Server.
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Opentrail-Test-1
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Opentrail-Test-1 -Q 'SELECT 1'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 40
     env:
       OPENTRAIL_PG_URL: postgres://postgres:opentrail@localhost:5432/opentrail
       OPENTRAIL_MYSQL_URL: mysql://root:opentrail@localhost:3306/opentrail

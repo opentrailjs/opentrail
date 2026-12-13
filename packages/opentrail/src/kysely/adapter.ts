@@ -1,0 +1,343 @@
+import { sql } from "kysely";
+import {
+  type AdapterOptions,
+  type AdapterRow,
+  columnName,
+  createAdapter,
+  type FieldDef,
+  idTimestamp,
+  type OpentrailAdapter,
+  OpentrailError,
+  type OpentrailSchema,
+} from "../index";
+import { migrationPlan } from "./migrate";
+import { checkTableName, EVENT_COLUMN_NAMES, generateKyselySchema, type KyselyProvider } from "./sql";
+
+/**
+ * Kysely's database and transaction types depend on the app's own table
+ * types. Opentrail only calls the query builder methods every dialect shares.
+ */
+// biome-ignore lint/suspicious/noExplicitAny: Kysely's types depend on the app's database interface.
+export type AnyKysely = any;
+
+export interface KyselyAdapterOptions extends AdapterOptions {
+  /** `"pg"`, `"mysql"`, `"sqlite"` or `"mssql"`. Read from the Kysely dialect when left out. */
+  provider?: KyselyProvider;
+}
+
+/** Kysely's dialect adapters, by class name. Dialects from other packages (Neon, PlanetScale, D1, libSQL) extend these. */
+const ADAPTER_CLASSES: Record<string, KyselyProvider> = {
+  PostgresAdapter: "pg",
+  MysqlAdapter: "mysql",
+  SqliteAdapter: "sqlite",
+  MssqlAdapter: "mssql",
+};
+
+/** Reads the database type from a Kysely instance's dialect adapter. */
+export function detectKyselyProvider(db: AnyKysely, given?: KyselyProvider): KyselyProvider {
+  let found: KyselyProvider | undefined;
+  let proto = db?.getExecutor?.()?.adapter;
+  while (proto && !found) {
+    found = ADAPTER_CLASSES[proto.constructor?.name as string];
+    proto = Object.getPrototypeOf(proto);
+  }
+  if (!found) {
+    if (given) return given;
+    if (typeof db?.selectFrom !== "function") throw new OpentrailError("CONFIG", "Expected a Kysely instance.");
+    throw new OpentrailError(
+      "CONFIG",
+      'Couldn\'t tell which database this Kysely dialect is for. Pass provider: "pg", "mysql", "sqlite" or "mssql".',
+    );
+  }
+  if (given && given !== found) {
+    throw new OpentrailError("CONFIG", `provider is "${given}", but the Kysely dialect is for ${found}.`);
+  }
+  return found;
+}
+
+/** Event fields in the order of their columns. */
+const EVENT_FIELDS = EVENT_COLUMN_NAMES.map((c) => c.replace(/_([a-z])/g, (_, l: string) => l.toUpperCase()));
+
+/** Most bound values in one statement, so a large logMany() stays under every driver's limit. */
+const PARAM_LIMIT: Record<KyselyProvider, number> = { pg: 30_000, mysql: 30_000, sqlite: 999, mssql: 2000 };
+
+/** `2026-12-13T16:35:51.123Z` as the UTC text MySQL and SQL Server store, whatever the driver's time zone. */
+function utcText(date: Date, provider: "mysql" | "mssql"): string {
+  const iso = date.toISOString().slice(0, 23);
+  return provider === "mysql" ? iso.replace("T", " ") : iso;
+}
+
+/** True for a unique-key violation, which is how SQL Server reports a repeated idempotency key. */
+function isDuplicateKey(error: unknown): boolean {
+  for (let e = error as { number?: number; message?: string; cause?: unknown } | undefined; e; e = e.cause as never) {
+    if (e.number === 2601 || e.number === 2627) return true;
+    if (typeof e.message === "string" && /duplicate key/i.test(e.message)) return true;
+  }
+  return false;
+}
+
+/**
+ * Stores Opentrail events with Kysely, in Postgres, MySQL, SQLite or SQL
+ * Server. Create the tables first with `npx opentrail migrate`, or with the
+ * SQL from `npx opentrail generate --adapter kysely`.
+ *
+ * ```ts
+ * export const audit = opentrail({ database: kyselyAdapter(db) });
+ * ```
+ */
+export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {}): OpentrailAdapter {
+  const provider = detectKyselyProvider(db, options.provider);
+  const tableName = options.tableName ?? "audit_event";
+  try {
+    checkTableName(tableName);
+  } catch (error) {
+    throw new OpentrailError("CONFIG", (error as Error).message.replace(/^\[opentrail\] /, ""));
+  }
+  let schema: OpentrailSchema = { fields: {}, tables: {} };
+
+  /** Field name -> column, for the event table with its plugin columns. */
+  const eventColumns = () => {
+    const map: [string, string, FieldDef["type"] | undefined][] = EVENT_FIELDS.map((f, i) => [
+      f,
+      EVENT_COLUMN_NAMES[i] as string,
+      f === "occurredAt" ? "date" : f === "changes" || f === "context" || f === "metadata" ? "json" : undefined,
+    ]);
+    for (const [name, def] of Object.entries(schema.fields)) map.push([name, columnName(name), def.type]);
+    return map;
+  };
+  const tableColumns = (table: string) => {
+    const def = schema.tables[table];
+    if (!def) throw new OpentrailError("CONFIG", `No plugin table named "${table}".`);
+    return {
+      def,
+      columns: Object.entries(def.fields).map(
+        ([name, fd]) => [name, columnName(name), fd.type] as [string, string, FieldDef["type"]],
+      ),
+    };
+  };
+
+  /** Postgres and MySQL drivers hand JSON back parsed; SQLite and SQL Server store it as text. */
+  const jsonType = provider === "pg" || provider === "mysql";
+
+  /**
+   * A value on its way in: dates as UTC text (MySQL, SQL Server) or
+   * milliseconds (SQLite), booleans as numbers in SQLite, JSON as text.
+   * Where the database has no JSON type, createAdapter has already made it text.
+   */
+  const toDb = (value: unknown, type: FieldDef["type"] | undefined): unknown => {
+    if (value === null || value === undefined) return null;
+    if (type === "json") return jsonType ? JSON.stringify(value) : value;
+    if (value instanceof Date) {
+      if (provider === "sqlite") return value.getTime();
+      if (provider === "mysql" || provider === "mssql") return utcText(value, provider);
+      return value;
+    }
+    if (typeof value === "boolean" && provider === "sqlite") return value ? 1 : 0;
+    return value;
+  };
+
+  /** A database row (columns) from a row of fields. */
+  const toColumns = (row: Record<string, unknown>, columns: [string, string, FieldDef["type"] | undefined][]) => {
+    const out: Record<string, unknown> = {};
+    for (const [field, col, type] of columns) out[col] = toDb(row[field], type);
+    return out;
+  };
+
+  /** The select list: each column as its field name, dates as UTC text on MySQL and SQL Server. */
+  const selection = (columns: [string, string, FieldDef["type"] | undefined][]) => {
+    return columns.map(([field, col, type]) => {
+      const ref = sql.ref(col);
+      if (type === "date" && provider === "mysql") return sql`CAST(${ref} AS CHAR)`.as(field);
+      if (type === "date" && provider === "mssql") return sql`CONVERT(varchar(23), ${ref}, 126)`.as(field);
+      return ref.as(field);
+    });
+  };
+
+  /** Turns the UTC text from `selection` back into dates. */
+  const fromDb = <T extends Record<string, unknown>>(
+    row: T,
+    columns: [string, string, FieldDef["type"] | undefined][],
+  ) => {
+    if (provider !== "mysql" && provider !== "mssql") return row;
+    const out: Record<string, unknown> = { ...row };
+    for (const [field, , type] of columns) {
+      const v = out[field];
+      if (type === "date" && typeof v === "string") out[field] = new Date(`${v.replace(" ", "T")}Z`);
+    }
+    return out as T;
+  };
+
+  const limited = (qb: AnyKysely, n: number) => (provider === "mssql" ? qb.top(n) : qb.limit(n));
+
+  const selectEvents = (executor: AnyKysely) => executor.selectFrom(tableName).select(selection(eventColumns()));
+
+  const readEvents = async (qb: AnyKysely): Promise<AdapterRow[]> => {
+    const rows = (await qb.execute()) as Record<string, unknown>[];
+    const cols = eventColumns();
+    return rows.map((r) => fromDb(r, cols) as AdapterRow);
+  };
+
+  const insertEvents = async (executor: AnyKysely, rows: AdapterRow[]) => {
+    const cols = eventColumns();
+    const values = rows.map((r) => toColumns(r as Record<string, unknown>, cols));
+    const keyed = rows.some((r) => r.idempotencyKey !== null && r.idempotencyKey !== undefined);
+    if (provider === "mssql" && keyed) {
+      // SQL Server has no ON CONFLICT: insert each event with a key on its own and skip the repeats.
+      const plain = values.filter((v) => v.idempotency_key === null);
+      for (const v of values) {
+        if (v.idempotency_key === null) continue;
+        try {
+          await executor.insertInto(tableName).values(v).execute();
+        } catch (error) {
+          if (!isDuplicateKey(error)) throw error;
+        }
+      }
+      if (plain.length > 0) await insertChunks(executor, plain, cols.length, false);
+      return;
+    }
+    await insertChunks(executor, values, cols.length, keyed);
+  };
+
+  const insertChunks = async (
+    executor: AnyKysely,
+    values: Record<string, unknown>[],
+    width: number,
+    keyed: boolean,
+  ) => {
+    const size = Math.max(1, Math.floor(PARAM_LIMIT[provider] / width));
+    for (let i = 0; i < values.length; i += size) {
+      let q = executor.insertInto(tableName).values(values.slice(i, i + size));
+      if (keyed) {
+        q =
+          provider === "mysql"
+            ? // A no-op update: MySQL keeps the stored row. Only the id and the idempotency key are unique.
+              q.onDuplicateKeyUpdate({ id: sql.ref("id") })
+            : // DO NOTHING doesn't abort a Postgres transaction the way a unique violation would.
+              q.onConflict((oc: AnyKysely) => oc.column("idempotency_key").doNothing());
+      }
+      await q.execute();
+    }
+  };
+
+  return createAdapter({
+    id: "kysely",
+    tableName,
+    supportsJSON: jsonType,
+    async insert(rows, { tx }) {
+      if (tx !== undefined) return insertEvents(tx, rows);
+      const width = eventColumns().length;
+      // More than one statement: keep them in one transaction, so the call stays all or nothing.
+      if (rows.length * width > PARAM_LIMIT[provider] || provider === "mssql") {
+        if (rows.length > 1) return db.transaction().execute((trx: AnyKysely) => insertEvents(trx, rows));
+      }
+      return insertEvents(db, rows);
+    },
+    async getByIdempotencyKeys(keys, { tx }) {
+      return readEvents(selectEvents(tx ?? db).where("idempotency_key", "in", keys));
+    },
+    async query(q) {
+      let qb = selectEvents(db);
+      const at = (d: Date) => toDb(d, "date");
+      if (q.targetType !== undefined) qb = qb.where("target_type", "=", q.targetType);
+      if (q.targetId !== undefined) qb = qb.where("target_id", "=", q.targetId);
+      if (q.actorType !== undefined) qb = qb.where("actor_type", "=", q.actorType);
+      if (q.actorId !== undefined) qb = qb.where("actor_id", "=", q.actorId);
+      if (q.actions !== undefined) qb = qb.where("action", "in", q.actions);
+      if (q.organizationId !== undefined) qb = qb.where("organization_id", "=", q.organizationId);
+      if (q.traceId !== undefined) qb = qb.where("trace_id", "=", q.traceId);
+      if (q.from !== undefined) qb = qb.where("occurred_at", ">=", at(q.from));
+      if (q.to !== undefined) qb = qb.where("occurred_at", "<", at(q.to));
+      if (q.cursor !== undefined) {
+        // The id holds the event time, so this lets the database use the time indexes.
+        qb = qb.where("occurred_at", "<=", at(new Date(idTimestamp(q.cursor)))).where("id", "<", q.cursor);
+      }
+      return readEvents(limited(qb.orderBy("occurred_at", "desc").orderBy("id", "desc"), q.limit));
+    },
+    async get(id) {
+      const rows = await readEvents(limited(selectEvents(db).where("id", "=", id), 1));
+      return rows[0] ?? null;
+    },
+    async deleteEvents(ids) {
+      const result = await db.deleteFrom(tableName).where("id", "in", ids).executeTakeFirst();
+      return Number(result?.numDeletedRows ?? ids.length);
+    },
+    configure(next) {
+      schema = next;
+    },
+    async readAfter({ after, limit }) {
+      let qb = selectEvents(db);
+      if (after !== undefined) {
+        // The time bound lets the database start from the time indexes as well as the primary key.
+        qb = qb.where("occurred_at", ">=", toDb(new Date(idTimestamp(after)), "date")).where("id", ">", after);
+      }
+      return readEvents(limited(qb.orderBy("id", "asc"), limit));
+    },
+    async getRow(name, key) {
+      const { def, columns } = tableColumns(name);
+      const rows = await limited(
+        db.selectFrom(name).select(selection(columns)).where(columnName(def.primaryKey), "=", key),
+        1,
+      ).execute();
+      return rows[0] ? fromDb(rows[0], columns) : null;
+    },
+    async readRows(name, { after, limit, order }) {
+      const { def, columns } = tableColumns(name);
+      const key = columnName(def.primaryKey);
+      const newestFirst = order === "desc";
+      let qb = db.selectFrom(name).select(selection(columns));
+      if (after !== undefined) qb = qb.where(key, newestFirst ? "<" : ">", after);
+      const rows = await limited(qb.orderBy(key, newestFirst ? "desc" : "asc"), limit).execute();
+      return rows.map((r: Record<string, unknown>) => fromDb(r, columns));
+    },
+    async insertRow(name, row) {
+      const { def, columns } = tableColumns(name);
+      const values = toColumns(row, columns);
+      const key = columnName(def.primaryKey);
+      let q = db.insertInto(name).values(values);
+      if (provider === "mssql") {
+        try {
+          await q.execute();
+        } catch (error) {
+          if (!isDuplicateKey(error)) throw error;
+        }
+        return;
+      }
+      // A no-op update keeps the stored row on MySQL; the append-only guard allows it, because nothing changes.
+      q =
+        provider === "mysql"
+          ? q.onDuplicateKeyUpdate({ [key]: sql.ref(key) })
+          : q.onConflict((oc: AnyKysely) => oc.column(key).doNothing());
+      await q.execute();
+    },
+    async upsertRow(name, row) {
+      const { def, columns } = tableColumns(name);
+      const values = toColumns(row, columns);
+      const key = columnName(def.primaryKey);
+      const { [key]: keyValue, ...rest } = values;
+      if (provider === "mssql") {
+        // No ON CONFLICT: update, and insert when there was nothing to update.
+        const updated = await db.updateTable(name).set(rest).where(key, "=", keyValue).executeTakeFirst();
+        if (Number(updated?.numUpdatedRows ?? 0) > 0) return;
+        try {
+          await db.insertInto(name).values(values).execute();
+        } catch (error) {
+          if (!isDuplicateKey(error)) throw error;
+          await db.updateTable(name).set(rest).where(key, "=", keyValue).execute();
+        }
+        return;
+      }
+      const q = db.insertInto(name).values(values);
+      await (provider === "mysql"
+        ? q.onDuplicateKeyUpdate(rest)
+        : q.onConflict((oc: AnyKysely) => oc.column(key).doUpdateSet(rest))
+      ).execute();
+    },
+    schema: {
+      generate: ({ tableName: name }) =>
+        generateKyselySchema({ provider, tableName: name, schema: schema as Partial<OpentrailSchema> }),
+      migrate: async () => {
+        return migrationPlan(db, { provider, tableName, schema, sql });
+      },
+    },
+  });
+}

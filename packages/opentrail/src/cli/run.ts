@@ -6,6 +6,7 @@ import { parseArgs } from "node:util";
 import { DEFAULT_CHECKPOINT_TABLE } from "../checkpoint-config";
 import { generateDrizzleSchema } from "../drizzle/generate";
 import { appendOnlyGuard } from "../guard";
+import { generateKyselySchema } from "../kysely/sql";
 import type { Opentrail, OpentrailOptions } from "../opentrail";
 import { generatePrismaModel } from "../prisma/generate";
 import { DEFAULT_RETENTION_TABLE } from "../retention-config";
@@ -15,8 +16,11 @@ import type { OpentrailSchema } from "../types";
 export const HELP = `Usage: opentrail <command> [options]
 
 Commands:
-  generate     Write the audit table: a Drizzle schema file, or a Prisma model.
-               Add it to your schema, then create a migration as usual.
+  generate     Write the audit table: a Drizzle schema file, a Prisma model, or
+               SQL for Kysely. Add it to your schema, then migrate as usual.
+  migrate      Kysely only: create the audit tables, or add what is missing
+               (new plugin tables and columns). Shows the SQL and asks first.
+               Needs --config.
   guard        Write SQL that makes the audit tables append-only: the database
                refuses UPDATE and DELETE. Add it as a migration of its own.
   checkpoint   Sign a checkpoint over the events written since the last one.
@@ -28,9 +32,9 @@ Commands:
   export       Write events to a file as CSV or NDJSON. Needs --config.
 
 Options:
-  --adapter <name>     generate: drizzle or prisma. Default: drizzle
+  --adapter <name>     generate: drizzle, prisma or kysely. Default: drizzle
   --provider <name>    generate, guard: pg, mysql or sqlite (also for Turso and
-                       Cloudflare D1)
+                       Cloudflare D1), and mssql for generate --adapter kysely
   --table <name>       Event table name. Default: audit_event
   --model <name>       Prisma model name. Default: from the table name (AuditEvent)
   --config <path>      The file that exports your opentrail() instance. For
@@ -38,7 +42,10 @@ Options:
                        plugins and checkpoints need; checkpoint and verify run on it.
   --output <path>      File to write, or "-" for the terminal. Default:
                        ./audit-schema.ts (Drizzle), ./audit-model.prisma (Prisma),
-                       ./audit-guard.sql (guard), ./audit-export.csv (export)
+                       ./audit-schema.sql (Kysely), ./audit-guard.sql (guard),
+                       ./audit-export.csv (export). For migrate, writes the SQL
+                       there instead of running it.
+  -y, --yes            migrate: run the SQL without asking
   --format <name>      export: csv or ndjson. Default: csv
   --organization <id>  export: only this organization's events
   --from <date>        export: events at or after this ISO date
@@ -51,6 +58,8 @@ export interface Io {
   cwd: string;
   out(text: string): void;
   err(text: string): void;
+  /** Asks a yes or no question. Without it, a question that needs an answer fails, and --yes is needed. */
+  confirm?(question: string): Promise<boolean>;
 }
 
 /** Runs the CLI and returns the exit code. */
@@ -73,6 +82,8 @@ export async function run(argv: string[], io: Io): Promise<number> {
       return generate(values, io);
     case "guard":
       return guard(values, io);
+    case "migrate":
+      return migrate(values, io);
     case "checkpoint":
       return checkpoint(values, io);
     case "verify":
@@ -89,10 +100,17 @@ export async function run(argv: string[], io: Io): Promise<number> {
 
 type Values = ReturnType<typeof parse>["values"];
 
-function readProvider(values: Values, io: Io): "pg" | "mysql" | "sqlite" | undefined {
+function readProvider(values: Values, io: Io): "pg" | "mysql" | "sqlite" | undefined;
+function readProvider(values: Values, io: Io, mssql: true): "pg" | "mysql" | "sqlite" | "mssql" | undefined;
+function readProvider(values: Values, io: Io, mssql = false): "pg" | "mysql" | "sqlite" | "mssql" | undefined {
   const provider = values.provider;
+  if (mssql && provider === "mssql") return provider;
   if (provider !== "pg" && provider !== "mysql" && provider !== "sqlite") {
-    io.err(`Pass --provider pg, mysql or sqlite.\n\n${HELP}`);
+    io.err(
+      provider === "mssql"
+        ? "SQL Server is supported by the Kysely adapter only: use generate --adapter kysely, or migrate.\n"
+        : `Pass --provider pg, mysql${mssql ? ", sqlite or mssql" : " or sqlite"}.\n\n${HELP}`,
+    );
     return undefined;
   }
   return provider;
@@ -119,15 +137,15 @@ async function writeOutput(source: string, values: Values, fallback: string, io:
 
 async function generate(values: Values, io: Io): Promise<number> {
   const adapter = values.adapter ?? "drizzle";
-  if (adapter !== "drizzle" && adapter !== "prisma") {
-    io.err(`Adapter "${adapter}" isn't supported. Use --adapter drizzle or --adapter prisma.\n`);
+  if (adapter !== "drizzle" && adapter !== "prisma" && adapter !== "kysely") {
+    io.err(`Adapter "${adapter}" isn't supported. Use --adapter drizzle, prisma or kysely.\n`);
     return 1;
   }
   if (values.model !== undefined && adapter !== "prisma") {
     io.err("--model only applies to --adapter prisma.\n");
     return 1;
   }
-  const provider = readProvider(values, io);
+  const provider = adapter === "kysely" ? readProvider(values, io, true) : readProvider(values, io);
   if (!provider) return 1;
   let schema: OpentrailSchema | undefined;
   if (values.config !== undefined) {
@@ -142,27 +160,87 @@ async function generate(values: Values, io: Io): Promise<number> {
   try {
     const tableName = values.table ?? "audit_event";
     source =
-      adapter === "prisma"
-        ? generatePrismaModel({ provider, tableName, modelName: values.model, schema })
-        : generateDrizzleSchema({ provider, tableName, schema });
+      adapter === "kysely"
+        ? generateKyselySchema({ provider, tableName, schema })
+        : adapter === "prisma"
+          ? generatePrismaModel({
+              provider: provider as "pg" | "mysql" | "sqlite",
+              tableName,
+              modelName: values.model,
+              schema,
+            })
+          : generateDrizzleSchema({ provider: provider as "pg" | "mysql" | "sqlite", tableName, schema });
   } catch (error) {
     io.err(errorText(error));
     return 1;
   }
-  const written = await writeOutput(
-    source,
-    values,
-    adapter === "prisma" ? "./audit-model.prisma" : "./audit-schema.ts",
-    io,
-  );
+  const fallback = { drizzle: "./audit-schema.ts", prisma: "./audit-model.prisma", kysely: "./audit-schema.sql" };
+  const written = await writeOutput(source, values, fallback[adapter], io);
   if (written === 1) return 1;
   if (written === null) return 0;
-  const next =
-    adapter === "prisma"
-      ? "copy the model into your schema.prisma (or keep the file beside it if your schema is a folder) and run `npx prisma migrate dev` to create the migration."
-      : "add it to your Drizzle schema and run `npx drizzle-kit generate` to create the migration.";
-  io.out(`Wrote ${written}.\nNext: ${next}\n`);
+  const next = {
+    prisma:
+      "copy the model into your schema.prisma (or keep the file beside it if your schema is a folder) and run `npx prisma migrate dev` to create the migration.",
+    drizzle: "add it to your Drizzle schema and run `npx drizzle-kit generate` to create the migration.",
+    kysely:
+      "run it once on your database, or add it to your Kysely migrations. `opentrail migrate --config` can run it for you.",
+  };
+  io.out(`Wrote ${written}.\nNext: ${next[adapter]}\n`);
   return 0;
+}
+
+async function migrate(values: Values, io: Io): Promise<number> {
+  if (values.adapter !== undefined || values.provider !== undefined || values.model !== undefined) {
+    io.err("migrate reads the database from --config: leave out --adapter, --provider and --model.\n");
+    return 1;
+  }
+  const audit = await requireInstance(values, io, "migrate", null);
+  if (!audit) return 1;
+  const database = audit.options.database;
+  if (!database.schema?.migrate) {
+    io.err(
+      `migrate works with the Kysely adapter. With ${database.id}, run \`opentrail generate --adapter ${database.id}\` and your usual migration tool.\n`,
+    );
+    return 1;
+  }
+  try {
+    const plan = await database.schema.migrate();
+    if (plan.statements.length === 0) {
+      io.out("The database is up to date. Nothing to do.\n");
+      return 0;
+    }
+    const sqlText = `${plan.statements.join(";\n\n")};\n`;
+    const notes = plan.notes.map((n) => `Note: ${n}\n`).join("");
+    if (values.output !== undefined) {
+      const written = await writeOutput(
+        `-- Opentrail: what the database is missing. Generated by \`opentrail migrate\`.\n\n${sqlText}`,
+        values,
+        "./audit-migration.sql",
+        io,
+      );
+      if (written === 1) return 1;
+      if (written !== null) io.out(`Wrote ${written}.\n${notes}`);
+      return 0;
+    }
+    io.out(`Opentrail will run:\n\n${sqlText}\n${notes}`);
+    if (!values.yes) {
+      if (!io.confirm) {
+        io.err("Pass --yes to run it, or --output <file> to save the SQL instead.\n");
+        return 1;
+      }
+      if (!(await io.confirm("Run it now?"))) {
+        io.out("Nothing was changed.\n");
+        return 1;
+      }
+    }
+    await plan.run();
+    const n = plan.statements.length;
+    io.out(`Done: ran ${n} ${n === 1 ? "statement" : "statements"}.\n`);
+    return 0;
+  } catch (error) {
+    io.err(errorText(error));
+    return 1;
+  }
 }
 
 async function guard(values: Values, io: Io): Promise<number> {
@@ -410,6 +488,7 @@ function parse(argv: string[]) {
       config: { type: "string" },
       output: { type: "string", short: "o" },
       force: { type: "boolean" },
+      yes: { type: "boolean", short: "y" },
       format: { type: "string" },
       organization: { type: "string" },
       from: { type: "string" },

@@ -1,10 +1,10 @@
 ---
 title: Frameworks
-description: Who is acting, in Next.js, Hono and anything that speaks Request and Response.
+description: Who is acting, in Next.js, Hono, Express, Fastify, NestJS, tRPC and anything else.
 icon: Layers
 ---
 
-Two things connect Opentrail to a web framework: **context**, so events know who is acting, and **the feed endpoint**, so the browser can read them. The feed endpoint has [its own page](/docs/feed). Both use the standard `Request` and `Response`, so they work in any framework built on them.
+Two things connect Opentrail to a web framework: **context**, so events know who is acting, and **the feed endpoint**, so the browser can read them. The feed endpoint has [its own page](/docs/feed). Each helper below sets the context for one request: the actor you return, the IP, user agent and request id, and a trace id from the W3C `traceparent` header when there is one.
 
 ## Next.js
 
@@ -78,9 +78,74 @@ app.use(
 app.get("/api/audit/*", (c) => audit.handler(c.req.raw));
 ```
 
+## Express
+
+Add the middleware after your session or auth middleware, so `getActor` can read the user:
+
+```ts
+import { opentrailExpress } from "opentrail/express";
+
+app.use(
+  opentrailExpress(audit, {
+    getActor: (req) => (req.user ? { type: "user", id: req.user.id, name: req.user.name } : null),
+    getOrganizationId: (req) => req.user?.organizationId,
+  }),
+);
+```
+
+The IP is `req.ip`. Behind a load balancer or proxy, set Express's [`trust proxy`](https://expressjs.com/en/guide/behind-proxies.html) so it is the client's address and not the proxy's. Works with Express 4 and 5.
+
+## Fastify
+
+Register the plugin after your auth hooks. It applies to every route in the app:
+
+```ts
+import { opentrailFastify } from "opentrail/fastify";
+
+await app.register(
+  opentrailFastify(audit, {
+    getActor: (request) => (request.user ? { type: "user", id: request.user.id } : null),
+  }),
+);
+```
+
+The context starts in a `preHandler` hook, so it covers the route handler and the hooks after it. The IP is `request.ip`: set Fastify's `trustProxy` behind a proxy.
+
+## NestJS
+
+An interceptor, because Nest runs interceptors after guards, so the user your auth guard sets is there:
+
+```ts title="main.ts"
+import { OpentrailInterceptor } from "opentrail/nestjs";
+
+app.useGlobalInterceptors(
+  new OpentrailInterceptor(audit, {
+    getActor: (req) => (req.user ? { type: "user", id: req.user.id } : null),
+  }),
+);
+```
+
+It works on the Express and Fastify platforms. To use it in a module instead, provide it as `{ provide: APP_INTERCEPTOR, useFactory: () => new OpentrailInterceptor(audit, options) }`. Calls that aren't HTTP, such as microservice messages, pass through unchanged.
+
+## tRPC
+
+A middleware for your procedures. `getActor` and `getOrganizationId` get the tRPC context:
+
+```ts
+import { opentrailTrpc } from "opentrail/trpc";
+
+const audited = opentrailTrpc(audit, {
+  getActor: (ctx) => (ctx.user ? { type: "user", id: ctx.user.id } : null),
+});
+
+export const protectedProcedure = t.procedure.use(isAuthed).use(audited);
+```
+
+IP, user agent and request id come from `ctx.req` or `ctx.request`, whether it is a standard `Request` (the fetch adapter, Next.js) or a Node request (the standalone, Express and Fastify adapters). If your context keeps it elsewhere, pass `getRequest: (ctx) => ctx.httpRequest`.
+
 ## Anything else
 
-Bun, Deno, Cloudflare Workers, Express with a fetch adapter, jobs and scripts:
+Bun, Deno, Cloudflare Workers, Koa, jobs and scripts:
 
 ```ts
 import { requestContext } from "opentrail";

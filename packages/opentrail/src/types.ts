@@ -143,8 +143,12 @@ export interface OpentrailAdapter {
    * without it can't store events that have an `idempotencyKey`.
    */
   getByIdempotencyKeys?(keys: string[], opts?: { tx?: unknown }): Promise<StoredEvent[]>;
-  /** Used by the CLI to generate the table. */
-  schema?: { generate(opts: { tableName: string }): string };
+  /** Used by the CLI to generate the table, and by `opentrail migrate` when the adapter can change the database. */
+  schema?: {
+    generate(opts: { tableName: string }): string;
+    /** What the database is missing (tables, columns), as SQL, and a way to apply it. */
+    migrate?(): Promise<{ statements: string[]; notes: string[]; run(): Promise<void> }>;
+  };
   /**
    * Called once by `opentrail()` with the plugins' extra columns and tables,
    * so the adapter can read and write them.

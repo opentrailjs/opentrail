@@ -18,10 +18,11 @@ icon: Map
 - **Tamper-proof log**: signed checkpoints, `opentrail verify`, and an append-only guard for Postgres, MySQL and SQLite.
 - **Security tools and archives**: `opentrail/formats` with OCSF and CloudEvents, `opentrail/s3` to archive events and checkpoints with Object Lock, a RabbitMQ sink, and `opentrail/datadog` to send events to Datadog.
 - **Retention and legal hold**: `audit.prune()` removes old events and keeps held ones, with the guard and checkpoints still working, and `audit.export()` writes CSV or NDJSON.
+- **Reach**: a Kysely adapter for Postgres, MySQL, SQLite and SQL Server with `opentrail migrate`, and helpers for Express, Fastify, NestJS and tRPC.
 
 ## Next
 
-- Kysely and MongoDB adapters.
+- A MongoDB adapter.
 - More sinks for SIEM tools, such as Splunk.
 - A log viewer your customers can search and filter.
 - Recording actions taken by AI agents on a user's behalf.

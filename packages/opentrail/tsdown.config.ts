@@ -2,7 +2,21 @@ import { defineConfig } from "tsdown";
 
 // Optional peer libraries stay outside the bundle, so an app only installs the
 // ones it uses.
-const peers = [/^node:/, /^drizzle-orm/, /^@prisma\//, /^better-auth/, "react", /^react\//, "vitest"];
+const peers = [
+  /^node:/,
+  /^drizzle-orm/,
+  /^@prisma\//,
+  /^better-auth/,
+  "react",
+  /^react\//,
+  "vitest",
+  /^kysely/,
+  /^express/,
+  /^fastify/,
+  /^@nestjs\//,
+  /^rxjs/,
+  /^@trpc\//,
+];
 
 export default defineConfig([
   {
@@ -12,9 +26,14 @@ export default defineConfig([
       index: "src/index.ts",
       drizzle: "src/drizzle/index.ts",
       prisma: "src/prisma/index.ts",
+      kysely: "src/kysely/index.ts",
       "better-auth": "src/better-auth/index.ts",
       hono: "src/hono.ts",
       next: "src/next.ts",
+      express: "src/express.ts",
+      fastify: "src/fastify.ts",
+      nestjs: "src/nestjs.ts",
+      trpc: "src/trpc.ts",
       kafka: "src/kafka/index.ts",
       rabbitmq: "src/rabbitmq/index.ts",
       webhook: "src/webhook/index.ts",

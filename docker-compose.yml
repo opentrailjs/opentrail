@@ -1,7 +1,8 @@
-# Postgres and MySQL for the database tests and examples, Kafka and RabbitMQ for the queue tests:
+# Postgres, MySQL and SQL Server for the database tests and examples, Kafka and RabbitMQ for the queue tests:
 #   docker compose up -d
 #   OPENTRAIL_PG_URL=postgres://postgres:opentrail@localhost:5432/opentrail \
 #   OPENTRAIL_MYSQL_URL=mysql://root:opentrail@localhost:3306/opentrail \
+#   OPENTRAIL_MSSQL_URL=mssql://sa:Opentrail-Test-1@localhost:1433/opentrail \
 #   OPENTRAIL_KAFKA_BROKERS=localhost:9092 OPENTRAIL_AMQP_URL=amqp://localhost pnpm test
 # SQLite and PGlite tests need none of them; tests for a missing service are skipped.
 services:
@@ -19,6 +20,14 @@ services:
       MYSQL_DATABASE: opentrail
     ports:
       - "3306:3306"
+  mssql:
+    # SQL Server, for the Kysely adapter. On Apple silicon, turn on Rosetta in Docker Desktop.
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: Opentrail-Test-1
+    ports:
+      - "1433:1433"
   kafka:
     # One broker in KRaft mode, reachable at localhost:9092.
     image: apache/kafka:4.1.1
