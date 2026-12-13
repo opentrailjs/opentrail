@@ -47,7 +47,7 @@ Events hold names, IP addresses and user agents, which are personal data in many
 
 - The core never updates or deletes an event. Give the app's database user only `INSERT` and `SELECT` on the audit table, so a bug or an attacker in the app can't rewrite history.
 - Write events in the same transaction as the change (`{ tx }`, or `withAudit` and `opentrailExtension` inside a transaction) if every change must have its event. Outside a transaction, a failed audit write logs a warning and the change goes through.
-- A tamper-evident hash chain is planned.
+- Add the [append-only guard](/docs/tamper-proof#the-append-only-guard), so the database itself refuses edits and deletes, and turn on [checkpoints](/docs/tamper-proof), so `opentrail verify` catches any change made by someone who got past it. Keep the checkpoint secret out of the database, and a copy of the newest checkpoint hash outside it.
 
 ## IP addresses behind proxies
 

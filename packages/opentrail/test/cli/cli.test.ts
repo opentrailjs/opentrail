@@ -107,3 +107,86 @@ export const audit = {
     });
   });
 });
+
+describe("opentrail guard", () => {
+  it("writes the guard SQL, with plugin columns and the checkpoint table from --config", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const t = io(cwd);
+    expect(await run(["guard", "--provider", "pg"], t)).toBe(0);
+    const source = readFileSync(join(cwd, "audit-guard.sql"), "utf8");
+    expect(source).toContain('CREATE TRIGGER "audit_event_append_only" BEFORE UPDATE OR DELETE ON "audit_event"');
+    expect(t.stdout.join("")).toContain("migration of its own");
+
+    writeFileSync(
+      join(cwd, "audit.mjs"),
+      `export const audit = { log() {}, options: { plugins: [{ id: "r", schema: { region: { type: "string" } } }], checkpoints: { secret: "x", tableName: "proof" } } };\n`,
+    );
+    const mysql = io(cwd);
+    expect(await run(["guard", "--provider", "mysql", "--config", "audit.mjs", "-o", "-"], mysql)).toBe(0);
+    const sql = mysql.stdout.join("");
+    expect(sql).toContain("OLD.`region` <=> NEW.`region`");
+    expect(sql).toContain("CREATE TRIGGER `proof_no_delete` BEFORE DELETE ON `proof`");
+    expect(sql).toContain("log_bin_trust_function_creators");
+  });
+
+  it("explains bad input", async () => {
+    const t = io(tmpdir());
+    expect(await run(["guard"], t)).toBe(1);
+    expect(await run(["guard", "--provider", "pg", "--adapter", "prisma", "-o", "-"], t)).toBe(1);
+    expect(await run(["guard", "--provider", "pg", "--table", "bad-name", "-o", "-"], t)).toBe(1);
+    expect(t.stderr.join("")).toContain("leave out --adapter");
+  });
+});
+
+describe("opentrail checkpoint and verify", () => {
+  const src = join(__dirname, "../../src");
+  const config = `
+import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
+import { memoryAdapter } from ${JSON.stringify(join(src, "adapters/memory.ts"))};
+export const database = memoryAdapter();
+export const audit = opentrail({
+  database,
+  checkpoints: { secret: "a-checkpoint-secret-of-at-least-32-chars", delay: 0 },
+});
+`;
+
+  it("makes checkpoints, verifies them and reports a change", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const file = join(cwd, "audit.mjs");
+    writeFileSync(file, config);
+    const { audit, database } = await import(file);
+
+    const empty = io(cwd);
+    expect(await run(["verify", "--config", "audit.mjs"], empty)).toBe(0);
+    expect(empty.stdout.join("")).toContain("no checkpoints yet");
+
+    for (let i = 0; i < 3; i++) await audit.log({ action: "invoice.updated" });
+    await new Promise((r) => setTimeout(r, 5));
+    const made = io(cwd);
+    expect(await run(["checkpoint", "--config", "audit.mjs"], made)).toBe(0);
+    expect(made.stdout.join("")).toContain("Made 1 checkpoint over 3 events.");
+    const again = io(cwd);
+    expect(await run(["checkpoint", "--config", "audit.mjs"], again)).toBe(0);
+    expect(again.stdout.join("")).toContain("No new events to cover");
+
+    const ok = io(cwd);
+    expect(await run(["verify", "--config", "audit.mjs"], ok)).toBe(0);
+    expect(ok.stdout.join("")).toContain("Verified 1 checkpoint and 3 events.");
+
+    database.events[1].action = "invoice.deleted";
+    const bad = io(cwd);
+    expect(await run(["verify", "--config", "audit.mjs"], bad)).toBe(1);
+    expect(bad.stderr.join("")).toContain("Verification failed.");
+    expect(bad.stderr.join("")).toContain(database.events[1].id);
+  });
+
+  it("needs --config and the checkpoints option", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    writeFileSync(join(cwd, "plain.mjs"), "export const audit = { log() {}, options: {} };\n");
+    const t = io(cwd);
+    expect(await run(["checkpoint"], t)).toBe(1);
+    expect(await run(["verify", "--config", "plain.mjs"], t)).toBe(1);
+    expect(t.stderr.join("")).toContain("needs --config");
+    expect(t.stderr.join("")).toContain("needs checkpoints turned on");
+  });
+});

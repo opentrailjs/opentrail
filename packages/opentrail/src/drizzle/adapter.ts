@@ -118,6 +118,25 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
       const rows = await db.select().from(t).where(eq(t[def.primaryKey], key)).limit(1);
       return rows[0] ?? null;
     },
+    async readRows(name, { after, limit, order }) {
+      const { t, def } = pluginTableFor(name);
+      const key = t[def.primaryKey];
+      const newestFirst = order === "desc";
+      return db
+        .select()
+        .from(t)
+        .where(after === undefined ? undefined : newestFirst ? lt(key, after) : gt(key, after))
+        .orderBy(newestFirst ? desc(key) : asc(key))
+        .limit(limit);
+    },
+    async insertRow(name, row) {
+      const { t, def } = pluginTableFor(name);
+      const insert = db.insert(t).values(row);
+      // A no-op update keeps the stored row on MySQL; the append-only guard allows it, because nothing changes.
+      if (provider === "mysql")
+        await insert.onDuplicateKeyUpdate({ set: { [def.primaryKey]: sql`${t[def.primaryKey]}` } });
+      else await insert.onConflictDoNothing({ target: t[def.primaryKey] });
+    },
     async upsertRow(name, row) {
       const { t, def } = pluginTableFor(name);
       const { [def.primaryKey]: _key, ...rest } = row;

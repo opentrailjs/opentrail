@@ -1,4 +1,6 @@
 import { type ActionMap, isValidActionName } from "./actions";
+import type { CheckpointReport, CheckpointRunOptions, VerifyReport } from "./checkpoint";
+import { type CheckpointOptions, resolveCheckpointOptions } from "./checkpoint-config";
 import { createContextStore } from "./context";
 import { decodeCursor, encodeCursor } from "./cursor";
 import {
@@ -76,6 +78,11 @@ export interface OpentrailOptions {
   contextMaxAge?: number;
   /** How `audit.deliver()` sends events to sink plugins. */
   delivery?: DeliveryOptions;
+  /**
+   * Turns on checkpoints: `audit.checkpoint()` signs a hash of the new events,
+   * and `audit.verify()` proves nobody changed, deleted or added an event since.
+   */
+  checkpoints?: CheckpointOptions;
 }
 
 export interface WithHeadersOptions {
@@ -214,6 +221,25 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
    * ```
    */
   startDelivery(opts?: StartDeliveryOptions): DeliveryWorker;
+  /**
+   * Hashes the events written since the last checkpoint together with that
+   * checkpoint's hash, signs the result with `checkpoints.secret` and stores
+   * it. Run it from a cron job, every hour for example. Writes don't slow
+   * down: `log()` never hashes anything.
+   *
+   * ```ts
+   * export async function GET() {
+   *   await audit.checkpoint();
+   *   return new Response("ok");
+   * }
+   * ```
+   */
+  checkpoint(opts?: CheckpointRunOptions): Promise<CheckpointReport>;
+  /**
+   * Checks every checkpoint and every event it covers, and names the first
+   * event that was changed, deleted or added since. Also run by `opentrail verify`.
+   */
+  verify(): Promise<VerifyReport>;
   readonly options: O;
   /** Types only: `typeof audit.$Infer.Event`. */
   readonly $Infer: { Event: AuditEvent<ActionName<O>>; Action: ActionName<O> };
@@ -499,6 +525,22 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     ensureInit,
   });
 
+  // The options are checked now; the code that hashes and verifies loads on first use.
+  const checkpointConfig = options.checkpoints ? resolveCheckpointOptions(options.checkpoints) : undefined;
+  let checkpoints: Promise<ReturnType<typeof import("./checkpoint").createCheckpoints>> | undefined;
+  function requireCheckpoints(method: string) {
+    if (!checkpointConfig) {
+      throw new OpentrailError(
+        "CONFIG",
+        `${method} needs the checkpoints option: opentrail({ checkpoints: { secret: process.env.OPENTRAIL_CHECKPOINT_SECRET } }).`,
+      );
+    }
+    checkpoints ??= import("./checkpoint").then((m) =>
+      m.createCheckpoints({ adapter, config: checkpointConfig, ensureInit }),
+    );
+    return checkpoints;
+  }
+
   const handler = createHandler({
     basePath: normalizeBasePath(options.basePath),
     authorize: options.authorize,
@@ -575,6 +617,8 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     handler,
     deliver: (opts) => delivery.deliver(opts),
     startDelivery: (opts) => delivery.start(opts),
+    checkpoint: async (opts) => (await requireCheckpoints("checkpoint()")).checkpoint(opts),
+    verify: async () => (await requireCheckpoints("verify()")).verify(),
     options,
     $Infer: {} as Opentrail<O>["$Infer"],
   };

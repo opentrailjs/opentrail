@@ -1,0 +1,125 @@
+---
+title: Tamper-proof log
+description: Prove nobody edited the audit log, with signed checkpoints, opentrail verify and an append-only guard.
+icon: Fingerprint
+---
+
+An audit log is only worth something if nobody can quietly change it. Opentrail gives you two layers:
+
+- **The guard** stops edits: database triggers refuse every `UPDATE` and `DELETE` on the audit tables, for the app's own database user too.
+- **Checkpoints** catch edits made anyway, by someone who could turn the guard off: every so often Opentrail hashes the new events, links the result to the last checkpoint and signs it. `opentrail verify` does the work again and names the first event that changed, appeared or went missing.
+
+Neither one runs inside `log()`, so writing an event costs the same as before. See [Benchmarks](/docs/benchmarks).
+
+## Turn on checkpoints
+
+Add a secret of at least 32 characters. Keep it out of the database, in an environment variable or a secret manager:
+
+```ts title="lib/audit.ts"
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  checkpoints: { secret: process.env.OPENTRAIL_CHECKPOINT_SECRET },
+});
+```
+
+Checkpoints are stored in an `audit_checkpoint` table. Create it with the CLI, then run your migration as usual:
+
+<Run command="opentrail generate --provider pg --config lib/audit.ts" />
+
+## Make checkpoints
+
+Run `audit.checkpoint()` on a schedule, every few minutes or every hour. Each call covers the events written since the last checkpoint:
+
+```ts title="app/api/cron/checkpoint/route.ts"
+export async function GET() {
+  const { created, head } = await audit.checkpoint();
+  // created: the checkpoints made now. head: the newest checkpoint, with its hash.
+  return Response.json({ made: created.length, head: head?.hash });
+}
+```
+
+Or from a terminal or a cron job, with the CLI:
+
+<Run command="opentrail checkpoint --config lib/audit.ts" />
+
+| `checkpoints` option | Default            | Meaning                                                                 |
+| -------------------- | ------------------ | ----------------------------------------------------------------------- |
+| `secret`             |                    | Signs each checkpoint. Required. A list rotates: the first one signs, all of them verify |
+| `tableName`          | `audit_checkpoint` | The checkpoint table                                                    |
+| `maxEvents`          | `1000`             | Most events in one checkpoint, up to 10000                              |
+| `delay`              | `"1m"`             | Only events older than this are covered, so a transaction that commits a little late isn't missed |
+
+Two processes can run `checkpoint()` at the same time. Only one of them stores each checkpoint, and the other carries on from it.
+
+## Verify
+
+<Run command="opentrail verify --config lib/audit.ts" />
+
+```txt
+Verified 42 checkpoints and 41,870 events.
+Covered up to 2026-12-13T09:58:00.000Z. Newer events aren't covered yet.
+Newest: checkpoint 42, hash 3q2-7wX...
+```
+
+When something doesn't match, the command exits with 1 and says what it found:
+
+```txt
+Verification failed.
+Event 019b1b2e-... was changed after checkpoint 17 was made.
+Everything before it checked out: 16 checkpoints and 15,904 events.
+```
+
+`audit.verify()` returns the same report as an object, with `ok`, the counts, the newest checkpoint and a `problem` when there is one:
+
+| `problem.kind` | Meaning                                                               |
+| -------------- | --------------------------------------------------------------------- |
+| `changed`      | An event's values differ from when it was covered                     |
+| `added`        | An event appeared inside a range a checkpoint already covers          |
+| `deleted`      | An event a checkpoint covers is gone. `after` and `before` name its neighbours |
+| `checkpoint`   | A checkpoint is missing, was changed, or wasn't signed with your secret |
+
+### Keep a copy of the newest hash
+
+Someone who can write to the database could delete the newest checkpoints and the events after them, and the rest would still verify. To catch that, keep the newest hash somewhere else: print it after each `checkpoint()` to your logs, send it to a sink, or save it in another system. When you verify, check that the hash you kept appears in the chain.
+
+## What a checkpoint proves
+
+Each event is hashed (SHA-256) over all its columns, plugin columns included, in a fixed form, so the order of keys in JSON or a database's date format doesn't change the hash. A checkpoint stores:
+
+- the range of events it covers, by id, and how many there are;
+- a hash over the hashes of those events;
+- the first 8 bytes of each event's hash, so `verify` can name the one that changed;
+- the hash of the previous checkpoint, which links them into a chain;
+- an HMAC-SHA256 signature of all of it, made with your secret.
+
+To change an event without being caught, someone would have to rebuild every checkpoint after it, and they can't sign them without the secret. Events newer than the last checkpoint aren't covered yet, so run `checkpoint()` often enough for your needs.
+
+## The append-only guard
+
+The guard is a small SQL migration of triggers. Write it with the CLI:
+
+<Run command="opentrail guard --provider pg --config lib/audit.ts" />
+
+It writes `./audit-guard.sql`. Add it as a migration of its own, for example with `npx drizzle-kit generate --custom` or `npx prisma migrate dev --create-only`, and paste the SQL in. With `--config`, it also covers the checkpoint table, and on MySQL it knows your plugin columns.
+
+After that, every `UPDATE`, `DELETE` and, on Postgres, `TRUNCATE` on the audit tables fails with an error. New events, a repeated `idempotencyKey` and new checkpoints still go through.
+
+| Database | How it is blocked                                                                 |
+| -------- | --------------------------------------------------------------------------------- |
+| Postgres | Row triggers on `UPDATE` and `DELETE`, and a statement trigger on `TRUNCATE`      |
+| MySQL    | Triggers on `UPDATE` and `DELETE`. An update that changes nothing is let through, because that is how MySQL skips a repeated `idempotencyKey` |
+| SQLite   | Triggers on `UPDATE` and `DELETE`                                                 |
+
+On MySQL, run the migration as a user with the `TRIGGER` privilege. With binary logging on, which is the default, creating a trigger also needs `SUPER` or `log_bin_trust_function_creators = 1`. Prisma can't create a MySQL trigger through `$executeRaw`, so add the guard as a migration file.
+
+### What the guard doesn't stop
+
+A user who owns the table can drop the trigger. So:
+
+- Give the app's database user only `INSERT` and `SELECT` on the audit tables, and keep the owner for migrations.
+- Keep checkpoints on. They catch changes made by anyone who got past the guard.
+- Delete old events with retention (coming in the next step), which works with the guard and checkpoints. Until then, the guard also blocks your own cleanup jobs.
+
+## Your own adapter
+
+Checkpoints need four methods on the adapter: `readAfter`, `getRow`, `readRows` and `insertRow`. The memory, Drizzle and Prisma adapters have them. See [Adapters](/docs/adapters).

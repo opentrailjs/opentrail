@@ -74,6 +74,26 @@ export function memoryAdapter(): MemoryAdapter {
       const found = tables.get(table)?.get(key);
       return found ? structuredClone(found) : null;
     },
+    async readRows(table, { after, limit, order }) {
+      const pk = primaryKeys[table] as string;
+      const desc = order === "desc";
+      return [...(tables.get(table)?.values() ?? [])]
+        .map((row) => ({ row, key: String(row[pk]) }))
+        .filter(({ key }) => after === undefined || (desc ? key < after : key > after))
+        .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0) * (desc ? -1 : 1))
+        .slice(0, limit)
+        .map(({ row }) => structuredClone(row));
+    },
+    async insertRow(table, row) {
+      const pk = primaryKeys[table] as string;
+      let t = tables.get(table);
+      if (!t) {
+        t = new Map();
+        tables.set(table, t);
+      }
+      const key = String(row[pk]);
+      if (!t.has(key)) t.set(key, structuredClone(row));
+    },
     async upsertRow(table, row) {
       const pk = primaryKeys[table] as string;
       let t = tables.get(table);

@@ -5,6 +5,7 @@ import type {
   NormalizedQuery,
   OpentrailAdapter,
   OpentrailSchema,
+  RowReadOptions,
   StoredEvent,
 } from "./types";
 
@@ -49,6 +50,10 @@ export interface CreateAdapterConfig {
   getRow?(table: string, key: string): Promise<Record<string, unknown> | null>;
   /** Inserts or replaces one row of a plugin table. */
   upsertRow?(table: string, row: Record<string, unknown>): Promise<void>;
+  /** Rows of a plugin table in primary key order, fields named as in its `TableDef`. See `OpentrailAdapter.readRows`. */
+  readRows?(table: string, opts: RowReadOptions): Promise<Record<string, unknown>[]>;
+  /** Inserts one row of a plugin table, keeping the stored row when the key is taken. */
+  insertRow?(table: string, row: Record<string, unknown>): Promise<void>;
 }
 
 function parseJson(value: JsonObject | string | null): JsonObject | null {
@@ -171,7 +176,7 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
     },
   };
   if (config.schema) adapter.schema = config.schema;
-  const { readAfter, getRow, upsertRow, getByIdempotencyKeys } = config;
+  const { readAfter, getRow, upsertRow, readRows, insertRow, getByIdempotencyKeys } = config;
   if (getByIdempotencyKeys) {
     adapter.getByIdempotencyKeys = async (keys, opts) => {
       if (keys.length === 0) return [];
@@ -185,22 +190,40 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
       return rows.map(fromRow).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     };
   }
+  const decodeRow = (table: string, row: Record<string, unknown>) => {
+    const out: Record<string, unknown> = {};
+    for (const [name, fd] of Object.entries(tableDef(table).fields)) out[name] = decodeValue(fd, row[name], json);
+    return out;
+  };
+  const encodeRow = (table: string, row: Record<string, unknown>) => {
+    const out: Record<string, unknown> = {};
+    for (const [name, fd] of Object.entries(tableDef(table).fields)) {
+      out[name] = encodeValue(fd, row[name], json, dates);
+    }
+    return out;
+  };
   if (getRow) {
     adapter.getRow = async (table, key) => {
-      const def = tableDef(table);
+      tableDef(table);
       const row = await getRow(table, key);
-      if (!row) return null;
-      const out: Record<string, unknown> = {};
-      for (const [name, fd] of Object.entries(def.fields)) out[name] = decodeValue(fd, row[name], json);
-      return out;
+      return row ? decodeRow(table, row) : null;
     };
   }
   if (upsertRow) {
     adapter.upsertRow = async (table, row) => {
-      const def = tableDef(table);
-      const out: Record<string, unknown> = {};
-      for (const [name, fd] of Object.entries(def.fields)) out[name] = encodeValue(fd, row[name], json, dates);
-      await upsertRow(table, out);
+      await upsertRow(table, encodeRow(table, row));
+    };
+  }
+  if (readRows) {
+    adapter.readRows = async (table, opts) => {
+      tableDef(table);
+      const rows = await readRows(table, opts);
+      return rows.map((row) => decodeRow(table, row));
+    };
+  }
+  if (insertRow) {
+    adapter.insertRow = async (table, row) => {
+      await insertRow(table, encodeRow(table, row));
     };
   }
   return adapter;

@@ -1,6 +1,6 @@
 ---
 title: CLI
-description: Write the audit table for Drizzle or the model for Prisma.
+description: Write the audit table, the append-only guard, and make and verify checkpoints.
 icon: Terminal
 ---
 
@@ -35,3 +35,13 @@ npx tsx node_modules/.bin/opentrail generate --provider pg --config lib/audit.ts
 ```
 
 Run the command again after adding a plugin, then create a migration.
+
+## Other commands
+
+| Command                | What it does                                                             |
+| ---------------------- | ------------------------------------------------------------------------ |
+| `opentrail guard`      | Writes `./audit-guard.sql`, triggers that make the audit tables append-only. Takes `--provider`, `--table`, `--config`, `--output` and `--force` |
+| `opentrail checkpoint` | Makes checkpoints over the events written since the last one. Needs `--config` |
+| `opentrail verify`     | Checks every checkpoint and the events they cover. Exits with 1 when something doesn't match. Needs `--config` |
+
+All three are explained on [Tamper-proof log](/docs/tamper-proof).

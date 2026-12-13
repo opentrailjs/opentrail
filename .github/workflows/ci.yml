@@ -96,6 +96,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:packages
+      - name: Bundle size (fails over budget)
+        run: pnpm --filter @opentrail/benchmarks size
 
   databases:
     name: Database tests (Postgres, MySQL)
@@ -144,6 +146,50 @@ jobs:
         run: pnpm --filter @opentrail/example-drizzle-invoices example
       - name: Run the phase 4 example on SQLite, Postgres and MySQL
         run: pnpm --filter @opentrail/example-hono-prisma example
+
+  benchmarks:
+    name: Benchmarks (SQLite, Postgres, MySQL)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: opentrail
+          POSTGRES_DB: opentrail
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: opentrail
+          MYSQL_DATABASE: opentrail
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -popentrail"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      OPENTRAIL_PG_URL: postgres://postgres:opentrail@localhost:5432/opentrail
+      OPENTRAIL_MYSQL_URL: mysql://root:opentrail@localhost:3306/opentrail
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build --filter opentrail
+      # Prints the results to the job summary. Speed depends on the runner, so this never fails on it.
+      - name: Speed of log(), the guard, checkpoints and verify
+        run: pnpm --filter @opentrail/benchmarks bench
 
   queues:
     name: Queue tests (Kafka, RabbitMQ)

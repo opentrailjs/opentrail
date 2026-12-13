@@ -43,13 +43,13 @@ export interface ContextSigner {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-function toBase64Url(bytes: Uint8Array): string {
+export function toBase64Url(bytes: Uint8Array): string {
   let binary = "";
   for (const b of bytes) binary += String.fromCharCode(b);
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-function fromBase64Url(text: string): Uint8Array<ArrayBuffer> | undefined {
+export function fromBase64Url(text: string): Uint8Array<ArrayBuffer> | undefined {
   if (!/^[A-Za-z0-9_-]*$/.test(text)) return undefined;
   try {
     const binary = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
@@ -90,16 +90,19 @@ export function parseTraceparent(value: string | null | undefined): string | und
   return m[2];
 }
 
-/** Checks the `contextSecret` option and returns the secrets, newest first. */
-export function normalizeSecrets(secret: string | readonly string[] | undefined): string[] | undefined {
+/** Checks a secret option such as `contextSecret` and returns the secrets, newest first. */
+export function normalizeSecrets(
+  secret: string | readonly string[] | undefined,
+  name = "contextSecret",
+): string[] | undefined {
   if (secret === undefined) return undefined;
   const list = typeof secret === "string" ? [secret] : [...secret];
-  if (list.length === 0) throw new OpentrailError("CONFIG", "contextSecret is an empty list.");
+  if (list.length === 0) throw new OpentrailError("CONFIG", `${name} is an empty list.`);
   for (const s of list) {
     if (typeof s !== "string" || s.length < MIN_SECRET_LENGTH) {
       throw new OpentrailError(
         "CONFIG",
-        `contextSecret must be at least ${MIN_SECRET_LENGTH} characters. Make one with \`openssl rand -base64 32\`.`,
+        `${name} must be at least ${MIN_SECRET_LENGTH} characters. Make one with \`openssl rand -base64 32\`.`,
       );
     }
   }

@@ -3,27 +3,38 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { DEFAULT_CHECKPOINT_TABLE } from "../checkpoint-config";
 import { generateDrizzleSchema } from "../drizzle/generate";
-import type { OpentrailOptions } from "../opentrail";
+import { appendOnlyGuard } from "../guard";
+import type { Opentrail, OpentrailOptions } from "../opentrail";
 import { generatePrismaModel } from "../prisma/generate";
 import { opentrailSchema } from "../schema";
 import type { OpentrailSchema } from "../types";
 
-export const HELP = `Usage: opentrail generate --provider <pg|mysql|sqlite> [options]
+export const HELP = `Usage: opentrail <command> [options]
 
-Writes the Opentrail audit table for your database tool: a Drizzle schema file, or
-a Prisma model. Add it to your schema, then create a migration as usual.
+Commands:
+  generate     Write the audit table: a Drizzle schema file, or a Prisma model.
+               Add it to your schema, then create a migration as usual.
+  guard        Write SQL that makes the audit tables append-only: the database
+               refuses UPDATE and DELETE. Add it as a migration of its own.
+  checkpoint   Sign a checkpoint over the events written since the last one.
+               Needs --config, and the checkpoints option in it.
+  verify       Check every checkpoint and every event it covers, and name the
+               first event that was changed, deleted or added. Needs --config.
 
 Options:
-  --adapter <name>     drizzle or prisma. Default: drizzle
-  --provider <name>    pg, mysql or sqlite (also for Turso and Cloudflare D1)
-  --table <name>       Table name. Default: audit_event
+  --adapter <name>     generate: drizzle or prisma. Default: drizzle
+  --provider <name>    generate, guard: pg, mysql or sqlite (also for Turso and
+                       Cloudflare D1)
+  --table <name>       Event table name. Default: audit_event
   --model <name>       Prisma model name. Default: from the table name (AuditEvent)
-  --config <path>      The file that exports your opentrail() instance. Adds the
-                       columns and tables your plugins need (for example the
-                       delivery table for sinks).
-  --output <path>      File to write, or "-" for the terminal.
-                       Default: ./audit-schema.ts (Drizzle), ./audit-model.prisma (Prisma)
+  --config <path>      The file that exports your opentrail() instance. For
+                       generate and guard it adds the columns and tables your
+                       plugins and checkpoints need; checkpoint and verify run on it.
+  --output <path>      File to write, or "-" for the terminal. Default:
+                       ./audit-schema.ts (Drizzle), ./audit-model.prisma (Prisma),
+                       ./audit-guard.sql (guard)
   --force              Overwrite the file if it exists
   -h, --help           Show this help
 `;
@@ -49,10 +60,52 @@ export async function run(argv: string[], io: Io): Promise<number> {
     return values.help ? 0 : 1;
   }
   const [command] = positionals;
-  if (command !== "generate") {
-    io.err(`Unknown command "${command}".\n\n${HELP}`);
+  switch (command) {
+    case "generate":
+      return generate(values, io);
+    case "guard":
+      return guard(values, io);
+    case "checkpoint":
+      return checkpoint(values, io);
+    case "verify":
+      return verify(values, io);
+    default:
+      io.err(`Unknown command "${command}".\n\n${HELP}`);
+      return 1;
+  }
+}
+
+type Values = ReturnType<typeof parse>["values"];
+
+function readProvider(values: Values, io: Io): "pg" | "mysql" | "sqlite" | undefined {
+  const provider = values.provider;
+  if (provider !== "pg" && provider !== "mysql" && provider !== "sqlite") {
+    io.err(`Pass --provider pg, mysql or sqlite.\n\n${HELP}`);
+    return undefined;
+  }
+  return provider;
+}
+
+const errorText = (error: unknown) => `${(error as Error).message.replace(/^\[opentrail\] /, "")}\n`;
+
+/** Writes `source` to `--output`, or to the terminal with `--output -`. Returns the file written, or `null`. */
+async function writeOutput(source: string, values: Values, fallback: string, io: Io): Promise<string | null | 1> {
+  const output = values.output ?? fallback;
+  if (output === "-") {
+    io.out(source);
+    return null;
+  }
+  const file = resolve(io.cwd, output);
+  if (existsSync(file) && !values.force) {
+    io.err(`${relative(io.cwd, file)} already exists. Pass --force to overwrite it.\n`);
     return 1;
   }
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, source);
+  return relative(io.cwd, file);
+}
+
+async function generate(values: Values, io: Io): Promise<number> {
   const adapter = values.adapter ?? "drizzle";
   if (adapter !== "drizzle" && adapter !== "prisma") {
     io.err(`Adapter "${adapter}" isn't supported. Use --adapter drizzle or --adapter prisma.\n`);
@@ -62,17 +115,14 @@ export async function run(argv: string[], io: Io): Promise<number> {
     io.err("--model only applies to --adapter prisma.\n");
     return 1;
   }
-  const provider = values.provider;
-  if (provider !== "pg" && provider !== "mysql" && provider !== "sqlite") {
-    io.err(`Pass --provider pg, mysql or sqlite.\n\n${HELP}`);
-    return 1;
-  }
+  const provider = readProvider(values, io);
+  if (!provider) return 1;
   let schema: OpentrailSchema | undefined;
   if (values.config !== undefined) {
     try {
-      schema = await loadSchema(resolve(io.cwd, values.config));
+      schema = opentrailSchema((await loadInstance(resolve(io.cwd, values.config))).options);
     } catch (error) {
-      io.err(`${(error as Error).message.replace(/^\[opentrail\] /, "")}\n`);
+      io.err(errorText(error));
       return 1;
     }
   }
@@ -84,30 +134,138 @@ export async function run(argv: string[], io: Io): Promise<number> {
         ? generatePrismaModel({ provider, tableName, modelName: values.model, schema })
         : generateDrizzleSchema({ provider, tableName, schema });
   } catch (error) {
-    io.err(`${(error as Error).message.replace(/^\[opentrail\] /, "")}\n`);
+    io.err(errorText(error));
     return 1;
   }
-  const output = values.output ?? (adapter === "prisma" ? "./audit-model.prisma" : "./audit-schema.ts");
-  if (output === "-") {
-    io.out(source);
-    return 0;
-  }
-  const file = resolve(io.cwd, output);
-  if (existsSync(file) && !values.force) {
-    io.err(`${relative(io.cwd, file)} already exists. Pass --force to overwrite it.\n`);
-    return 1;
-  }
-  await mkdir(dirname(file), { recursive: true });
-  await writeFile(file, source);
+  const written = await writeOutput(
+    source,
+    values,
+    adapter === "prisma" ? "./audit-model.prisma" : "./audit-schema.ts",
+    io,
+  );
+  if (written === 1) return 1;
+  if (written === null) return 0;
   const next =
     adapter === "prisma"
       ? "copy the model into your schema.prisma (or keep the file beside it if your schema is a folder) and run `npx prisma migrate dev` to create the migration."
       : "add it to your Drizzle schema and run `npx drizzle-kit generate` to create the migration.";
-  io.out(`Wrote ${relative(io.cwd, file)}.\nNext: ${next}\n`);
+  io.out(`Wrote ${written}.\nNext: ${next}\n`);
   return 0;
 }
 
-function isInstance(value: unknown): value is { options: OpentrailOptions } {
+async function guard(values: Values, io: Io): Promise<number> {
+  if (values.adapter !== undefined || values.model !== undefined) {
+    io.err("guard writes plain SQL: leave out --adapter and --model.\n");
+    return 1;
+  }
+  const provider = readProvider(values, io);
+  if (!provider) return 1;
+  let options: OpentrailOptions | undefined;
+  if (values.config !== undefined) {
+    try {
+      options = (await loadInstance(resolve(io.cwd, values.config))).options;
+    } catch (error) {
+      io.err(errorText(error));
+      return 1;
+    }
+  }
+  let source: string;
+  try {
+    source = appendOnlyGuard({
+      provider,
+      tableName: values.table ?? "audit_event",
+      schema: options ? opentrailSchema(options) : undefined,
+      checkpointTable: options?.checkpoints ? (options.checkpoints.tableName ?? DEFAULT_CHECKPOINT_TABLE) : undefined,
+    });
+  } catch (error) {
+    io.err(errorText(error));
+    return 1;
+  }
+  const written = await writeOutput(source, values, "./audit-guard.sql", io);
+  if (written === 1) return 1;
+  if (written === null) return 0;
+  io.out(
+    `Wrote ${written}.\nNext: add it as a migration of its own, for example with \`npx drizzle-kit generate --custom\` or \`npx prisma migrate dev --create-only\`, and paste the SQL in.\n`,
+  );
+  return 0;
+}
+
+async function requireInstance(values: Values, io: Io, command: string): Promise<Opentrail | undefined> {
+  if (values.config === undefined) {
+    io.err(`${command} needs --config: the file that exports your opentrail() instance.\n`);
+    return undefined;
+  }
+  try {
+    const audit = await loadInstance(resolve(io.cwd, values.config));
+    if (!audit.options.checkpoints) {
+      io.err(
+        `${command} needs checkpoints turned on: opentrail({ checkpoints: { secret: process.env.OPENTRAIL_CHECKPOINT_SECRET } }).\n`,
+      );
+      return undefined;
+    }
+    return audit;
+  } catch (error) {
+    io.err(errorText(error));
+    return undefined;
+  }
+}
+
+async function checkpoint(values: Values, io: Io): Promise<number> {
+  const audit = await requireInstance(values, io, "checkpoint");
+  if (!audit) return 1;
+  try {
+    const { created, head } = await audit.checkpoint();
+    if (created.length === 0) {
+      io.out(
+        head
+          ? `No new events to cover. Checkpoint ${head.seq} is the newest.\n`
+          : "No events to cover yet. Events are covered once they are older than checkpoints.delay (1 minute by default).\n",
+      );
+      return 0;
+    }
+    const events = created.reduce((n, c) => n + c.count, 0);
+    const last = created[created.length - 1] as NonNullable<typeof head>;
+    io.out(
+      `Made ${created.length === 1 ? "1 checkpoint" : `${created.length} checkpoints`} over ${events} ${events === 1 ? "event" : "events"}.\n` +
+        `Newest: checkpoint ${last.seq}, hash ${last.hash}\n`,
+    );
+    return 0;
+  } catch (error) {
+    io.err(errorText(error));
+    return 1;
+  }
+}
+
+async function verify(values: Values, io: Io): Promise<number> {
+  const audit = await requireInstance(values, io, "verify");
+  if (!audit) return 1;
+  try {
+    const report = await audit.verify();
+    if (!report.ok) {
+      io.err(`Verification failed.\n${report.problem?.message ?? ""}\n`);
+      if (report.checkpoints > 0) {
+        io.err(`Everything before it checked out: ${report.checkpoints} checkpoints and ${report.events} events.\n`);
+      }
+      return 1;
+    }
+    if (!report.head) {
+      io.out("There are no checkpoints yet. Run `opentrail checkpoint` first.\n");
+      return 0;
+    }
+    io.out(
+      `Verified ${report.checkpoints} ${report.checkpoints === 1 ? "checkpoint" : "checkpoints"} and ${report.events} ${report.events === 1 ? "event" : "events"}.\n` +
+        `Covered up to ${report.coveredUntil?.toISOString()}. Newer events aren't covered yet.\n` +
+        `Newest: checkpoint ${report.head.seq}, hash ${report.head.hash}\n` +
+        "Compare that with a copy kept outside the database to also catch checkpoints deleted from the end.\n",
+    );
+    return 0;
+  } catch (error) {
+    io.err(errorText(error));
+    return 1;
+  }
+}
+
+function isInstance(value: unknown): value is Opentrail {
   return (
     typeof value === "object" &&
     value !== null &&
@@ -116,15 +274,15 @@ function isInstance(value: unknown): value is { options: OpentrailOptions } {
   );
 }
 
-/** Imports the app's file and reads the plugins' columns and tables from its opentrail() instance. */
-async function loadSchema(file: string): Promise<OpentrailSchema> {
+/** Imports the app's file and returns its opentrail() instance. */
+async function loadInstance(file: string): Promise<Opentrail> {
   if (!existsSync(file)) throw new Error(`Couldn't find the config file ${file}.`);
   let mod: Record<string, unknown>;
   try {
     mod = (await import(pathToFileURL(file).href)) as Record<string, unknown>;
   } catch (error) {
     const hint = /\.[cm]?tsx?$/.test(file)
-      ? "\nFor a TypeScript file, try: npx tsx node_modules/.bin/opentrail generate ..."
+      ? "\nFor a TypeScript file, try: npx tsx node_modules/.bin/opentrail <command> ..."
       : "";
     throw new Error(`Couldn't load ${file}: ${(error as Error).message}${hint}`);
   }
@@ -133,7 +291,7 @@ async function loadSchema(file: string): Promise<OpentrailSchema> {
   if (!found) {
     throw new Error(`${file} doesn't export an opentrail() instance. Export it as \`audit\` or as the default export.`);
   }
-  return opentrailSchema(found.options);
+  return found;
 }
 
 function parse(argv: string[]) {

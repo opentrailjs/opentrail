@@ -14,6 +14,8 @@ export interface TestDatabase {
   createTables(tables: Record<string, unknown>): Promise<void>;
   /** Removes every row from the given tables. */
   truncate(tables: Any[]): Promise<void>;
+  /** Runs one raw SQL statement. */
+  exec(statement: string): Promise<unknown>;
   close(): Promise<void>;
 }
 
@@ -140,6 +142,7 @@ export async function openDatabase(target: Target): Promise<TestDatabase> {
     async truncate(tables) {
       for (const t of tables) await db.delete(t);
     },
+    exec,
     close,
   };
 }

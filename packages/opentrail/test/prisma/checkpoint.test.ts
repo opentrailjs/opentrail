@@ -1,0 +1,114 @@
+import { afterAll, describe, expect, it } from "vitest";
+import { appendOnlyGuard } from "../../src/guard";
+import { definePlugin, opentrail, opentrailSchema } from "../../src/index";
+import { prismaAdapter } from "../../src/prisma/index";
+import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
+import { PROOF_SCHEMA } from "./setup/prepare-schema";
+
+const open: TestDatabase[] = [];
+afterAll(async () => {
+  for (const d of open) await d.close();
+});
+
+const SECRET = "a-checkpoint-secret-of-at-least-32-chars";
+const TABLE = "proof_event";
+const CHECKPOINTS = "proof_checkpoint";
+
+const region = definePlugin({
+  id: "region",
+  schema: { region: { type: "string" }, reviewedAt: { type: "date" } },
+  hooks: { before: (event) => ({ ...event, fields: { region: "eu-west", ...event.fields } }) },
+});
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+it("the test schema matches opentrailSchema()", () => {
+  expect(opentrailSchema({ plugins: [region], checkpoints: { tableName: CHECKPOINTS } })).toEqual(PROOF_SCHEMA);
+});
+
+for (const target of testDatabases) {
+  let tdb: TestDatabase | undefined;
+  const setup = async (guard: boolean) => {
+    if (!tdb) {
+      tdb = await openDatabase(target);
+      open.push(tdb);
+    }
+    await tdb.recreateProofTables();
+    if (guard) {
+      const guardSql = appendOnlyGuard({
+        provider: target.provider,
+        tableName: TABLE,
+        schema: PROOF_SCHEMA,
+        checkpointTable: CHECKPOINTS,
+      });
+      for (const statement of guardSql.split("--> statement-breakpoint")) await tdb.migrate(statement);
+    }
+    const prisma = tdb.prisma;
+    const make = () =>
+      opentrail({
+        database: prismaAdapter(prisma, { tableName: TABLE }),
+        plugins: [region],
+        checkpoints: { secret: SECRET, tableName: CHECKPOINTS, delay: 0, maxEvents: 3 },
+      });
+    return { prisma, audit: make(), make };
+  };
+
+  const logSome = async (audit: Awaited<ReturnType<typeof setup>>["audit"], n: number) => {
+    for (let i = 0; i < n; i++) {
+      await audit.log({
+        action: "invoice.updated",
+        target: { type: "invoice", id: `inv_${i}` },
+        changes: { amount: { before: i, after: i + 1 } },
+        metadata: { note: "ünïcode ✓", nested: { b: [1, 2], a: null } },
+        fields: i === 0 ? { reviewedAt: new Date("2026-12-01T10:00:00.123Z") } : {},
+      });
+    }
+    await sleep(5);
+  };
+
+  describe(`checkpoints with Prisma on ${target.name}`, () => {
+    it("writes a checkpoint chain that verifies after reading back", async () => {
+      const { audit, prisma } = await setup(false);
+      await logSome(audit, 7);
+      expect((await audit.checkpoint()).created.map((c) => c.count)).toEqual([3, 3, 1]);
+      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 3, events: 7 });
+      expect((await audit.checkpoint()).created).toEqual([]);
+      expect(await prisma.proofCheckpoint.count()).toBe(3);
+    });
+
+    it("names an event changed in the database", async () => {
+      const { audit, prisma } = await setup(false);
+      await logSome(audit, 4);
+      await audit.checkpoint();
+      const row = await prisma.proofEvent.findFirst({ orderBy: { id: "desc" } });
+      await prisma.proofEvent.update({ where: { id: row.id }, data: { region: "us-east" } });
+      expect((await audit.verify()).problem).toMatchObject({ kind: "changed", eventId: row.id });
+    });
+
+    it("makes one chain from two runs at once", async () => {
+      const { audit, make } = await setup(false);
+      await logSome(audit, 6);
+      await Promise.all([audit.checkpoint(), make().checkpoint()]);
+      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 6 });
+    });
+  });
+
+  describe(`append-only guard with Prisma on ${target.name}`, () => {
+    it("blocks updates and deletes but not writes, repeats or checkpoints", async () => {
+      const { audit, prisma } = await setup(true);
+      await logSome(audit, 4);
+      const first = await audit.log({ action: "invoice.paid", idempotencyKey: "pay-1" });
+      const again = await audit.log({ action: "invoice.paid", idempotencyKey: "pay-1" });
+      expect(again?.id).toBe(first?.id);
+      await sleep(5);
+      expect((await audit.checkpoint()).created).toHaveLength(2);
+      expect(await audit.verify()).toMatchObject({ ok: true, events: 5 });
+
+      await expect(prisma.proofEvent.updateMany({ data: { action: "invoice.deleted" } })).rejects.toThrow();
+      await expect(prisma.proofEvent.deleteMany()).rejects.toThrow();
+      await expect(prisma.proofCheckpoint.updateMany({ data: { count: 9 } })).rejects.toThrow();
+      await expect(prisma.proofCheckpoint.deleteMany()).rejects.toThrow();
+      expect(await audit.verify()).toMatchObject({ ok: true, events: 5 });
+    });
+  });
+}

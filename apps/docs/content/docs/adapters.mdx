@@ -30,7 +30,7 @@ runAdapterTests(() => myAdapter(db), { reset: () => db.exec("delete from audit_e
 
 `opentrail/test-utils` needs `vitest` in your dev dependencies.
 
-## Plugin columns and delivery
+## Plugin columns, delivery and checkpoints
 
 Plugins can add columns to the event table and tables of their own. `createAdapter` passes them to `configure(schema)` once, and stores the plugin columns of each event next to the others. For [sinks](/docs/delivery), an adapter also needs three more methods:
 
@@ -39,5 +39,12 @@ Plugins can add columns to the event table and tables of their own. `createAdapt
 | `readAfter({ after, limit })` | Rows with an id above `after`, oldest first                 |
 | `getRow(table, key)`       | One row of a plugin table, by primary key                      |
 | `upsertRow(table, row)`    | Inserts or replaces one row of a plugin table                  |
+
+[Checkpoints](/docs/tamper-proof) need `readAfter` and `getRow` too, and two more:
+
+| Method                                   | What it does                                                   |
+| ---------------------------------------- | -------------------------------------------------------------- |
+| `readRows(table, { after, limit, order })` | Rows of a plugin table in primary key order, `"asc"` or `"desc"`, after the key `after` |
+| `insertRow(table, row)`                  | Inserts one row of a plugin table, and does nothing if its key is taken |
 
 Kysely and MongoDB adapters are on the [roadmap](/docs/roadmap).

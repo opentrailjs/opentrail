@@ -15,12 +15,12 @@ icon: Map
 - **CLI**: `opentrail generate` for Drizzle and Prisma, with plugin columns and tables.
 - **Traces**: a `trace_id` column, `audit.query({ traceId })`, the feed grouping one trace, and an `idempotencyKey` that logs a repeated job once.
 - **Delivery**: sinks that send events after they commit, with retries and catch-up: `opentrail/webhook` and a Kafka sink.
+- **Tamper-proof log**: signed checkpoints, `opentrail verify`, and an append-only guard for Postgres, MySQL and SQLite.
 
 ## Next
 
 - Kysely and MongoDB adapters.
 - More sinks for SIEM tools, and a RabbitMQ sink.
-- A tamper-evident hash chain, so a changed or deleted row can be detected.
 - Retention and export.
 - A log viewer your customers can search and filter.
 - Recording actions taken by AI agents on a user's behalf.

@@ -156,6 +156,25 @@ export interface OpentrailAdapter {
   getRow?(table: string, key: string): Promise<Record<string, unknown> | null>;
   /** Inserts a row into a plugin table, or replaces the row with the same primary key. */
   upsertRow?(table: string, row: Record<string, unknown>): Promise<void>;
+  /**
+   * Rows of a plugin table in primary key order, ascending or with `order:
+   * "desc"` descending. `after` is the key to start past, in that order. Used by checkpoints.
+   */
+  readRows?(table: string, opts: RowReadOptions): Promise<Record<string, unknown>[]>;
+  /**
+   * Inserts a row into a plugin table. When a row with the same primary key is
+   * already stored, it is kept as it is, without an error. Used by checkpoints.
+   */
+  insertRow?(table: string, row: Record<string, unknown>): Promise<void>;
+}
+
+/** Which rows of a plugin table `readRows` returns. */
+export interface RowReadOptions {
+  /** Start past this primary key, in the order asked for. */
+  after?: string;
+  limit: number;
+  /** By primary key. Default `"asc"`. */
+  order?: "asc" | "desc";
 }
 
 /** What `withContext` holds for the length of a request or job. */

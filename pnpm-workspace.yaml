@@ -2,6 +2,7 @@ packages:
   - packages/*
   - examples/*
   - apps/*
+  - benchmarks
 
 onlyBuiltDependencies:
   - "@confluentinc/kafka-javascript"

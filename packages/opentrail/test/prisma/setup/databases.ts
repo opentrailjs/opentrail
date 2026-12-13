@@ -23,6 +23,8 @@ export const MODELS = [
   "outboxEvent",
   "outboxDelivery",
 ] as const;
+/** The checkpoint tests' tables. Left out of MODELS: their guard blocks deleteMany, so they are recreated instead. */
+const PROOF_TABLES = ["proof_event", "proof_checkpoint"];
 const TABLES = [
   "invoices",
   "products",
@@ -33,6 +35,7 @@ const TABLES = [
   "team_audit",
   "outbox_event",
   "outbox_delivery",
+  ...PROOF_TABLES,
 ];
 
 export interface TestDatabase {
@@ -42,6 +45,13 @@ export interface TestDatabase {
   prisma: Any;
   /** Removes every row from every test table. */
   truncate(): Promise<void>;
+  /**
+   * Runs SQL a migration would run. MySQL can't create a trigger through a
+   * prepared statement, which is all Prisma's raw queries use, so it goes through mysql2 there.
+   */
+  migrate(statement: string): Promise<void>;
+  /** Drops and recreates the checkpoint tests' tables, which the guard keeps from being emptied. */
+  recreateProofTables(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -164,6 +174,26 @@ export async function openDatabase(target: Target): Promise<TestDatabase> {
     prisma,
     async truncate() {
       for (const model of MODELS) await prisma[model].deleteMany();
+    },
+    async migrate(statement) {
+      if (target.provider !== "mysql") {
+        await prisma.$executeRawUnsafe(statement);
+        return;
+      }
+      const mysql = await import("mysql2/promise");
+      const own = new URL(MYSQL_URL as string);
+      own.pathname = `/${OWN_DATABASE}`;
+      const connection = await mysql.createConnection({ uri: own.toString(), allowPublicKeyRetrieval: true });
+      try {
+        await connection.query(statement);
+      } finally {
+        await connection.end();
+      }
+    },
+    async recreateProofTables() {
+      for (const table of PROOF_TABLES) await prisma.$executeRawUnsafe(`DROP TABLE IF EXISTS ${q}${table}${q}`);
+      const ours = statements(target.provider).filter((s) => PROOF_TABLES.some((t) => s.includes(`${q}${t}${q}`)));
+      for (const statement of ours) await prisma.$executeRawUnsafe(statement);
     },
     close: () => prisma.$disconnect(),
   };

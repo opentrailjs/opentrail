@@ -1,6 +1,8 @@
 export { type ActionDefinition, type ActionMap, defineActions, isValidActionName } from "./actions";
 export { type AdapterOptions, type AdapterRow, type CreateAdapterConfig, createAdapter } from "./adapter";
 export { type MemoryAdapter, memoryAdapter } from "./adapters/memory";
+export type { Checkpoint, CheckpointReport, CheckpointRunOptions, VerifyProblem, VerifyReport } from "./checkpoint";
+export { type CheckpointOptions, checkpointTable, DEFAULT_CHECKPOINT_TABLE } from "./checkpoint-config";
 export { mergeContext } from "./context";
 export { decodeCursor, encodeCursor } from "./cursor";
 export type {
@@ -72,6 +74,7 @@ export type {
   OpentrailSchema,
   Outcome,
   RequestContext,
+  RowReadOptions,
   StoredEvent,
   TableDef,
   Target,

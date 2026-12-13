@@ -167,6 +167,32 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       const { d, def } = pluginTable(table);
       return ((await d.findUnique({ where: { [def.primaryKey]: key } })) as Record<string, unknown> | null) ?? null;
     },
+    async readRows(table, { after, limit, order }) {
+      const { d, def } = pluginTable(table);
+      const dir = order === "desc" ? "desc" : "asc";
+      const where = after === undefined ? {} : { [def.primaryKey]: dir === "desc" ? { lt: after } : { gt: after } };
+      return (await d.findMany({ where, orderBy: { [def.primaryKey]: dir }, take: limit })) as Record<
+        string,
+        unknown
+      >[];
+    },
+    async insertRow(table, row) {
+      const { d, def } = pluginTable(table);
+      const data: Record<string, unknown> = { ...row };
+      for (const [field, f] of Object.entries(def.fields)) {
+        if (f.type === "json" && (data[field] === null || data[field] === undefined)) delete data[field];
+      }
+      const provider = readProvider(prisma);
+      if (provider === "pg" || provider === "mysql") {
+        await d.createMany({ data: [data], skipDuplicates: true });
+        return;
+      }
+      try {
+        await d.create({ data });
+      } catch (error) {
+        if (!isUniqueViolation(error)) throw error;
+      }
+    },
     async upsertRow(table, row) {
       const { d, def } = pluginTable(table);
       const data: Record<string, unknown> = { ...row };
