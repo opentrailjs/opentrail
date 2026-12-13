@@ -2,8 +2,41 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as kit from "drizzle-kit/api";
 import { describe, expect, it } from "vitest";
+import { pluginTable } from "../../src/drizzle/fields";
 import { generateDrizzleSchema } from "../../src/drizzle/generate";
 import { auditTable, type DrizzleProvider } from "../../src/drizzle/schema";
+import { definePlugin } from "../../src/plugin";
+import { opentrailSchema } from "../../src/schema";
+
+/** Every field type, a required one and an index, plus a sink so the delivery table is added. */
+const schema = opentrailSchema({
+  plugins: [
+    definePlugin({
+      id: "everything",
+      schema: {
+        region: { type: "string", required: true, index: true },
+        score: { type: "number" },
+        flagged: { type: "boolean" },
+        reviewedAt: { type: "date" },
+        extra: { type: "json" },
+      },
+      tables: {
+        audit_checkpoint: {
+          primaryKey: "id",
+          fields: {
+            id: { type: "string", required: true },
+            hash: { type: "string", required: true, index: true },
+            count: { type: "number", required: true },
+            sealed: { type: "boolean" },
+            createdAt: { type: "date", required: true },
+            proof: { type: "json" },
+          },
+        },
+      },
+      sink: { send: async () => {} },
+    }),
+  ],
+});
 
 async function snapshot(provider: DrizzleProvider, tables: Record<string, unknown>) {
   const json =
@@ -26,6 +59,29 @@ describe("generateDrizzleSchema", () => {
       const generated = await import(file);
       expect(await snapshot(provider, { auditLog: generated.auditLog })).toEqual(
         await snapshot(provider, { auditLog: auditTable(provider, "audit_log") }),
+      );
+    });
+  }
+
+  for (const provider of ["pg", "mysql", "sqlite"] as const) {
+    it(`matches the adapter's ${provider} tables with plugin columns and tables`, async () => {
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, `${provider}-plugins.ts`);
+      writeFileSync(file, generateDrizzleSchema({ provider, schema }));
+      const generated = await import(file);
+      expect(Object.keys(generated)).toEqual(["auditEvent", "auditCheckpoint", "auditDelivery"]);
+      expect(
+        await snapshot(provider, {
+          auditEvent: generated.auditEvent,
+          auditCheckpoint: generated.auditCheckpoint,
+          auditDelivery: generated.auditDelivery,
+        }),
+      ).toEqual(
+        await snapshot(provider, {
+          auditEvent: auditTable(provider, "audit_event", schema.fields),
+          auditCheckpoint: pluginTable(provider, "audit_checkpoint", schema.tables.audit_checkpoint as never),
+          auditDelivery: pluginTable(provider, "audit_delivery", schema.tables.audit_delivery as never),
+        }),
       );
     });
   }

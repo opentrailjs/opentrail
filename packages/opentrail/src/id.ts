@@ -60,3 +60,9 @@ export function isEventId(value: string): boolean {
 export function idTimestamp(id: string): number {
   return Number.parseInt(id.replace(/-/g, "").slice(0, 12), 16);
 }
+
+/** The lowest possible UUIDv7 for a millisecond. Every event made at or after `ms` sorts above it. */
+export function minIdAt(ms: number): string {
+  const hex = Math.max(0, Math.floor(ms)).toString(16).padStart(12, "0").slice(-12);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-7000-8000-000000000000`;
+}

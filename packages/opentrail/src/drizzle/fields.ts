@@ -1,0 +1,97 @@
+import {
+  datetime,
+  double,
+  boolean as mysqlBoolean,
+  index as mysqlIndex,
+  json as mysqlJson,
+  mysqlTable,
+  varchar,
+} from "drizzle-orm/mysql-core";
+import {
+  doublePrecision,
+  jsonb,
+  boolean as pgBoolean,
+  index as pgIndex,
+  pgTable,
+  text as pgText,
+  timestamp,
+} from "drizzle-orm/pg-core";
+import { integer, real, index as sqliteIndex, sqliteTable, text as sqliteText } from "drizzle-orm/sqlite-core";
+import { columnName, type FieldDef, type TableDef } from "../index";
+import type { DrizzleProvider } from "./schema";
+
+// biome-ignore lint/suspicious/noExplicitAny: column builders differ per dialect.
+type AnyColumn = any;
+
+/** A Drizzle column for a plugin field, with the same types the generated schema uses. */
+export function fieldColumn(provider: DrizzleProvider, name: string, def: FieldDef, primaryKey = false): AnyColumn {
+  const col = columnName(name);
+  let c: AnyColumn;
+  if (provider === "pg") {
+    c =
+      def.type === "string"
+        ? pgText(col)
+        : def.type === "number"
+          ? doublePrecision(col)
+          : def.type === "boolean"
+            ? pgBoolean(col)
+            : def.type === "date"
+              ? timestamp(col, { withTimezone: true, precision: 3, mode: "date" })
+              : jsonb(col);
+  } else if (provider === "mysql") {
+    c =
+      def.type === "string"
+        ? varchar(col, { length: 255 })
+        : def.type === "number"
+          ? double(col)
+          : def.type === "boolean"
+            ? mysqlBoolean(col)
+            : def.type === "date"
+              ? datetime(col, { mode: "date", fsp: 3 })
+              : mysqlJson(col);
+  } else {
+    c =
+      def.type === "string"
+        ? sqliteText(col)
+        : def.type === "number"
+          ? real(col)
+          : def.type === "boolean"
+            ? integer(col, { mode: "boolean" })
+            : def.type === "date"
+              ? integer(col, { mode: "timestamp_ms" })
+              : sqliteText(col, { mode: "json" });
+  }
+  if (primaryKey) return c.primaryKey();
+  return def.required ? c.notNull() : c;
+}
+
+export function fieldColumns(provider: DrizzleProvider, fields: Record<string, FieldDef>): Record<string, AnyColumn> {
+  return Object.fromEntries(Object.entries(fields).map(([name, def]) => [name, fieldColumn(provider, name, def)]));
+}
+
+/** Indexes for the fields marked `index`, named `<table>_<column>_idx`. */
+export function fieldIndexes(
+  provider: DrizzleProvider,
+  table: string,
+  fields: Record<string, FieldDef>,
+  t: Record<string, AnyColumn>,
+): AnyColumn[] {
+  const index = provider === "pg" ? pgIndex : provider === "mysql" ? mysqlIndex : sqliteIndex;
+  return Object.entries(fields)
+    .filter(([, def]) => def.index)
+    .map(([name]) => index(`${table}_${columnName(name)}_idx`).on(t[name]));
+}
+
+/** A Drizzle table for a plugin table. */
+export function pluginTable(provider: DrizzleProvider, name: string, def: TableDef): AnyColumn {
+  const columns = Object.fromEntries(
+    Object.entries(def.fields).map(([field, fd]) => [
+      field,
+      fieldColumn(provider, field, fd, field === def.primaryKey),
+    ]),
+  );
+  const make = provider === "pg" ? pgTable : provider === "mysql" ? mysqlTable : sqliteTable;
+  return (make as AnyColumn)(name, columns, (t: Record<string, AnyColumn>) =>
+    fieldIndexes(provider, name, def.fields, t),
+  );
+}

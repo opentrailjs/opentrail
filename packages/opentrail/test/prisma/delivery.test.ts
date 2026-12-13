@@ -1,0 +1,105 @@
+import { afterAll, describe, expect, it } from "vitest";
+import { definePlugin, opentrail, opentrailSchema } from "../../src/index";
+import { prismaAdapter } from "../../src/prisma/index";
+import type { AuditEvent } from "../../src/types";
+import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
+import { OUTBOX_SCHEMA } from "./setup/prepare-schema";
+
+const open: TestDatabase[] = [];
+afterAll(async () => {
+  for (const d of open) await d.close();
+});
+
+const region = definePlugin({
+  id: "region",
+  schema: { region: { type: "string", required: true, index: true }, reviewedAt: { type: "date" } },
+  hooks: { before: (event) => ({ ...event, fields: { region: "eu-west", ...event.fields } }) },
+});
+
+function sinkPlugin() {
+  const received: AuditEvent[] = [];
+  const state = { fail: false };
+  const plugin = definePlugin({
+    id: "webhook-test",
+    sink: {
+      batchSize: 4,
+      retry: { base: 0 },
+      async send(events) {
+        if (state.fail) throw new Error("down");
+        received.push(...events);
+      },
+    },
+  });
+  return { plugin, received, state };
+}
+
+it("the test schema matches what the plugins ask for", () => {
+  expect(
+    opentrailSchema({ plugins: [region, sinkPlugin().plugin], delivery: { tableName: "outbox_delivery" } }),
+  ).toEqual(OUTBOX_SCHEMA);
+});
+
+for (const target of testDatabases) {
+  let tdb: TestDatabase | undefined;
+  const setup = async () => {
+    if (!tdb) {
+      tdb = await openDatabase(target);
+      open.push(tdb);
+    }
+    await tdb.truncate();
+    const sink = sinkPlugin();
+    const audit = opentrail({
+      database: prismaAdapter(tdb.prisma, { tableName: "outbox_event" }),
+      plugins: [region, sink.plugin],
+      delivery: { tableName: "outbox_delivery" },
+      logger: { warn: () => {} },
+    });
+    return { prisma: tdb.prisma, audit, ...sink };
+  };
+
+  describe(`delivery with Prisma on ${target.name}`, () => {
+    it("stores plugin columns and reads them back", async () => {
+      const { audit } = await setup();
+      const reviewedAt = new Date("2026-12-01T10:00:00.123Z");
+      const logged = await audit.log({ action: "invoice.updated", fields: { reviewedAt } });
+      expect((await audit.get(logged?.id as string))?.fields).toEqual({ region: "eu-west", reviewedAt });
+    });
+
+    it("sends every event once, keeps the mark, and catches up after a failure", async () => {
+      const { audit, received, state, prisma } = await setup();
+      for (let i = 0; i < 6; i++)
+        await audit.log({ action: "invoice.updated", target: { type: "invoice", id: `${i}` } });
+      expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 6, caughtUp: true });
+      expect(received.map((e) => e.target?.id)).toEqual(["0", "1", "2", "3", "4", "5"]);
+
+      const mark = await prisma.outboxDelivery.findUnique({ where: { sinkId: "webhook-test" } });
+      expect(mark).toMatchObject({ position: received[5]?.id, attempts: 0 });
+
+      state.fail = true;
+      await audit.log({ action: "invoice.paid" });
+      expect((await audit.deliver()).sinks[0]?.error).toBeInstanceOf(Error);
+      expect(await prisma.outboxDelivery.findUnique({ where: { sinkId: "webhook-test" } })).toMatchObject({
+        attempts: 1,
+        lastError: "down",
+      });
+
+      state.fail = false;
+      expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 1, caughtUp: true });
+      expect(received).toHaveLength(7);
+      expect((await audit.deliver()).sinks[0]?.sent).toBe(0);
+    });
+
+    it("never sends an event whose transaction rolled back", async () => {
+      const { audit, received, prisma } = await setup();
+      await prisma
+        .$transaction(async (tx: unknown) => {
+          await audit.log({ action: "invoice.deleted" }, { tx });
+          throw new Error("roll back");
+        })
+        .catch(() => {});
+      await audit.log({ action: "invoice.created" });
+      await audit.deliver();
+      expect(received.map((e) => e.action)).toEqual(["invoice.created"]);
+    });
+  });
+}

@@ -1,6 +1,14 @@
-import { and, desc, eq, gte, inArray, lt, lte, type SQL } from "drizzle-orm";
-import { type AdapterOptions, createAdapter, idTimestamp, type OpentrailAdapter, OpentrailError } from "../index";
+import { and, asc, desc, eq, gt, gte, inArray, lt, lte, type SQL } from "drizzle-orm";
+import {
+  type AdapterOptions,
+  createAdapter,
+  idTimestamp,
+  type OpentrailAdapter,
+  OpentrailError,
+  type OpentrailSchema,
+} from "../index";
 import { type AnyDrizzle, detectProvider } from "./dialect";
+import { pluginTable } from "./fields";
 import { generateDrizzleSchema } from "./generate";
 import { auditTable, type DrizzleProvider } from "./schema";
 
@@ -26,7 +34,20 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
     throw new OpentrailError("CONFIG", `Invalid table name "${tableName}". Use letters, digits and underscores.`);
   }
   // One shape for all three tables: they share column keys, only the column types differ.
-  const table = auditTable(provider, tableName) as ReturnType<typeof auditTable> & Record<string, AnyDrizzle>;
+  type Table = ReturnType<typeof auditTable> & Record<string, AnyDrizzle>;
+  let table = auditTable(provider, tableName) as Table;
+  let schema: OpentrailSchema = { fields: {}, tables: {} };
+  const pluginTables = new Map<string, AnyDrizzle>();
+  const pluginTableFor = (name: string) => {
+    const def = schema.tables[name];
+    if (!def) throw new OpentrailError("CONFIG", `No plugin table named "${name}".`);
+    let t = pluginTables.get(name);
+    if (!t) {
+      t = pluginTable(provider, name, def);
+      pluginTables.set(name, t);
+    }
+    return { t, def };
+  };
 
   return createAdapter({
     id: "drizzle",
@@ -60,8 +81,39 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
       const rows = await db.select().from(table).where(eq(table.id, id)).limit(1);
       return rows[0] ?? null;
     },
+    configure(next) {
+      schema = next;
+      table = auditTable(provider, tableName, next.fields) as Table;
+      pluginTables.clear();
+    },
+    async readAfter({ after, limit }) {
+      const where: SQL[] = [];
+      if (after !== undefined) {
+        // The time bound lets the database start from the time indexes as well as the primary key.
+        where.push(gte(table.occurredAt, new Date(idTimestamp(after))));
+        where.push(gt(table.id, after));
+      }
+      return db
+        .select()
+        .from(table)
+        .where(where.length > 0 ? and(...where) : undefined)
+        .orderBy(asc(table.id))
+        .limit(limit);
+    },
+    async getRow(name, key) {
+      const { t, def } = pluginTableFor(name);
+      const rows = await db.select().from(t).where(eq(t[def.primaryKey], key)).limit(1);
+      return rows[0] ?? null;
+    },
+    async upsertRow(name, row) {
+      const { t, def } = pluginTableFor(name);
+      const { [def.primaryKey]: _key, ...rest } = row;
+      const insert = db.insert(t).values(row);
+      if (provider === "mysql") await insert.onDuplicateKeyUpdate({ set: rest });
+      else await insert.onConflictDoUpdate({ target: t[def.primaryKey], set: rest });
+    },
     schema: {
-      generate: ({ tableName: name }) => generateDrizzleSchema({ provider, tableName: name }),
+      generate: ({ tableName: name }) => generateDrizzleSchema({ provider, tableName: name, schema }),
     },
   });
 }

@@ -55,8 +55,9 @@ Everything ships in `opentrail`. Import what you use; the ORMs, Better Auth and 
 | `opentrail/better-auth` | `opentrailAudit({ audit })` for sign-ins, password changes and team changes, `betterAuthContext(auth)`, and `ownActivity(auth)` for a personal feed                        |
 | `opentrail/next`        | `withOpentrail` for route handlers                                                                                                                                         |
 | `opentrail/hono`        | `opentrailHono` middleware                                                                                                                                                 |
-| `opentrail/kafka`       | `kafkaSource` and `kafkaProducer`, which carry the actor and trace through Kafka with KafkaJS or Confluent's client                                                        |
+| `opentrail/kafka`       | `kafkaSource` and `kafkaProducer`, which carry the actor and trace through Kafka with KafkaJS or Confluent's client, and `kafkaSink`                                       |
 | `opentrail/rabbitmq`    | `rabbitSource` and `rabbitPublisher`, which do the same for RabbitMQ with amqplib, and ack or nack each message                                                            |
+| `opentrail/webhook`     | `webhookSink`, which sends every event to a URL after it commits, signed, with retries, and `verifyWebhook` for the receiver                                               |
 | `opentrail/react`       | `createOpentrailClient`, `ActivityFeed`, `ActivityItem`, `ChangeList` and the headless `useActivity` hook, plus a shadcn/ui version to copy into your app                  |
 | `opentrail/test-utils`  | `runAdapterTests()`, the shared suite every adapter must pass                                                                                                              |
 

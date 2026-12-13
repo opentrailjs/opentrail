@@ -1,6 +1,15 @@
 import { type ActionMap, isValidActionName } from "./actions";
 import { createContextStore } from "./context";
 import { decodeCursor, encodeCursor } from "./cursor";
+import {
+  createDelivery,
+  type DeliverOptions,
+  type DeliveryOptions,
+  type DeliveryReport,
+  type DeliveryWorker,
+  type StartDeliveryOptions,
+} from "./delivery";
+import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
 import { type Authorize, createHandler, normalizeBasePath } from "./handler";
 import { generateId, isEventId } from "./id";
@@ -16,6 +25,7 @@ import {
 } from "./propagation";
 import { createRedactor, type RedactOptions } from "./redact";
 import { truncateIp } from "./request";
+import { checkFieldValues, DEFAULT_DELIVERY_TABLE, opentrailSchema } from "./schema";
 import { fromStoredEvent, toStoredEvent } from "./stored";
 import type {
   Actor,
@@ -23,6 +33,7 @@ import type {
   AuditEvent,
   Changes,
   EventContext,
+  FieldValue,
   NormalizedQuery,
   OpentrailAdapter,
   Outcome,
@@ -63,6 +74,8 @@ export interface OpentrailOptions {
   contextSecret?: string | readonly string[];
   /** How long a context header stays valid, in seconds. Default 7 days. */
   contextMaxAge?: number;
+  /** How `audit.deliver()` sends events to sink plugins. */
+  delivery?: DeliveryOptions;
 }
 
 export interface WithHeadersOptions {
@@ -92,6 +105,8 @@ export type LogInput<O, A extends string> = {
   context?: EventContext;
   organizationId?: string;
   metadata?: Record<string, unknown>;
+  /** Values for the extra columns that plugins add with `schema`. */
+  fields?: Record<string, FieldValue>;
 } & TargetFor<O, A>;
 
 type AnyLogInput<O> =
@@ -160,6 +175,32 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
    * Every request passes `authorize` first; without it, every request gets 403.
    */
   handler(request: Request): Promise<Response>;
+  /**
+   * Sends the next events to every sink plugin and moves each sink's mark.
+   * Reads events from the table, so only committed events go out, and a sink
+   * that was down catches up. Delivery is at least once: receivers should
+   * drop event ids they have already seen. A failing sink is reported, not
+   * thrown, and tried again later.
+   *
+   * ```ts
+   * // A cron route on serverless
+   * export async function GET() {
+   *   await audit.deliver();
+   *   return new Response("ok");
+   * }
+   * ```
+   */
+  deliver(opts?: DeliverOptions): Promise<DeliveryReport>;
+  /**
+   * Runs `deliver()` again and again in a long-running worker, waiting
+   * `every` between runs. Call `stop()` to end it.
+   *
+   * ```ts
+   * const worker = audit.startDelivery({ every: "5s" });
+   * process.on("SIGTERM", () => worker.stop());
+   * ```
+   */
+  startDelivery(opts?: StartDeliveryOptions): DeliveryWorker;
   readonly options: O;
   /** Types only: `typeof audit.$Infer.Event`. */
   readonly $Infer: { Event: AuditEvent<ActionName<O>>; Action: ActionName<O> };
@@ -239,6 +280,8 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   }
 
   const pluginCtx: OpentrailContext = { options, adapter, context: () => store.get(), logger };
+  const schema = opentrailSchema(options);
+  adapter.configure?.(schema);
 
   let initPromise: Promise<void> | undefined;
   function ensureInit(): Promise<void> {
@@ -281,6 +324,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     const organizationId = input.organizationId ?? ctx?.organizationId;
     if (organizationId !== undefined) event.organizationId = organizationId;
     if (input.metadata) event.metadata = input.metadata;
+    if (input.fields) event.fields = { ...input.fields };
     return event;
   }
 
@@ -300,6 +344,8 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     if (event.changes) event.changes = await redactor.redactChanges(event.changes, table);
     if (event.metadata) event.metadata = await redactor.redactValue(event.metadata, table);
     validate(event, options);
+    const fieldError = checkFieldValues(event.fields, schema.fields);
+    if (fieldError) throw new OpentrailError("VALIDATION", fieldError);
     return toStoredEvent(event);
   }
 
@@ -373,6 +419,15 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     if (q.cursor !== undefined) out.cursor = decodeCursor(q.cursor);
     return out;
   }
+
+  const delivery = createDelivery({
+    adapter,
+    plugins,
+    tableName: options.delivery?.tableName ?? DEFAULT_DELIVERY_TABLE,
+    window: parseDuration(options.delivery?.window ?? "30s", "delivery.window"),
+    logger,
+    ensureInit,
+  });
 
   const handler = createHandler({
     basePath: normalizeBasePath(options.basePath),
@@ -448,6 +503,8 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       return await store.run(restored, fn);
     },
     handler,
+    deliver: (opts) => delivery.deliver(opts),
+    startDelivery: (opts) => delivery.start(opts),
     options,
     $Infer: {} as Opentrail<O>["$Infer"],
   };

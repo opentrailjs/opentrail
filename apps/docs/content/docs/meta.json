@@ -15,6 +15,7 @@
     "queues",
     "kafka",
     "rabbitmq",
+    "delivery",
     "---Activity feed---",
     "feed",
     "react",

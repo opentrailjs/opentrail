@@ -3,6 +3,15 @@ export { type AdapterOptions, type AdapterRow, type CreateAdapterConfig, createA
 export { type MemoryAdapter, memoryAdapter } from "./adapters/memory";
 export { mergeContext } from "./context";
 export { decodeCursor, encodeCursor } from "./cursor";
+export type {
+  DeliverOptions,
+  DeliveryOptions,
+  DeliveryReport,
+  DeliveryWorker,
+  SinkReport,
+  StartDeliveryOptions,
+} from "./delivery";
+export { parseDuration } from "./duration";
 export { OpentrailError, type OpentrailErrorCode } from "./errors";
 export type {
   AccessScope,
@@ -15,7 +24,7 @@ export type {
   ScopedQuery,
   WireEvent,
 } from "./handler";
-export { generateId, idTimestamp, isEventId } from "./id";
+export { generateId, idTimestamp, isEventId, minIdAt } from "./id";
 export {
   type ActionName,
   type LogInput,
@@ -27,7 +36,14 @@ export {
   type WithHeadersOptions,
   type WriteOptions,
 } from "./opentrail";
-export { definePlugin, type Logger, type OpentrailContext, type OpentrailPlugin } from "./plugin";
+export {
+  type Duration,
+  definePlugin,
+  type Logger,
+  type OpentrailContext,
+  type OpentrailPlugin,
+  type OpentrailSink,
+} from "./plugin";
 export {
   CONTEXT_HEADER,
   generateTraceId,
@@ -37,6 +53,7 @@ export {
 } from "./propagation";
 export { createRedactor, DEFAULT_REDACT_KEYS, REDACTED, type RedactKey, type RedactOptions } from "./redact";
 export { headersContext, requestContext, truncateIp } from "./request";
+export { camelName, columnName, DEFAULT_DELIVERY_TABLE, deliveryTable, opentrailSchema } from "./schema";
 export { fromStoredEvent, toStoredEvent } from "./stored";
 export type {
   Actor,
@@ -47,12 +64,15 @@ export type {
   ContextHeaderStatus,
   EventContext,
   FieldDef,
+  FieldValue,
   JsonObject,
   JsonValue,
   NormalizedQuery,
   OpentrailAdapter,
+  OpentrailSchema,
   Outcome,
   RequestContext,
   StoredEvent,
+  TableDef,
   Target,
 } from "./types";

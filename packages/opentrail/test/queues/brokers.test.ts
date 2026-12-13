@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
-import { kafkaProducer, kafkaSource } from "../../src/kafka";
+import { EVENT_ID_HEADER, kafkaProducer, kafkaSink, kafkaSource } from "../../src/kafka";
 import { opentrail } from "../../src/opentrail";
 import { CONTEXT_HEADER } from "../../src/propagation";
 import { rabbitPublisher, rabbitSource } from "../../src/rabbitmq";
@@ -153,6 +153,79 @@ describe.skipIf(!KAFKA_BROKERS)("Kafka", () => {
     });
 
     await expectEvents(audit, `kafka:${topic}`);
+  });
+
+  /** Logs three events, delivers them with kafkaSink, and reads them back from the topic. */
+  async function sinkRoundTrip(
+    producer: Parameters<typeof kafkaSink>[0]["producer"],
+    topic: string,
+    consume: (onMessage: (value: string, id: string | undefined) => void) => Promise<void>,
+  ) {
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [kafkaSink({ producer, topic, batchSize: 2 })],
+      logger: { warn: () => {} },
+    });
+    for (const id of ["inv_1", "inv_2", "inv_3"]) {
+      await audit.log({ action: "invoice.paid", organizationId: "org_1", target: { type: "invoice", id } });
+    }
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 3, caughtUp: true });
+    // A second run sends nothing more.
+    expect((await audit.deliver()).sinks[0]?.sent).toBe(0);
+    const seen: { value: string; id: string | undefined }[] = [];
+    await consume((value, id) => seen.push({ value, id }));
+    await waitFor(async () => seen.length >= 3, "three sink messages");
+    const events = seen.map((m) => JSON.parse(m.value) as { id: string; target: { id: string } });
+    expect(events.map((e) => e.target.id)).toEqual(["inv_1", "inv_2", "inv_3"]);
+    expect(seen.map((m) => m.id)).toEqual(events.map((e) => e.id));
+  }
+
+  it("KafkaJS: kafkaSink delivers committed events to a topic", async () => {
+    const { Kafka, logLevel } = await import("kafkajs");
+    const kafka = new Kafka({ clientId: "opentrail-test", brokers, logLevel: logLevel.NOTHING });
+    const topic = `opentrail-sink-kafkajs-${randomUUID()}`;
+    const admin = kafka.admin();
+    await admin.connect();
+    cleanups.push(() => admin.disconnect());
+    await admin.createTopics({ topics: [{ topic, numPartitions: 1 }], waitForLeaders: true });
+    const producer = kafka.producer();
+    await producer.connect();
+    cleanups.push(() => producer.disconnect());
+    await sinkRoundTrip(producer, topic, async (onMessage) => {
+      const consumer = kafka.consumer({ groupId: `opentrail-${randomUUID()}` });
+      await consumer.connect();
+      cleanups.push(() => consumer.disconnect());
+      await consumer.subscribe({ topic, fromBeginning: true });
+      await consumer.run({
+        eachMessage: async ({ message }) => {
+          onMessage(String(message.value), message.headers?.[EVENT_ID_HEADER]?.toString());
+        },
+      });
+    });
+  });
+
+  it("Confluent's client: kafkaSink delivers committed events to a topic", async () => {
+    const { KafkaJS } = await import("@confluentinc/kafka-javascript");
+    const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers, logLevel: KafkaJS.logLevel.NOTHING } });
+    const topic = `opentrail-sink-confluent-${randomUUID()}`;
+    const admin = kafka.admin();
+    await admin.connect();
+    cleanups.push(() => admin.disconnect());
+    await admin.createTopics({ topics: [{ topic, numPartitions: 1 }] });
+    const producer = kafka.producer();
+    await producer.connect();
+    cleanups.push(() => producer.disconnect());
+    await sinkRoundTrip(producer, topic, async (onMessage) => {
+      const consumer = kafka.consumer({ kafkaJS: { groupId: `opentrail-${randomUUID()}`, fromBeginning: true } });
+      await consumer.connect();
+      cleanups.push(() => consumer.disconnect());
+      await consumer.subscribe({ topic });
+      await consumer.run({
+        eachMessage: async ({ message }) => {
+          onMessage(String(message.value), message.headers?.[EVENT_ID_HEADER]?.toString());
+        },
+      });
+    });
   });
 });
 

@@ -1,11 +1,23 @@
-import type { JsonObject, NormalizedQuery, OpentrailAdapter, StoredEvent } from "./types";
+import type {
+  FieldDef,
+  FieldValue,
+  JsonObject,
+  NormalizedQuery,
+  OpentrailAdapter,
+  OpentrailSchema,
+  StoredEvent,
+} from "./types";
 
-/** A stored event as a database may hand it back: JSON as text, dates as text or numbers. */
-export type AdapterRow = Omit<StoredEvent, "occurredAt" | "changes" | "context" | "metadata"> & {
+/**
+ * A stored event as a database may hand it back: JSON as text, dates as text
+ * or numbers. Plugin columns (`schema`) sit beside the others, by field name.
+ */
+export type AdapterRow = Omit<StoredEvent, "occurredAt" | "changes" | "context" | "metadata" | "fields"> & {
   occurredAt: Date | string | number;
   changes: JsonObject | string | null;
   context: JsonObject | string | null;
   metadata: JsonObject | string | null;
+  [field: string]: unknown;
 };
 
 export interface AdapterOptions {
@@ -26,6 +38,14 @@ export interface CreateAdapterConfig {
   query(q: NormalizedQuery, opts: { tableName: string }): Promise<AdapterRow[]>;
   get(id: string, opts: { tableName: string }): Promise<AdapterRow | null>;
   schema?: OpentrailAdapter["schema"];
+  /** Gets the plugins' columns and tables once, before any read or write. */
+  configure?(schema: OpentrailSchema): void;
+  /** Rows with an id above `after` (every row when it is left out), oldest first (by `id`, ascending). */
+  readAfter?(opts: { after?: string; limit: number }, ctx: { tableName: string }): Promise<AdapterRow[]>;
+  /** One row of a plugin table by primary key, with fields named as in its `TableDef`. */
+  getRow?(table: string, key: string): Promise<Record<string, unknown> | null>;
+  /** Inserts or replaces one row of a plugin table. */
+  upsertRow?(table: string, row: Record<string, unknown>): Promise<void>;
 }
 
 function parseJson(value: JsonObject | string | null): JsonObject | null {
@@ -37,6 +57,31 @@ function parseDate(value: Date | string | number): Date {
   return value instanceof Date ? value : new Date(value);
 }
 
+/** A plugin value on its way into a database without JSON or date types. */
+function encodeValue(def: FieldDef, value: unknown, json: boolean, dates: boolean): unknown {
+  if (value === null || value === undefined) return null;
+  if (def.type === "json" && !json) return JSON.stringify(value);
+  if (def.type === "date" && !dates && value instanceof Date) return value.toISOString();
+  return value;
+}
+
+/** A plugin value as the database handed it back. */
+function decodeValue(def: FieldDef, value: unknown, json: boolean): FieldValue {
+  if (value === null || value === undefined) return null;
+  switch (def.type) {
+    case "json":
+      return (!json && typeof value === "string" ? JSON.parse(value) : value) as FieldValue;
+    case "date":
+      return parseDate(value as Date | string | number);
+    case "number":
+      return Number(value);
+    case "boolean":
+      return typeof value === "boolean" ? value : Boolean(Number(value));
+    default:
+      return String(value);
+  }
+}
+
 /**
  * Builds an adapter from three small functions. It adds the shared behaviour:
  * table name, JSON and date handling for databases without those types, and
@@ -46,16 +91,40 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
   const tableName = config.tableName ?? "audit_event";
   const json = config.supportsJSON ?? true;
   const dates = config.supportsDates ?? true;
+  let schema: OpentrailSchema = { fields: {}, tables: {} };
+  const fieldEntries = () => Object.entries(schema.fields);
 
-  const toRow = (e: StoredEvent): AdapterRow => ({
-    ...e,
-    occurredAt: dates ? e.occurredAt : e.occurredAt.toISOString(),
-    changes: json || e.changes === null ? e.changes : JSON.stringify(e.changes),
-    context: json || e.context === null ? e.context : JSON.stringify(e.context),
-    metadata: json || e.metadata === null ? e.metadata : JSON.stringify(e.metadata),
-  });
+  const toRow = (e: StoredEvent): AdapterRow => {
+    const { fields, ...rest } = e;
+    const row: AdapterRow = {
+      ...rest,
+      occurredAt: dates ? e.occurredAt : e.occurredAt.toISOString(),
+      changes: json || e.changes === null ? e.changes : JSON.stringify(e.changes),
+      context: json || e.context === null ? e.context : JSON.stringify(e.context),
+      metadata: json || e.metadata === null ? e.metadata : JSON.stringify(e.metadata),
+    };
+    for (const [name, def] of fieldEntries()) row[name] = encodeValue(def, fields?.[name], json, dates);
+    return row;
+  };
 
-  const fromRow = (r: AdapterRow): StoredEvent => ({
+  const fromRow = (r: AdapterRow): StoredEvent => {
+    const event = baseFromRow(r);
+    const entries = fieldEntries();
+    if (entries.length > 0) {
+      const fields: Record<string, FieldValue> = {};
+      for (const [name, def] of entries) fields[name] = decodeValue(def, r[name], json);
+      event.fields = fields;
+    }
+    return event;
+  };
+
+  const tableDef = (table: string) => {
+    const def = schema.tables[table];
+    if (!def) throw new Error(`[opentrail] No plugin table named "${table}".`);
+    return def;
+  };
+
+  const baseFromRow = (r: AdapterRow): StoredEvent => ({
     id: String(r.id),
     occurredAt: parseDate(r.occurredAt),
     action: r.action,
@@ -91,7 +160,36 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
       const row = await config.get(id, { tableName });
       return row ? fromRow(row) : null;
     },
+    configure(next) {
+      schema = next;
+      config.configure?.(next);
+    },
   };
   if (config.schema) adapter.schema = config.schema;
+  const { readAfter, getRow, upsertRow } = config;
+  if (readAfter) {
+    adapter.readAfter = async (opts) => {
+      const rows = await readAfter(opts, { tableName });
+      return rows.map(fromRow).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    };
+  }
+  if (getRow) {
+    adapter.getRow = async (table, key) => {
+      const def = tableDef(table);
+      const row = await getRow(table, key);
+      if (!row) return null;
+      const out: Record<string, unknown> = {};
+      for (const [name, fd] of Object.entries(def.fields)) out[name] = decodeValue(fd, row[name], json);
+      return out;
+    };
+  }
+  if (upsertRow) {
+    adapter.upsertRow = async (table, row) => {
+      const def = tableDef(table);
+      const out: Record<string, unknown> = {};
+      for (const [name, fd] of Object.entries(def.fields)) out[name] = encodeValue(fd, row[name], json, dates);
+      await upsertRow(table, out);
+    };
+  }
   return adapter;
 }

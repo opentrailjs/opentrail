@@ -66,4 +66,44 @@ describe("opentrail generate", () => {
     expect(t.stderr.join("")).toContain("Pass --provider");
     expect(await run(["--help"], io(tmpdir()))).toBe(0);
   });
+  describe("--config", () => {
+    const config = `
+export const audit = {
+  log() {},
+  options: {
+    plugins: [
+      { id: "region", schema: { region: { type: "string", required: true, index: true } } },
+      { id: "webhook", sink: { send: async () => {} } },
+    ],
+  },
+};
+`;
+
+    it("adds the plugins' columns and the delivery table, for Drizzle and Prisma", async () => {
+      const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+      writeFileSync(join(cwd, "audit.mjs"), config);
+      const drizzle = io(cwd);
+      expect(await run(["generate", "--provider", "pg", "--config", "audit.mjs", "-o", "-"], drizzle)).toBe(0);
+      const source = drizzle.stdout.join("");
+      expect(source).toContain('region: text("region").notNull()');
+      expect(source).toContain("export const auditDelivery = pgTable(");
+      const prisma = io(cwd);
+      expect(
+        await run(["generate", "--adapter", "prisma", "--provider", "pg", "--config", "audit.mjs", "-o", "-"], prisma),
+      ).toBe(0);
+      expect(prisma.stdout.join("")).toContain("model AuditDelivery {");
+      expect(prisma.stdout.join("")).toContain('@@index([region], map: "audit_event_region_idx")');
+    });
+
+    it("explains a missing file or a file with no instance", async () => {
+      const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+      writeFileSync(join(cwd, "empty.mjs"), "export const nothing = 1;\n");
+      const missing = io(cwd);
+      expect(await run(["generate", "--provider", "pg", "--config", "nope.mjs", "-o", "-"], missing)).toBe(1);
+      expect(missing.stderr.join("")).toContain("Couldn't find the config file");
+      const empty = io(cwd);
+      expect(await run(["generate", "--provider", "pg", "--config", "empty.mjs", "-o", "-"], empty)).toBe(1);
+      expect(empty.stderr.join("")).toContain("doesn't export an opentrail() instance");
+    });
+  });
 });

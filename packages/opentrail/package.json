@@ -125,6 +125,16 @@
         "default": "./dist/rabbitmq.cjs"
       }
     },
+    "./webhook": {
+      "import": {
+        "types": "./dist/webhook.d.ts",
+        "default": "./dist/webhook.js"
+      },
+      "require": {
+        "types": "./dist/webhook.d.cts",
+        "default": "./dist/webhook.cjs"
+      }
+    },
     "./test-utils": {
       "import": {
         "types": "./dist/test-utils.d.ts",

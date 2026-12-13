@@ -1,9 +1,13 @@
 import { existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { generateDrizzleSchema } from "../drizzle/generate";
+import type { OpentrailOptions } from "../opentrail";
 import { generatePrismaModel } from "../prisma/generate";
+import { opentrailSchema } from "../schema";
+import type { OpentrailSchema } from "../types";
 
 export const HELP = `Usage: opentrail generate --provider <pg|mysql|sqlite> [options]
 
@@ -15,6 +19,9 @@ Options:
   --provider <name>    pg, mysql or sqlite (also for Turso and Cloudflare D1)
   --table <name>       Table name. Default: audit_event
   --model <name>       Prisma model name. Default: from the table name (AuditEvent)
+  --config <path>      The file that exports your opentrail() instance. Adds the
+                       columns and tables your plugins need (for example the
+                       delivery table for sinks).
   --output <path>      File to write, or "-" for the terminal.
                        Default: ./audit-schema.ts (Drizzle), ./audit-model.prisma (Prisma)
   --force              Overwrite the file if it exists
@@ -60,13 +67,22 @@ export async function run(argv: string[], io: Io): Promise<number> {
     io.err(`Pass --provider pg, mysql or sqlite.\n\n${HELP}`);
     return 1;
   }
+  let schema: OpentrailSchema | undefined;
+  if (values.config !== undefined) {
+    try {
+      schema = await loadSchema(resolve(io.cwd, values.config));
+    } catch (error) {
+      io.err(`${(error as Error).message.replace(/^\[opentrail\] /, "")}\n`);
+      return 1;
+    }
+  }
   let source: string;
   try {
     const tableName = values.table ?? "audit_event";
     source =
       adapter === "prisma"
-        ? generatePrismaModel({ provider, tableName, modelName: values.model })
-        : generateDrizzleSchema({ provider, tableName });
+        ? generatePrismaModel({ provider, tableName, modelName: values.model, schema })
+        : generateDrizzleSchema({ provider, tableName, schema });
   } catch (error) {
     io.err(`${(error as Error).message.replace(/^\[opentrail\] /, "")}\n`);
     return 1;
@@ -91,6 +107,35 @@ export async function run(argv: string[], io: Io): Promise<number> {
   return 0;
 }
 
+function isInstance(value: unknown): value is { options: OpentrailOptions } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { log?: unknown }).log === "function" &&
+    typeof (value as { options?: unknown }).options === "object"
+  );
+}
+
+/** Imports the app's file and reads the plugins' columns and tables from its opentrail() instance. */
+async function loadSchema(file: string): Promise<OpentrailSchema> {
+  if (!existsSync(file)) throw new Error(`Couldn't find the config file ${file}.`);
+  let mod: Record<string, unknown>;
+  try {
+    mod = (await import(pathToFileURL(file).href)) as Record<string, unknown>;
+  } catch (error) {
+    const hint = /\.[cm]?tsx?$/.test(file)
+      ? "\nFor a TypeScript file, try: npx tsx node_modules/.bin/opentrail generate ..."
+      : "";
+    throw new Error(`Couldn't load ${file}: ${(error as Error).message}${hint}`);
+  }
+  const candidates = [mod.audit, mod.default, ...Object.values(mod)];
+  const found = candidates.find(isInstance);
+  if (!found) {
+    throw new Error(`${file} doesn't export an opentrail() instance. Export it as \`audit\` or as the default export.`);
+  }
+  return opentrailSchema(found.options);
+}
+
 function parse(argv: string[]) {
   return parseArgs({
     args: argv,
@@ -100,6 +145,7 @@ function parse(argv: string[]) {
       provider: { type: "string" },
       table: { type: "string" },
       model: { type: "string" },
+      config: { type: "string" },
       output: { type: "string", short: "o" },
       force: { type: "boolean" },
       help: { type: "boolean", short: "h" },

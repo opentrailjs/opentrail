@@ -1,0 +1,358 @@
+import { describe, expect, it, vi } from "vitest";
+import { memoryAdapter } from "../../src/adapters/memory";
+import { OpentrailError } from "../../src/errors";
+import { generateId, minIdAt } from "../../src/id";
+import { opentrail } from "../../src/opentrail";
+import { definePlugin, type OpentrailSink } from "../../src/plugin";
+import { deliveryTable, opentrailSchema } from "../../src/schema";
+import { toStoredEvent } from "../../src/stored";
+import type { AuditEvent, StoredEvent } from "../../src/types";
+
+/** An event id made at `ms`, which generateId can't do for a time in the past. */
+function idAt(ms: number): string {
+  return `${minIdAt(ms).slice(0, -12)}${Math.floor(Math.random() * 2 ** 40)
+    .toString(16)
+    .padStart(12, "0")}`;
+}
+
+/** A sink that keeps what it gets, and can be made to fail. */
+function recorder(id = "recorder", options: Partial<OpentrailSink> = {}) {
+  const received: AuditEvent[][] = [];
+  const state = { fail: false };
+  const plugin = definePlugin({
+    id,
+    sink: {
+      batchSize: 3,
+      retry: { base: 0, max: 0 },
+      ...options,
+      async send(events) {
+        if (state.fail) throw new Error("receiver is down");
+        received.push(events);
+      },
+    },
+  });
+  const ids = () => received.flat().map((e) => e.id);
+  return { plugin, received, state, ids };
+}
+
+function setup(...plugins: ReturnType<typeof recorder>["plugin"][]) {
+  const database = memoryAdapter();
+  const logger = { warn: vi.fn() };
+  const audit = opentrail({ database, plugins, logger, delivery: { window: "30s" } });
+  const log = (n: number) =>
+    Promise.all(
+      Array.from({ length: n }, (_, i) =>
+        audit.log({ action: "invoice.updated", target: { type: "invoice", id: `inv_${i}` } }),
+      ),
+    );
+  return { audit, database, logger, log };
+}
+
+describe("audit.deliver()", () => {
+  it("sends every event once, oldest first, in batches", async () => {
+    const r = recorder();
+    const { audit, database, log } = setup(r.plugin);
+    await log(7);
+    const report = await audit.deliver();
+    expect(report.sinks).toEqual([{ id: "recorder", sent: 7, caughtUp: true }]);
+    expect(r.received.map((b) => b.length)).toEqual([3, 3, 1]);
+    const sorted = database.events.map((e) => e.id).sort();
+    expect(r.ids()).toEqual(sorted);
+
+    // Nothing new: nothing is sent again, even though the window is read again.
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 0, caughtUp: true });
+    await log(2);
+    expect((await audit.deliver()).sinks[0]?.sent).toBe(2);
+    expect(new Set(r.ids()).size).toBe(9);
+    expect(r.ids()).toHaveLength(9);
+  });
+
+  it("sends whole events, as log() returned them", async () => {
+    const r = recorder();
+    const { audit } = setup(r.plugin);
+    const logged = await audit.withContext({ actor: { type: "user", id: "user_1", name: "Abebe" } }, () =>
+      audit.log({
+        action: "invoice.updated",
+        target: { type: "invoice", id: "inv_1" },
+        changes: { price: { before: 100, after: 120 } },
+        metadata: { password: "secret" },
+      }),
+    );
+    await audit.deliver();
+    expect(r.received[0]?.[0]).toEqual(logged);
+    expect(r.received[0]?.[0]?.metadata).toEqual({ password: "[REDACTED]" });
+  });
+
+  it("keeps a mark per sink in the delivery table", async () => {
+    const r = recorder();
+    const { audit, database, log } = setup(r.plugin);
+    await log(2);
+    await audit.deliver();
+    const mark = database.tables.get("audit_delivery")?.get("recorder");
+    expect(mark).toMatchObject({ sinkId: "recorder", attempts: 0, nextAttemptAt: null, lastError: null });
+    expect(mark?.position).toBe(r.ids()[1]);
+    expect(mark?.recent).toEqual(r.ids());
+  });
+
+  it("keeps events while a sink is down and catches up when it is back", async () => {
+    const r = recorder();
+    const { audit, log, logger } = setup(r.plugin);
+    await log(2);
+    await audit.deliver();
+    r.state.fail = true;
+    await log(5);
+    const failed = await audit.deliver();
+    expect(failed.sinks[0]).toMatchObject({ id: "recorder", sent: 0, caughtUp: false });
+    expect(failed.sinks[0]?.error).toBeInstanceOf(Error);
+    expect(failed.sinks[0]?.retryAt).toBeInstanceOf(Date);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('Sink "recorder" failed'), expect.any(Error));
+    await audit.deliver(); // still down
+
+    r.state.fail = false;
+    const back = await audit.deliver();
+    expect(back.sinks[0]).toMatchObject({ sent: 5, caughtUp: true });
+    expect(r.ids()).toHaveLength(7);
+    expect(new Set(r.ids()).size).toBe(7);
+  });
+
+  it("waits between tries, doubling up to the maximum", async () => {
+    const r = recorder("slow", { retry: { base: "1s", max: "4s" } });
+    const { audit, database, log } = setup(r.plugin);
+    r.state.fail = true;
+    await log(1);
+    const waits: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      const before = Date.now();
+      const report = await audit.deliver({ force: true });
+      waits.push(Math.round(((report.sinks[0]?.retryAt?.getTime() ?? 0) - before) / 1000));
+    }
+    expect(waits).toEqual([1, 2, 4, 4]);
+    expect(database.tables.get("audit_delivery")?.get("slow")).toMatchObject({
+      attempts: 4,
+      lastError: "receiver is down",
+    });
+
+    // Before the retry time, deliver() leaves the sink alone and says when it will try.
+    r.state.fail = false;
+    const waiting = await audit.deliver();
+    expect(waiting.sinks[0]).toMatchObject({ sent: 0, caughtUp: false });
+    expect(waiting.sinks[0]?.retryAt).toBeInstanceOf(Date);
+    expect(r.ids()).toHaveLength(0);
+    expect((await audit.deliver({ force: true })).sinks[0]?.sent).toBe(1);
+    expect(database.tables.get("audit_delivery")?.get("slow")).toMatchObject({ attempts: 0, lastError: null });
+  });
+
+  it("tells the sink which try it is", async () => {
+    const attempts: number[] = [];
+    let fail = 2;
+    const plugin = definePlugin({
+      id: "counting",
+      sink: {
+        retry: { base: 0 },
+        async send(_events, info) {
+          attempts.push(info.attempt);
+          if (fail-- > 0) throw new Error("not yet");
+        },
+      },
+    });
+    const { audit, log } = setup(plugin as never);
+    await log(1);
+    for (let i = 0; i < 3; i++) await audit.deliver();
+    expect(attempts).toEqual([1, 2, 3]);
+  });
+
+  it("sends an event that committed late, inside the window, exactly once", async () => {
+    const r = recorder();
+    const { audit, database, log } = setup(r.plugin);
+    await log(3);
+    await audit.deliver();
+    // A long transaction commits now an event whose id is older than the newest one sent.
+    const late = idAt(Date.now() - 5_000);
+    const event = (await audit.log({ action: "invoice.paid", target: { type: "invoice", id: "late" } })) as AuditEvent;
+    await database.insert([toStoredEvent({ ...event, id: late, occurredAt: new Date(Date.now() - 5_000) })]);
+    await audit.deliver();
+    expect(r.ids()).toContain(late);
+    expect(r.ids().filter((id) => id === late)).toHaveLength(1);
+    await audit.deliver();
+    expect(r.ids()).toHaveLength(5);
+  });
+
+  it("skips an event that commits later than the window", async () => {
+    const r = recorder();
+    const { audit, database, log } = setup(r.plugin);
+    await log(1);
+    await audit.deliver();
+    const tooLate = idAt(Date.now() - 120_000);
+    const [e] = database.events;
+    await database.insert([{ ...(e as StoredEvent), id: tooLate }]);
+    await audit.deliver();
+    expect(r.ids()).not.toContain(tooLate);
+  });
+
+  it("starts from the beginning by default, or from now", async () => {
+    const all = recorder("all");
+    const fresh = recorder("fresh", { startFrom: "now" });
+    const { audit, log } = setup(all.plugin, fresh.plugin);
+    await log(4);
+    await audit.deliver();
+    expect(all.ids()).toHaveLength(4);
+    expect(fresh.ids()).toHaveLength(0);
+    await log(2);
+    await audit.deliver();
+    expect(all.ids()).toHaveLength(6);
+    expect(fresh.ids()).toHaveLength(2);
+  });
+
+  it("keeps sinks apart: one failing doesn't hold up another", async () => {
+    const a = recorder("a");
+    const b = recorder("b");
+    const { audit, log } = setup(a.plugin, b.plugin);
+    b.state.fail = true;
+    await log(4);
+    const report = await audit.deliver();
+    expect(report.sinks.map((s) => [s.id, s.sent])).toEqual([
+      ["a", 4],
+      ["b", 0],
+    ]);
+    b.state.fail = false;
+    expect((await audit.deliver({ sinks: ["b"] })).sinks).toEqual([{ id: "b", sent: 4, caughtUp: true }]);
+    await expect(audit.deliver({ sinks: ["nope"] })).rejects.toThrow(/No sink plugin/);
+  });
+
+  it("stops after maxBatches and carries on in the next call", async () => {
+    const r = recorder();
+    const { audit, log } = setup(r.plugin);
+    await log(10);
+    expect((await audit.deliver({ maxBatches: 2 })).sinks[0]).toMatchObject({ sent: 6, caughtUp: false });
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 4, caughtUp: true });
+    expect(new Set(r.ids()).size).toBe(10);
+  });
+
+  it("runs one delivery at a time, so calls made together don't send twice", async () => {
+    const r = recorder();
+    const { audit, log } = setup(r.plugin);
+    await log(5);
+    await Promise.all([audit.deliver(), audit.deliver(), audit.deliver()]);
+    expect(r.ids()).toHaveLength(5);
+  });
+
+  it("does nothing without sinks, and refuses an adapter that can't deliver", async () => {
+    const plain = opentrail({ database: memoryAdapter() });
+    expect(await plain.deliver()).toEqual({ sinks: [] });
+    expect(() => plain.startDelivery()).toThrow(/at least one sink/);
+
+    const { readAfter: _r, getRow: _g, upsertRow: _u, ...limited } = memoryAdapter();
+    const r = recorder();
+    const audit = opentrail({ database: limited, plugins: [r.plugin] });
+    await expect(audit.deliver()).rejects.toThrow(/can't deliver events/);
+  });
+
+  it("refuses two sinks with the same id and bad durations", () => {
+    expect(() => opentrail({ database: memoryAdapter(), plugins: [recorder().plugin, recorder().plugin] })).toThrow(
+      /Two sinks have the id "recorder"/,
+    );
+    expect(() =>
+      opentrail({ database: memoryAdapter(), plugins: [recorder().plugin], delivery: { window: "soon" as never } }),
+    ).toThrow(OpentrailError);
+  });
+});
+
+describe("audit.startDelivery()", () => {
+  it("delivers on a timer until stopped", async () => {
+    const r = recorder();
+    const { audit, log } = setup(r.plugin);
+    await log(2);
+    const worker = audit.startDelivery({ every: 10 });
+    await vi.waitFor(() => expect(r.ids()).toHaveLength(2));
+    await log(1);
+    await vi.waitFor(() => expect(r.ids()).toHaveLength(3));
+    await worker.stop();
+    await log(1);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(r.ids()).toHaveLength(3);
+  });
+
+  it("stops when its signal is aborted", async () => {
+    const r = recorder();
+    const { audit, log } = setup(r.plugin);
+    const controller = new AbortController();
+    audit.startDelivery({ every: 10, signal: controller.signal });
+    await log(1);
+    await vi.waitFor(() => expect(r.ids()).toHaveLength(1));
+    controller.abort();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await log(1);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(r.ids()).toHaveLength(1);
+  });
+});
+
+describe("plugin columns and tables", () => {
+  const region = definePlugin({
+    id: "region",
+    schema: { region: { type: "string", required: true, index: true }, score: { type: "number" } },
+    hooks: { before: (event) => ({ ...event, fields: { ...event.fields, region: "eu-west" } }) },
+  });
+
+  it("stores and reads back plugin columns", async () => {
+    const audit = opentrail({ database: memoryAdapter(), plugins: [region] });
+    const logged = await audit.log({ action: "invoice.updated", fields: { score: 3 } });
+    expect(logged?.fields).toEqual({ region: "eu-west", score: 3 });
+    expect((await audit.get(logged?.id as string))?.fields).toEqual({ region: "eu-west", score: 3 });
+    expect((await audit.query()).events[0]?.fields).toEqual({ region: "eu-west", score: 3 });
+  });
+
+  it("checks plugin column values", async () => {
+    const audit = opentrail({ database: memoryAdapter(), plugins: [region], onError: "throw" });
+    await expect(audit.log({ action: "invoice.updated", fields: { nope: 1 } })).rejects.toThrow(/Unknown field/);
+    await expect(audit.log({ action: "invoice.updated", fields: { score: "high" } })).rejects.toThrow(
+      /must be a number/,
+    );
+    const noRegion = opentrail({
+      database: memoryAdapter(),
+      plugins: [{ ...region, hooks: {} }],
+      onError: "throw",
+    });
+    await expect(noRegion.log({ action: "invoice.updated" })).rejects.toThrow(/"region" is required/);
+  });
+
+  it("collects plugin columns and tables, plus the delivery table for sinks", () => {
+    const schema = opentrailSchema({
+      plugins: [
+        region,
+        {
+          id: "checkpoints",
+          tables: { audit_checkpoint: { primaryKey: "id", fields: { id: { type: "string", required: true } } } },
+        },
+        recorder().plugin,
+      ],
+      delivery: { tableName: "outbox_mark" },
+    });
+    expect(Object.keys(schema.fields)).toEqual(["region", "score"]);
+    expect(Object.keys(schema.tables)).toEqual(["audit_checkpoint", "outbox_mark"]);
+    expect(schema.tables.outbox_mark).toEqual(deliveryTable());
+    expect(opentrailSchema({ plugins: [region] }).tables).toEqual({});
+  });
+
+  it("refuses clashing or badly named columns and tables", () => {
+    const bad = (plugins: never[]) => () => opentrailSchema({ plugins });
+    expect(bad([{ id: "x", schema: { action: { type: "string" } } }] as never[])).toThrow(/already an event field/);
+    expect(bad([{ id: "x", schema: { Region: { type: "string" } } }] as never[])).toThrow(/camelCase/);
+    expect(bad([{ id: "x", schema: { region: { type: "uuid" } } }] as never[])).toThrow(/needs a type/);
+    expect(bad([region, { ...region, id: "region2" }] as never[])).toThrow(/already adds the field/);
+    const table = { primaryKey: "id", fields: { id: { type: "string" } } };
+    expect(bad([{ id: "x", tables: { "a-b": table } }] as never[])).toThrow(/invalid table name/);
+    expect(bad([{ id: "x", tables: { t: { primaryKey: "nope", fields: {} } } }] as never[])).toThrow(/primaryKey/);
+    expect(bad([{ id: "x", tables: { audit_delivery: table } }, recorder().plugin] as never[])).toThrow(
+      /both add a table named "audit_delivery"/,
+    );
+  });
+
+  it("makes the lowest id for a millisecond", () => {
+    const ms = Date.now() + 10_000;
+    const low = minIdAt(ms);
+    expect(low < generateId(ms).id).toBe(true);
+    expect(low > idAt(ms - 1)).toBe(true);
+    expect(low <= idAt(ms)).toBe(true);
+  });
+});

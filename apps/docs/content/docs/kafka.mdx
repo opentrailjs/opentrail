@@ -10,6 +10,8 @@ icon: Waypoints
 
 Set `contextSecret` first, the same in the API and the worker. See [Queues and jobs](/docs/queues).
 
+To send every audit event to a Kafka topic, use `kafkaSink`. See [Sinks and delivery](/docs/delivery#kafka-sink).
+
 ## Send
 
 Wrap the producer once. Every `send` and `sendBatch` then adds the `opentrail-context` header for the current context, next to your own headers:

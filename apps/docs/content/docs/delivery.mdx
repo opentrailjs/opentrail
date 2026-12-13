@@ -1,0 +1,144 @@
+---
+title: Sinks and delivery
+description: Send every event to a webhook, Kafka or your own sink, after it commits, with retries and catch-up.
+icon: Send
+---
+
+A sink sends your events somewhere else: a SIEM, a data warehouse, a Kafka topic. Opentrail never sends from inside `log()`. The audit table is the outbox: an event is written in the same transaction as your change, and a delivery run reads the table later and sends what is new. So an event only goes out once its transaction has committed, and an event whose transaction rolled back never goes out.
+
+## Add a sink
+
+```ts title="lib/audit.ts"
+import { opentrail } from "opentrail";
+import { drizzleAdapter } from "opentrail/drizzle";
+import { webhookSink } from "opentrail/webhook";
+
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  plugins: [webhookSink({ url: "https://siem.example.com/opentrail", secret: process.env.OPENTRAIL_WEBHOOK_SECRET })],
+});
+```
+
+Each sink keeps a mark, a row in the `audit_delivery` table that says how far it has sent. Create that table with the CLI. Pass `--config` with the file that exports your `audit`, so the CLI sees your plugins:
+
+<Run command="opentrail generate --provider pg --config lib/audit.ts" />
+
+The file now has the `audit_delivery` table next to `audit_event`. Run your migration as usual. If Node can't load your TypeScript file, see [CLI](/docs/cli#plugin-columns-and-tables).
+
+## Run delivery
+
+In a long-running process, start a worker. It sends the next batch every few seconds:
+
+```ts title="worker.ts"
+const worker = audit.startDelivery({ every: "5s" });
+
+process.on("SIGTERM", async () => {
+  await worker.stop(); // waits for the batch in flight
+});
+```
+
+In a serverless app, call `audit.deliver()` from a cron job instead. Each call sends up to 50 batches per sink and returns what happened:
+
+```ts title="app/api/cron/deliver/route.ts"
+export async function GET() {
+  const report = await audit.deliver();
+  // { sinks: [{ id: "webhook", sent: 12, caughtUp: true }] }
+  return Response.json(report);
+}
+```
+
+| `deliver()` option | Default    | Meaning                                                    |
+| ------------------ | ---------- | ---------------------------------------------------------- |
+| `sinks`            | every sink | Only these sink ids                                        |
+| `maxBatches`       | `50`       | Batches per sink in one call                               |
+| `force`            | `false`    | Try a failed sink now instead of waiting for its next try  |
+
+## Failures and catch-up
+
+When a sink fails, its mark stays where it was and the run moves on to the next sink. The same batch is sent again on a later run, after a wait that doubles from 1 second up to 5 minutes. Later events wait behind it, so a sink always gets events in order. When a receiver is down for an hour, nothing is lost: once it is back, the sink sends everything from its mark until it has caught up. The mark row also keeps the number of failed tries and the last error, for your own alerts.
+
+```ts
+webhookSink({ url, retry: { base: "2s", max: "10m" } });
+```
+
+## At least once
+
+Delivery sends every event at least once. Now and then an event can arrive twice, for example when a request succeeded but the answer was lost. So each receiver should skip event ids it has already seen. The ids are UUIDv7, so they also sort by time.
+
+An event can commit a little after a later one (two transactions that end out of order). To catch those, each run looks back over a short window, 30 seconds by default, and sends anything it hasn't sent yet. Make the window longer if your transactions run longer:
+
+```ts
+opentrail({ database, plugins, delivery: { window: "2m" } });
+```
+
+When you run delivery in more than one process, each one sends what it finds, so receivers may see more repeats. One worker per app is enough.
+
+## Webhook sink
+
+`webhookSink` POSTs each batch as JSON, `{ "events": [...] }`, oldest first. Any answer other than 2xx is a failure.
+
+| Option      | Default       | Meaning                                                         |
+| ----------- | ------------- | --------------------------------------------------------------- |
+| `url`       |               | Where to send. Required                                         |
+| `id`        | `"webhook"`   | Names the sink's mark. Give each webhook sink its own id        |
+| `secret`    |               | Signs each request in the `opentrail-signature` header          |
+| `headers`   |               | Extra headers, or a function that returns them                  |
+| `batchSize` | `100`         | Events per request                                              |
+| `timeout`   | `"10s"`       | Gives up on a request after this long                           |
+| `startFrom` | `"beginning"` | `"now"` skips the events stored before the sink was added       |
+
+Check the signature in the receiver with `verifyWebhook`. Pass the body as text, before parsing it:
+
+```ts title="receiver.ts"
+import { verifyWebhook } from "opentrail/webhook";
+
+export async function POST(request: Request) {
+  const body = await request.text();
+  const payload = await verifyWebhook(body, request.headers.get("opentrail-signature"), {
+    secret: process.env.OPENTRAIL_WEBHOOK_SECRET,
+  });
+  if (!payload) return new Response("Bad signature", { status: 401 });
+  for (const event of payload.events) {
+    if (await alreadyStored(event.id)) continue;
+    await store(event);
+  }
+  return new Response(null, { status: 204 });
+}
+```
+
+It refuses signatures older than 5 minutes. To change the secret, pass both, old and new, as a list until every sender uses the new one.
+
+## Kafka sink
+
+`kafkaSink` sends each event as one message, with the event as JSON in the value and its id in the `opentrail-event-id` header. Bring a connected producer from KafkaJS or Confluent's client. See [Kafka](/docs/kafka).
+
+```ts
+import { kafkaSink } from "opentrail/kafka";
+
+const producer = kafka.producer({ idempotent: true });
+await producer.connect();
+
+opentrail({ database, plugins: [kafkaSink({ producer, topic: "audit-events" })] });
+```
+
+The message key is the organization id, or the event id when there is none, so events of one organization stay in order on one partition. Pass `key: (event) => ...` to choose your own.
+
+## Your own sink
+
+A sink is a plugin with a `sink`. `send` gets a batch of events, oldest first, with secrets already redacted. Throw to fail the batch:
+
+```ts
+import { definePlugin } from "opentrail";
+
+export const warehouseSink = definePlugin({
+  id: "warehouse",
+  sink: {
+    batchSize: 500,
+    async send(events, { attempt }) {
+      await warehouse.insert("audit_events", events);
+    },
+  },
+});
+```
+
+Every adapter that ships with Opentrail can deliver: memory, Drizzle and Prisma. A custom adapter needs `readAfter`, `getRow` and `upsertRow`. See [Adapters](/docs/adapters).

@@ -1,6 +1,6 @@
 import type { OpentrailEndpoint } from "./handler";
 import type { OpentrailOptions } from "./opentrail";
-import type { AuditEvent, FieldDef, OpentrailAdapter, RequestContext, StoredEvent } from "./types";
+import type { AuditEvent, FieldDef, OpentrailAdapter, RequestContext, StoredEvent, TableDef } from "./types";
 
 /** What plugins get to work with. */
 export interface OpentrailContext {
@@ -16,6 +16,32 @@ export interface Logger {
 }
 
 /**
+ * Sends stored events somewhere else: a webhook, Kafka, a security tool.
+ * `send` is never called from `log()`. `audit.deliver()` reads events from
+ * the table after they commit and calls it with batches, oldest first.
+ * Throw to have the batch sent again later.
+ */
+export interface OpentrailSink {
+  /**
+   * Sends one batch. Delivery is at least once: the same event can arrive
+   * twice, so receivers should drop an event id they have already seen.
+   */
+  send(events: AuditEvent[], info: { attempt: number }): Promise<void>;
+  /** Most events per batch. Default 100. */
+  batchSize?: number;
+  /**
+   * Where a new sink starts: every event already in the table, or only
+   * events from about now on. Default `"beginning"`.
+   */
+  startFrom?: "beginning" | "now";
+  /** Waits between tries after a failure: doubles from `base` up to `max`. Default 1s and 5m. */
+  retry?: { base?: Duration; max?: Duration };
+}
+
+/** Milliseconds, or text such as `"500ms"`, `"5s"`, `"1m"`, `"1h"` or `"1d"`. */
+export type Duration = number | `${number}${"ms" | "s" | "m" | "h" | "d"}`;
+
+/**
  * A plain object with an id and optional hooks, like a Better Auth plugin.
  * Plugins run in the order they are listed.
  */
@@ -23,12 +49,23 @@ export interface OpentrailPlugin {
   id: string;
   /** Runs once, before the first event is written. */
   init?(ctx: OpentrailContext): void | Promise<void>;
-  /** Extra columns, added to the table by the CLI. */
+  /**
+   * Extra columns on the event table, added by the CLI. Set their values in
+   * `event.fields`, for example in a `before` hook.
+   */
   schema?: Record<string, FieldDef>;
+  /** The plugin's own tables, by table name. The CLI creates them. */
+  tables?: Record<string, TableDef>;
+  /** Makes the plugin a sink: stored events are sent out by `audit.deliver()`. The plugin id names the sink. */
+  sink?: OpentrailSink;
   hooks?: {
     /** Runs before the write, in list order. Return a changed event, or `null` to drop it. */
     before?: (event: AuditEvent, ctx: OpentrailContext) => AuditEvent | null | Promise<AuditEvent | null>;
-    /** Runs after the write. Errors are logged and never reach the caller. */
+    /**
+     * Runs after the write, even inside a transaction that may still roll
+     * back. Errors are logged and never reach the caller. To send events
+     * elsewhere reliably, use a `sink` instead.
+     */
     after?: (events: StoredEvent[], ctx: OpentrailContext) => void | Promise<void>;
   };
   /** Routes served by `audit.handler`. Each one passes the app's `authorize` first. */

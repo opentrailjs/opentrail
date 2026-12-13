@@ -53,8 +53,13 @@ export interface AuditEvent<A extends string = string> {
   /** The tenant. Every query can be scoped by it. */
   organizationId?: string;
   metadata?: Record<string, unknown>;
+  /** Values for the extra columns that plugins add with `schema`. */
+  fields?: Record<string, FieldValue>;
   schemaVersion: 1;
 }
+
+/** A value for a plugin column: text, a number, true or false, a date, or JSON. */
+export type FieldValue = string | number | boolean | Date | JsonValue | null;
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
@@ -81,6 +86,8 @@ export interface StoredEvent {
   context: JsonObject | null;
   metadata: JsonObject | null;
   schemaVersion: number;
+  /** Values for plugin columns (`schema`), when there are any. */
+  fields?: Record<string, FieldValue>;
 }
 
 /** A query after the core has validated it. */
@@ -116,6 +123,17 @@ export interface OpentrailAdapter {
   get(id: string): Promise<StoredEvent | null>;
   /** Used by the CLI to generate the table. */
   schema?: { generate(opts: { tableName: string }): string };
+  /**
+   * Called once by `opentrail()` with the plugins' extra columns and tables,
+   * so the adapter can read and write them.
+   */
+  configure?(schema: OpentrailSchema): void;
+  /** Events with an id above `after` (all events when it is left out), oldest first. Used by delivery. */
+  readAfter?(opts: { after?: string; limit: number }): Promise<StoredEvent[]>;
+  /** Reads one row of a plugin table by its primary key. */
+  getRow?(table: string, key: string): Promise<Record<string, unknown> | null>;
+  /** Inserts a row into a plugin table, or replaces the row with the same primary key. */
+  upsertRow?(table: string, row: Record<string, unknown>): Promise<void>;
 }
 
 /** What `withContext` holds for the length of a request or job. */
@@ -135,6 +153,27 @@ export interface RequestContext {
 /** An extra column a plugin needs. The CLI adds it to the table. */
 export interface FieldDef {
   type: "string" | "number" | "boolean" | "date" | "json";
+  /** NOT NULL. Every event, or row, must have a value. */
   required?: boolean;
+  /** Adds an index on this column. */
   index?: boolean;
+}
+
+/**
+ * A table a plugin keeps next to the event table. The CLI creates it, and
+ * adapters read and write it with `getRow` and `upsertRow`.
+ */
+export interface TableDef {
+  /** Columns by field name. Field names are camelCase; columns get the snake_case name. */
+  fields: Record<string, FieldDef>;
+  /** The field that identifies a row. It is stored as text. */
+  primaryKey: string;
+}
+
+/** Everything plugins add to the database: columns on the event table and their own tables. */
+export interface OpentrailSchema {
+  /** Extra columns on the event table, by field name. */
+  fields: Record<string, FieldDef>;
+  /** Plugin tables, by table name. */
+  tables: Record<string, TableDef>;
 }

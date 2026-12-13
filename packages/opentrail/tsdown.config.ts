@@ -17,6 +17,7 @@ export default defineConfig([
       next: "src/next.ts",
       kafka: "src/kafka/index.ts",
       rabbitmq: "src/rabbitmq/index.ts",
+      webhook: "src/webhook/index.ts",
       "test-utils": "src/test-utils/index.ts",
     },
     format: ["esm", "cjs"],

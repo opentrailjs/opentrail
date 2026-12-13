@@ -12,8 +12,28 @@ const PG_URL = process.env.OPENTRAIL_PG_URL;
 const MYSQL_URL = process.env.OPENTRAIL_MYSQL_URL;
 
 /** The app's tables, for emptying and dropping. Audit tables last. */
-export const MODELS = ["invoice", "product", "lineItem", "customer", "note", "auditEvent", "teamAudit"] as const;
-const TABLES = ["invoices", "products", "line_items", "customers", "notes", "audit_event", "team_audit"];
+export const MODELS = [
+  "invoice",
+  "product",
+  "lineItem",
+  "customer",
+  "note",
+  "auditEvent",
+  "teamAudit",
+  "outboxEvent",
+  "outboxDelivery",
+] as const;
+const TABLES = [
+  "invoices",
+  "products",
+  "line_items",
+  "customers",
+  "notes",
+  "audit_event",
+  "team_audit",
+  "outbox_event",
+  "outbox_delivery",
+];
 
 export interface TestDatabase {
   name: string;

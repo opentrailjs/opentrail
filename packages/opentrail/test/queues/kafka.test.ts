@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
 import { OpentrailError } from "../../src/errors";
-import { type KafkaHeaders, kafkaProducer, kafkaSource } from "../../src/kafka";
+import { EVENT_ID_HEADER, type KafkaHeaders, kafkaProducer, kafkaSink, kafkaSource } from "../../src/kafka";
 import { opentrail } from "../../src/opentrail";
 import { CONTEXT_HEADER } from "../../src/propagation";
 
@@ -185,5 +185,58 @@ describe("kafkaProducer and kafkaSource", () => {
     await expect(kafkaSource(audit, () => {})({ topic: "jobs", partition: 0, message: {} })).rejects.toMatchObject({
       code: "CONFIG",
     });
+  });
+});
+
+describe("kafkaSink", () => {
+  it("sends each event as one message, keyed by organization, after it commits", async () => {
+    const producer = fakeProducer();
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [kafkaSink({ producer, topic: "audit-events", batchSize: 2 })],
+      logger: { warn: () => {} },
+    });
+    await audit.log({ action: "invoice.created", organizationId: "org_1" });
+    await audit.log({ action: "invoice.paid" });
+    await audit.log({ action: "invoice.sent", organizationId: "org_1" });
+
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ id: "kafka", sent: 3, caughtUp: true });
+    expect(producer.sent).toHaveLength(2);
+    expect(producer.sent.every((s) => s.topic === "audit-events")).toBe(true);
+    const messages = producer.sent.flatMap((s) => s.messages) as {
+      key: string | null;
+      value: string;
+      headers: Record<string, string>;
+    }[];
+    const events = messages.map((m) => JSON.parse(m.value));
+    expect(events.map((e) => e.action)).toEqual(["invoice.created", "invoice.paid", "invoice.sent"]);
+    expect(messages.map((m) => m.key)).toEqual(["org_1", events[1].id, "org_1"]);
+    expect(messages.map((m) => m.headers[EVENT_ID_HEADER])).toEqual(events.map((e) => e.id));
+  });
+
+  it("retries a failed send and takes a key function", async () => {
+    const producer = fakeProducer();
+    let fail = true;
+    const flaky = {
+      async send(record: Sent) {
+        if (fail) throw new Error("broker down");
+        return producer.send(record);
+      },
+    };
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [kafkaSink({ producer: flaky, topic: "t", key: (e) => e.action, retry: { base: 0 } })],
+      logger: { warn: () => {} },
+    });
+    await audit.log({ action: "invoice.created" });
+    expect((await audit.deliver()).sinks[0]?.error).toBeInstanceOf(Error);
+    fail = false;
+    expect((await audit.deliver()).sinks[0]?.sent).toBe(1);
+    expect(producer.sent[0]?.messages[0]).toMatchObject({ key: "invoice.created" });
+  });
+
+  it("checks its options", () => {
+    expect(() => kafkaSink({ producer: {} as never, topic: "t" })).toThrow(OpentrailError);
+    expect(() => kafkaSink({ producer: fakeProducer(), topic: "" })).toThrow("needs a topic");
   });
 });

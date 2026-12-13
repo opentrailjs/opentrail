@@ -60,6 +60,8 @@ jobs:
         run: pnpm --filter @opentrail/example-hono-prisma example
       - name: Run the queue example (context through a queue)
         run: pnpm --filter @opentrail/example-queue-memory example
+      - name: Run the delivery example (webhook sink on SQLite)
+        run: pnpm --filter @opentrail/example-delivery-webhook example
 
   e2e:
     name: Browser tests (Next.js example)

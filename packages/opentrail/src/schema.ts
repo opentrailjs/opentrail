@@ -1,0 +1,170 @@
+import { OpentrailError } from "./errors";
+import type { OpentrailPlugin } from "./plugin";
+import type { FieldDef, FieldValue, OpentrailSchema, TableDef } from "./types";
+
+/** The delivery mark table's name when `delivery.tableName` isn't set. */
+export const DEFAULT_DELIVERY_TABLE = "audit_delivery";
+
+const TABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const FIELD_NAME_PATTERN = /^[a-z][A-Za-z0-9]*$/;
+const FIELD_TYPES: readonly FieldDef["type"][] = ["string", "number", "boolean", "date", "json"];
+
+/** The event table's own fields. A plugin column can't reuse one of these names. */
+const EVENT_FIELDS = new Set([
+  "id",
+  "occurredAt",
+  "action",
+  "outcome",
+  "actorType",
+  "actorId",
+  "actorName",
+  "onBehalfOf",
+  "targetType",
+  "targetId",
+  "targetName",
+  "organizationId",
+  "changes",
+  "context",
+  "metadata",
+  "schemaVersion",
+  "fields",
+]);
+
+/** `nextAttemptAt` -> `next_attempt_at`, the column name for a field. */
+export function columnName(field: string): string {
+  return field.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+}
+
+/** `audit_delivery` -> `auditDelivery`, the variable name for a table. */
+export function camelName(table: string): string {
+  const name = table.replace(/_+([A-Za-z0-9])/g, (_, c: string) => c.toUpperCase()).replace(/_/g, "");
+  return name.charAt(0).toLowerCase() + name.slice(1);
+}
+
+/**
+ * The delivery mark table: one row per sink, holding how far it has sent.
+ * `recent` keeps the ids sent within the re-read window, so an event that
+ * commits a little late is still sent, once.
+ */
+export function deliveryTable(): TableDef {
+  return {
+    primaryKey: "sinkId",
+    fields: {
+      sinkId: { type: "string", required: true },
+      /** The highest event id sent so far. Empty until the first send. */
+      position: { type: "string" },
+      recent: { type: "json", required: true },
+      /** Failed tries in a row. */
+      attempts: { type: "number", required: true },
+      nextAttemptAt: { type: "date" },
+      lastError: { type: "string" },
+      updatedAt: { type: "date", required: true },
+    },
+  };
+}
+
+function checkField(owner: string, name: string, def: FieldDef): void {
+  if (!FIELD_NAME_PATTERN.test(name)) {
+    throw new OpentrailError(
+      "CONFIG",
+      `${owner}: field "${name}" must be camelCase, starting with a lower-case letter.`,
+    );
+  }
+  if (!def || !FIELD_TYPES.includes(def.type)) {
+    throw new OpentrailError("CONFIG", `${owner}: field "${name}" needs a type: ${FIELD_TYPES.join(", ")}.`);
+  }
+}
+
+export interface SchemaOptions {
+  plugins?: readonly OpentrailPlugin[];
+  delivery?: { tableName?: string };
+}
+
+/**
+ * Everything the plugins add to the database: extra event columns from
+ * `schema`, tables from `tables`, and the delivery mark table when a plugin
+ * has a `sink`. The CLI writes these; adapters get them through `configure`.
+ */
+export function opentrailSchema(options: SchemaOptions): OpentrailSchema {
+  const fields: Record<string, FieldDef> = {};
+  const tables: Record<string, TableDef> = {};
+  const owners = new Map<string, string>();
+  const addTable = (owner: string, name: string, def: TableDef) => {
+    if (!TABLE_NAME_PATTERN.test(name)) {
+      throw new OpentrailError(
+        "CONFIG",
+        `${owner}: invalid table name "${name}". Use letters, digits and underscores.`,
+      );
+    }
+    const other = owners.get(name);
+    if (other) throw new OpentrailError("CONFIG", `${owner} and ${other} both add a table named "${name}".`);
+    if (!def?.fields || !Object.hasOwn(def.fields, def.primaryKey)) {
+      throw new OpentrailError("CONFIG", `${owner}: table "${name}" needs a primaryKey that is one of its fields.`);
+    }
+    for (const [field, fd] of Object.entries(def.fields)) checkField(`${owner}, table "${name}"`, field, fd);
+    owners.set(name, owner);
+    tables[name] = def;
+  };
+
+  const ids = new Set<string>();
+  let sinks = 0;
+  for (const p of options.plugins ?? []) {
+    const owner = `Plugin "${p.id}"`;
+    for (const [name, def] of Object.entries(p.schema ?? {})) {
+      checkField(owner, name, def);
+      if (EVENT_FIELDS.has(name)) throw new OpentrailError("CONFIG", `${owner}: "${name}" is already an event field.`);
+      if (Object.hasOwn(fields, name)) {
+        throw new OpentrailError("CONFIG", `${owner}: another plugin already adds the field "${name}".`);
+      }
+      fields[name] = def;
+    }
+    for (const [name, def] of Object.entries(p.tables ?? {})) addTable(owner, name, def);
+    if (p.sink) {
+      if (ids.has(p.id)) {
+        throw new OpentrailError("CONFIG", `Two sinks have the id "${p.id}". Pass a different id to one of them.`);
+      }
+      ids.add(p.id);
+      sinks++;
+    }
+  }
+  if (sinks > 0) addTable("Delivery", options.delivery?.tableName ?? DEFAULT_DELIVERY_TABLE, deliveryTable());
+  return { fields, tables };
+}
+
+function isJsonSafe(value: unknown): boolean {
+  try {
+    JSON.stringify(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Checks an event's `fields` against the plugin columns. Returns an error message, or `undefined`. */
+export function checkFieldValues(
+  values: Record<string, FieldValue> | undefined,
+  defs: Record<string, FieldDef>,
+): string | undefined {
+  for (const [name, value] of Object.entries(values ?? {})) {
+    const def = defs[name];
+    if (!def) return `Unknown field "${name}". Add it to a plugin's schema first.`;
+    if (value === null || value === undefined) continue;
+    const ok =
+      def.type === "string"
+        ? typeof value === "string"
+        : def.type === "number"
+          ? typeof value === "number" && Number.isFinite(value)
+          : def.type === "boolean"
+            ? typeof value === "boolean"
+            : def.type === "date"
+              ? value instanceof Date && !Number.isNaN(value.getTime())
+              : isJsonSafe(value);
+    if (!ok) return `Field "${name}" must be a ${def.type === "date" ? "valid Date" : def.type}.`;
+  }
+  for (const [name, def] of Object.entries(defs)) {
+    if (def.required && (values?.[name] === undefined || values[name] === null)) {
+      return `Field "${name}" is required. Set it in a before hook or in log({ fields }).`;
+    }
+  }
+  return undefined;
+}

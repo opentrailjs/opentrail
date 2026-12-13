@@ -18,5 +18,20 @@ For Prisma (`--adapter prisma`) it writes an `AuditEvent` model to `./audit-mode
 | `--provider`     |                                               | `pg`, `mysql` or `sqlite`. Required  |
 | `--table`        | `audit_event`                                 | Table name                           |
 | `--model`        | from the table name                           | Prisma model name                    |
+| `--config`       |                                               | File that exports your `audit`, for plugin columns and tables |
 | `--output`, `-o` | `./audit-schema.ts` or `./audit-model.prisma` | File to write, or `-` for stdout     |
 | `--force`        |                                               | Overwrite an existing file           |
+
+## Plugin columns and tables
+
+Some plugins need columns or tables of their own, such as the `audit_delivery` table every [sink](/docs/delivery) uses. Pass `--config` with the file that exports your `opentrail()` instance, as `audit` or as the default export. The CLI imports it and adds what your plugins need:
+
+<Run command="opentrail generate --provider pg --config lib/audit.ts" />
+
+Node loads JavaScript files, and from Node 22.18 TypeScript files whose own imports name their files in full. For other TypeScript projects, run the CLI through [tsx](https://tsx.is):
+
+```sh
+npx tsx node_modules/.bin/opentrail generate --provider pg --config lib/audit.ts
+```
+
+Run the command again after adding a plugin, then create a migration.

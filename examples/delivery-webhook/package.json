@@ -1,0 +1,15 @@
+{
+  "name": "@opentrail/example-delivery-webhook",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node index.ts",
+    "example": "node index.ts"
+  },
+  "dependencies": {
+    "opentrail": "workspace:*",
+    "@libsql/client": "^0.18.0",
+    "drizzle-kit": "^0.31.11",
+    "drizzle-orm": "^0.45.4"
+  }
+}

@@ -33,8 +33,9 @@ await audit.log({
 | `opentrail/better-auth` | `opentrailAudit`, `betterAuthContext` and `ownActivity`                  |
 | `opentrail/next`        | `withOpentrail` for route handlers                                       |
 | `opentrail/hono`        | `opentrailHono` middleware                                               |
-| `opentrail/kafka`       | `kafkaSource` and `kafkaProducer` for KafkaJS and Confluent's client     |
+| `opentrail/kafka`       | `kafkaSource`, `kafkaProducer` and `kafkaSink` for KafkaJS and Confluent |
 | `opentrail/rabbitmq`    | `rabbitSource` and `rabbitPublisher` for amqplib                         |
+| `opentrail/webhook`     | `webhookSink` and `verifyWebhook`                                        |
 | `opentrail/react`       | `ActivityFeed`, `useActivity` and the client                             |
 | `opentrail/test-utils`  | The shared test suite every adapter passes                               |
 

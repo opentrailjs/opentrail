@@ -34,6 +34,22 @@ opentrail({ database, plugins: [region("eu-west")] });
 | `hooks.before` | Runs before the write, in list order. Return a changed event, or `null` to drop |
 | `hooks.after`  | Runs after the write with the stored events                                     |
 | `endpoints`    | Extra routes served by `audit.handler`. Each one passes `authorize` first       |
-| `schema`       | Extra columns, added to the table by the CLI                                    |
+| `schema`       | Extra columns on the event table. Set them in `event.fields`                    |
+| `tables`       | Tables of the plugin's own, created by the CLI                                  |
+| `sink`         | Sends events somewhere after they commit. See [Sinks and delivery](/docs/delivery) |
 
 Redaction runs after every `before` hook, so a plugin can't put a secret back into an event.
+
+## Columns and tables
+
+A plugin's `schema` adds columns to the event table. Field names are camelCase, and columns get the snake_case name. Values go in `event.fields`, from a `before` hook or from `log()`, and they are checked against their type:
+
+```ts
+const region = definePlugin({
+  id: "region",
+  schema: { region: { type: "string", required: true, index: true } },
+  hooks: { before: (event) => ({ ...event, fields: { ...event.fields, region: "eu-west" } }) },
+});
+```
+
+Types are `string`, `number`, `boolean`, `date` and `json`. Run `opentrail generate --config <file>` after adding a plugin with columns or tables, so the CLI writes them too, then create a migration. See [CLI](/docs/cli).

@@ -4,30 +4,35 @@ import type { NormalizedQuery, OpentrailAdapter, StoredEvent } from "../types";
 export interface MemoryAdapter extends OpentrailAdapter {
   /** Every stored event, oldest first. For tests. */
   readonly events: readonly StoredEvent[];
-  /** Removes every event. For tests. */
+  /** Rows of the plugin tables, by table name. For tests. */
+  readonly tables: ReadonlyMap<string, ReadonlyMap<string, Record<string, unknown>>>;
+  /** Removes every event and every plugin row. For tests. */
   clear(): void;
 }
 
-function matches(e: StoredEvent, q: NormalizedQuery): boolean {
+function matches(e: AdapterRow, q: NormalizedQuery): boolean {
   if (q.targetType !== undefined && e.targetType !== q.targetType) return false;
   if (q.targetId !== undefined && e.targetId !== q.targetId) return false;
   if (q.actorType !== undefined && e.actorType !== q.actorType) return false;
   if (q.actorId !== undefined && e.actorId !== q.actorId) return false;
   if (q.actions !== undefined && !q.actions.includes(e.action)) return false;
   if (q.organizationId !== undefined && e.organizationId !== q.organizationId) return false;
-  if (q.from !== undefined && e.occurredAt.getTime() < q.from.getTime()) return false;
-  if (q.to !== undefined && e.occurredAt.getTime() >= q.to.getTime()) return false;
+  const at = new Date(e.occurredAt).getTime();
+  if (q.from !== undefined && at < q.from.getTime()) return false;
+  if (q.to !== undefined && at >= q.to.getTime()) return false;
   if (q.cursor !== undefined && !(e.id < q.cursor)) return false;
   return true;
 }
 
 /** Keeps events in memory. For tests and examples. Transactions are ignored. */
 export function memoryAdapter(): MemoryAdapter {
-  let rows: StoredEvent[] = [];
+  let rows: AdapterRow[] = [];
+  const tables = new Map<string, Map<string, Record<string, unknown>>>();
+  let primaryKeys: Record<string, string> = {};
   const base = createAdapter({
     id: "memory",
     async insert(newRows) {
-      rows.push(...(structuredClone(newRows) as StoredEvent[]));
+      rows.push(...structuredClone(newRows));
     },
     async query(q) {
       const out: AdapterRow[] = [];
@@ -42,14 +47,39 @@ export function memoryAdapter(): MemoryAdapter {
       const found = rows.find((e) => e.id === id);
       return found ? structuredClone(found) : null;
     },
+    configure(schema) {
+      primaryKeys = Object.fromEntries(Object.entries(schema.tables).map(([name, def]) => [name, def.primaryKey]));
+    },
+    async readAfter({ after, limit }) {
+      return [...rows]
+        .filter((e) => after === undefined || e.id > after)
+        .sort((a, b) => (a.id < b.id ? -1 : 1))
+        .slice(0, limit)
+        .map((e) => structuredClone(e));
+    },
+    async getRow(table, key) {
+      const found = tables.get(table)?.get(key);
+      return found ? structuredClone(found) : null;
+    },
+    async upsertRow(table, row) {
+      const pk = primaryKeys[table] as string;
+      let t = tables.get(table);
+      if (!t) {
+        t = new Map();
+        tables.set(table, t);
+      }
+      t.set(String(row[pk]), structuredClone(row));
+    },
   });
   return {
     ...base,
     get events() {
-      return rows;
+      return rows as unknown as StoredEvent[];
     },
+    tables,
     clear() {
       rows = [];
+      tables.clear();
     },
   };
 }

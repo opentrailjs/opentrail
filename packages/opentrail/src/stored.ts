@@ -1,5 +1,5 @@
 import { OpentrailError } from "./errors";
-import type { AuditEvent, JsonObject, StoredEvent } from "./types";
+import type { AuditEvent, FieldValue, JsonObject, StoredEvent } from "./types";
 
 /** Makes a value JSON-safe the way a database would: Dates become ISO strings. */
 export function toJsonObject(value: Record<string, unknown> | undefined, field: string): JsonObject | null {
@@ -32,6 +32,7 @@ export function toStoredEvent(event: AuditEvent): StoredEvent {
     context: toJsonObject(event.context as Record<string, unknown> | undefined, "context"),
     metadata: toJsonObject(event.metadata, "metadata"),
     schemaVersion: event.schemaVersion,
+    ...(event.fields && Object.keys(event.fields).length > 0 ? { fields: { ...event.fields } } : {}),
   };
 }
 
@@ -55,5 +56,10 @@ export function fromStoredEvent<A extends string = string>(row: StoredEvent): Au
   if (row.changes !== null) event.changes = row.changes as AuditEvent["changes"];
   if (row.context !== null) event.context = row.context as AuditEvent["context"];
   if (row.metadata !== null) event.metadata = row.metadata;
+  if (row.fields) {
+    const fields: Record<string, FieldValue> = {};
+    for (const [k, v] of Object.entries(row.fields)) if (v !== null && v !== undefined) fields[k] = v;
+    if (Object.keys(fields).length > 0) event.fields = fields;
+  }
   return event;
 }

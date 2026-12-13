@@ -12,12 +12,13 @@ icon: Map
 - **Better Auth**: sign-ins, accounts and organization events.
 - **Queues**: a signed context header, and `opentrail/kafka` and `opentrail/rabbitmq` to carry the actor and trace through Kafka and RabbitMQ.
 - **React**: `ActivityFeed`, `useActivity` and the shadcn/ui component.
-- **CLI**: `opentrail generate` for Drizzle and Prisma.
+- **CLI**: `opentrail generate` for Drizzle and Prisma, with plugin columns and tables.
+- **Delivery**: sinks that send events after they commit, with retries and catch-up: `opentrail/webhook` and a Kafka sink.
 
 ## Next
 
 - Kysely and MongoDB adapters.
-- Streaming events to SIEM tools.
+- More sinks for SIEM tools, and a RabbitMQ sink.
 - A tamper-evident hash chain, so a changed or deleted row can be detected.
 - Retention and export.
 - A log viewer your customers can search and filter.

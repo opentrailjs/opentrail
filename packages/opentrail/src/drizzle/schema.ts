@@ -14,7 +14,8 @@ import {
   sqliteTable,
   text as sqliteText,
 } from "drizzle-orm/sqlite-core";
-import type { ActorType, JsonObject, Outcome } from "../index";
+import type { ActorType, FieldDef, JsonObject, Outcome } from "../index";
+import { fieldColumns, fieldIndexes } from "./fields";
 
 /** The databases Opentrail's Drizzle adapter supports. */
 export type DrizzleProvider = "pg" | "mysql" | "sqlite";
@@ -30,7 +31,7 @@ export function indexNames(tableName: string) {
 }
 
 /** The Opentrail event table for Postgres. */
-export function pgAuditTable(tableName = "audit_event") {
+export function pgAuditTable(tableName = "audit_event", fields: Record<string, FieldDef> = {}) {
   const idx = indexNames(tableName);
   return pgTable(
     tableName,
@@ -51,8 +52,10 @@ export function pgAuditTable(tableName = "audit_event") {
       context: jsonb("context").$type<JsonObject>(),
       metadata: jsonb("metadata").$type<JsonObject>(),
       schemaVersion: pgInteger("schema_version").notNull().default(1),
+      ...(fieldColumns("pg", fields) as Record<never, never>),
     },
     (t) => [
+      ...fieldIndexes("pg", tableName, fields, t),
       pgIndex(idx.organization).on(t.organizationId, t.occurredAt.desc()),
       pgIndex(idx.target).on(t.targetType, t.targetId, t.occurredAt.desc()),
       pgIndex(idx.actor).on(t.actorId, t.occurredAt.desc()),
@@ -62,7 +65,7 @@ export function pgAuditTable(tableName = "audit_event") {
 }
 
 /** The Opentrail event table for MySQL. Dates are stored in UTC with milliseconds. */
-export function mysqlAuditTable(tableName = "audit_event") {
+export function mysqlAuditTable(tableName = "audit_event", fields: Record<string, FieldDef> = {}) {
   const idx = indexNames(tableName);
   return mysqlTable(
     tableName,
@@ -83,8 +86,10 @@ export function mysqlAuditTable(tableName = "audit_event") {
       context: json("context").$type<JsonObject>(),
       metadata: json("metadata").$type<JsonObject>(),
       schemaVersion: mysqlInt("schema_version").notNull().default(1),
+      ...(fieldColumns("mysql", fields) as Record<never, never>),
     },
     (t) => [
+      ...fieldIndexes("mysql", tableName, fields, t),
       mysqlIndex(idx.organization).on(t.organizationId, t.occurredAt),
       mysqlIndex(idx.target).on(t.targetType, t.targetId, t.occurredAt),
       mysqlIndex(idx.actor).on(t.actorId, t.occurredAt),
@@ -94,7 +99,7 @@ export function mysqlAuditTable(tableName = "audit_event") {
 }
 
 /** The Opentrail event table for SQLite (including Turso and Cloudflare D1). JSON is stored as text. */
-export function sqliteAuditTable(tableName = "audit_event") {
+export function sqliteAuditTable(tableName = "audit_event", fields: Record<string, FieldDef> = {}) {
   const idx = indexNames(tableName);
   return sqliteTable(
     tableName,
@@ -115,8 +120,10 @@ export function sqliteAuditTable(tableName = "audit_event") {
       context: sqliteText("context", { mode: "json" }).$type<JsonObject>(),
       metadata: sqliteText("metadata", { mode: "json" }).$type<JsonObject>(),
       schemaVersion: sqliteInteger("schema_version").notNull().default(1),
+      ...(fieldColumns("sqlite", fields) as Record<never, never>),
     },
     (t) => [
+      ...fieldIndexes("sqlite", tableName, fields, t),
       sqliteIndex(idx.organization).on(t.organizationId, t.occurredAt),
       sqliteIndex(idx.target).on(t.targetType, t.targetId, t.occurredAt),
       sqliteIndex(idx.actor).on(t.actorId, t.occurredAt),
@@ -129,14 +136,18 @@ export type PgAuditTable = ReturnType<typeof pgAuditTable>;
 export type MysqlAuditTable = ReturnType<typeof mysqlAuditTable>;
 export type SqliteAuditTable = ReturnType<typeof sqliteAuditTable>;
 
-/** The Opentrail event table for a provider. */
-export function auditTable(provider: DrizzleProvider, tableName = "audit_event") {
+/** The Opentrail event table for a provider, with any plugin columns. */
+export function auditTable(
+  provider: DrizzleProvider,
+  tableName = "audit_event",
+  fields: Record<string, FieldDef> = {},
+) {
   switch (provider) {
     case "pg":
-      return pgAuditTable(tableName);
+      return pgAuditTable(tableName, fields);
     case "mysql":
-      return mysqlAuditTable(tableName);
+      return mysqlAuditTable(tableName, fields);
     case "sqlite":
-      return sqliteAuditTable(tableName);
+      return sqliteAuditTable(tableName, fields);
   }
 }

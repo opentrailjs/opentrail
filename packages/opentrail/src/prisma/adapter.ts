@@ -5,6 +5,8 @@ import {
   idTimestamp,
   type OpentrailAdapter,
   OpentrailError,
+  type OpentrailSchema,
+  type TableDef,
 } from "../index";
 import { type AnyPrisma, delegateName, readProvider } from "./client";
 import { generatePrismaModel, modelNameFor } from "./generate";
@@ -48,6 +50,23 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
   // Fail at startup, not on the first event.
   delegate(prisma);
 
+  let schema: OpentrailSchema = { fields: {}, tables: {} };
+  let jsonFields: string[] = [...JSON_FIELDS];
+  const pluginTable = (table: string): { d: AnyPrisma; def: TableDef } => {
+    const def = schema.tables[table];
+    if (!def) throw new OpentrailError("CONFIG", `No plugin adds a table named "${table}".`);
+    const name = modelNameFor(table);
+    const d = prisma?.[delegateName(name)];
+    if (!d || typeof d.findUnique !== "function") {
+      throw new OpentrailError(
+        "CONFIG",
+        `The Prisma client has no "${name}" model for the "${table}" table. Add it with ` +
+          "`npx opentrail generate --adapter prisma --config <file>`, then run `prisma generate`.",
+      );
+    }
+    return { d, def };
+  };
+
   return createAdapter({
     id: "prisma",
     tableName: options.tableName ?? "audit_event",
@@ -55,7 +74,7 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       const data = rows.map((row) => {
         const out: Record<string, unknown> = { ...row };
         // Prisma refuses a plain null for a Json field; leaving it out stores NULL.
-        for (const f of JSON_FIELDS) if (out[f] === null) delete out[f];
+        for (const f of jsonFields) if (out[f] === null || out[f] === undefined) delete out[f];
         return out;
       });
       await delegate(tx ?? prisma).createMany({ data });
@@ -84,11 +103,44 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
     async get(id) {
       return ((await delegate(prisma).findUnique({ where: { id } })) as AdapterRow | null) ?? null;
     },
+    configure(next) {
+      schema = next;
+      jsonFields = [
+        ...JSON_FIELDS,
+        ...Object.entries(next.fields)
+          .filter(([, def]) => def.type === "json")
+          .map(([field]) => field),
+      ];
+      // Fail at startup when a plugin table's model is missing.
+      for (const table of Object.keys(next.tables)) pluginTable(table);
+    },
+    async readAfter({ after, limit }) {
+      const where =
+        after === undefined
+          ? {}
+          : // The time bound lets the database start from the time indexes as well as the primary key.
+            { AND: [{ occurredAt: { gte: new Date(idTimestamp(after)) } }, { id: { gt: after } }] };
+      return (await delegate(prisma).findMany({ where, orderBy: { id: "asc" }, take: limit })) as AdapterRow[];
+    },
+    async getRow(table, key) {
+      const { d, def } = pluginTable(table);
+      return ((await d.findUnique({ where: { [def.primaryKey]: key } })) as Record<string, unknown> | null) ?? null;
+    },
+    async upsertRow(table, row) {
+      const { d, def } = pluginTable(table);
+      const data: Record<string, unknown> = { ...row };
+      // Prisma refuses a plain null for a Json field. Leaving it out stores NULL on create and keeps the old value on update.
+      for (const [field, f] of Object.entries(def.fields)) {
+        if (f.type === "json" && (data[field] === null || data[field] === undefined)) delete data[field];
+      }
+      const { [def.primaryKey]: _key, ...update } = data;
+      await d.upsert({ where: { [def.primaryKey]: row[def.primaryKey] }, create: data, update });
+    },
     schema: {
       generate: ({ tableName }) => {
         const provider = readProvider(prisma);
         if (!provider) throw new OpentrailError("CONFIG", "Couldn't tell which database the Prisma client uses.");
-        return generatePrismaModel({ provider, tableName, modelName: model });
+        return generatePrismaModel({ provider, tableName, modelName: model, schema });
       },
     },
   });

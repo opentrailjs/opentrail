@@ -1,5 +1,8 @@
+import { OpentrailError } from "../errors";
+import type { Duration, OpentrailPlugin } from "../plugin";
 import { CONTEXT_HEADER } from "../propagation";
 import { mergeContextHeader, type QueueAudit } from "../queue";
+import type { AuditEvent } from "../types";
 
 // These types describe only what Opentrail reads, so the same code works with
 // KafkaJS and with Confluent's KafkaJS-compatible client, and neither is a
@@ -102,6 +105,78 @@ export function kafkaProducer<T extends KafkaProducerLike>(audit: QueueAudit, pr
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+}
+
+/** The header on each sink message that holds the event id, for consumers that skip repeats. */
+export const EVENT_ID_HEADER = "opentrail-event-id";
+
+/** The parts of a producer the sink uses: KafkaJS and Confluent's client both fit. */
+export interface KafkaSinkProducerLike {
+  send(record: {
+    topic: string;
+    messages: { key?: string | null; value: string; headers?: Record<string, string> }[];
+  }): Promise<unknown>;
+}
+
+export interface KafkaSinkOptions {
+  /** A connected producer. Opentrail doesn't connect or disconnect it. */
+  producer: KafkaSinkProducerLike;
+  /** The topic to send events to. */
+  topic: string;
+  /** The sink's id, which names its delivery mark. Default `"kafka"`. Give each Kafka sink its own id. */
+  id?: string;
+  /**
+   * The message key, which picks the partition: events with the same key stay
+   * in order. Default the organization id, or the event id when there is none.
+   */
+  key?: (event: AuditEvent) => string | null | undefined;
+  /** Events per `send`. Default 100. */
+  batchSize?: number;
+  /** Where to start the first time: every stored event, or only new ones. Default `"beginning"`. */
+  startFrom?: "beginning" | "now";
+  /** Waits between tries after a failure. Default 1s, doubling up to 5m. */
+  retry?: { base?: Duration; max?: Duration };
+}
+
+/**
+ * Sends events to a Kafka topic after they commit, one message per event,
+ * with the event as JSON in the value and its id in the `opentrail-event-id`
+ * header. Bring your own producer: KafkaJS or Confluent's client.
+ * Messages can arrive more than once, so consumers should skip ids they have seen.
+ *
+ * ```ts
+ * const producer = kafka.producer({ idempotent: true });
+ * await producer.connect();
+ * const audit = opentrail({ database, plugins: [kafkaSink({ producer, topic: "audit-events" })] });
+ * audit.startDelivery();
+ * ```
+ */
+export function kafkaSink(options: KafkaSinkOptions): OpentrailPlugin {
+  if (!options.producer || typeof options.producer.send !== "function") {
+    throw new OpentrailError("CONFIG", "kafkaSink() needs a producer with a send() method.");
+  }
+  if (typeof options.topic !== "string" || options.topic.length === 0) {
+    throw new OpentrailError("CONFIG", "kafkaSink() needs a topic.");
+  }
+  const key = options.key ?? ((event: AuditEvent) => event.organizationId ?? event.id);
+  return {
+    id: options.id ?? "kafka",
+    sink: {
+      batchSize: options.batchSize ?? 100,
+      startFrom: options.startFrom,
+      retry: options.retry,
+      async send(events) {
+        await options.producer.send({
+          topic: options.topic,
+          messages: events.map((event) => ({
+            key: key(event) ?? null,
+            value: JSON.stringify(event),
+            headers: { [EVENT_ID_HEADER]: event.id },
+          })),
+        });
+      },
+    },
+  };
 }
 
 export { CONTEXT_HEADER };
