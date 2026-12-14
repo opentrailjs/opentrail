@@ -196,7 +196,7 @@ runAdapterTests(() => myAdapter(db), { reset: () => db.exec("delete from audit_e
 6. **One package** (ready, not published): everything in `opentrail` with subpath imports, and a per-user limit for the feed.
 7. **Plugins and enterprise features** (ready, not published): context through queues, sinks and delivery, traces, signed checkpoints, retention and export, security tool formats, the Kysely adapter with `opentrail migrate`, and Express, Fastify, NestJS and tRPC helpers.
 
-Later: a MongoDB adapter, Splunk and other SIEM sinks, a customer log viewer, and AI agent actions.
+Later: a MongoDB adapter, more SIEM sinks such as Sentinel and Elastic, a customer log viewer, and AI agent actions.
 
 ## Development
 

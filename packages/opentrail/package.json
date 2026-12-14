@@ -28,6 +28,7 @@
     "s3",
     "siem",
     "datadog",
+    "splunk",
     "kysely",
     "sql-server",
     "express",
@@ -236,6 +237,16 @@
       "require": {
         "types": "./dist/metrics.d.cts",
         "default": "./dist/metrics.cjs"
+      }
+    },
+    "./splunk": {
+      "import": {
+        "types": "./dist/splunk.d.ts",
+        "default": "./dist/splunk.js"
+      },
+      "require": {
+        "types": "./dist/splunk.d.cts",
+        "default": "./dist/splunk.cjs"
       }
     },
     "./s3": {

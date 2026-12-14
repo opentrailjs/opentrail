@@ -1,6 +1,7 @@
 import { OpentrailError } from "../errors";
 import type { EventFormat } from "../plugin";
 import type { ActorType, AuditEvent } from "../types";
+import { verbOf } from "../verbs";
 
 // Formats turn an event into a shape another tool already reads. Sinks take
 // one as their `format` option:
@@ -18,24 +19,6 @@ const IAM_CATEGORY = 3;
 
 /** OCSF activity ids for Entity Management. */
 const ACTIVITIES: Record<number, string> = { 1: "Create", 2: "Read", 3: "Update", 4: "Delete", 99: "Other" };
-
-/** The last word of the action names the verb: `invoice.updated` is an update. */
-const VERBS: Record<string, number> = {
-  created: 1,
-  added: 1,
-  invited: 1,
-  read: 2,
-  viewed: 2,
-  accessed: 2,
-  exported: 2,
-  downloaded: 2,
-  updated: 3,
-  changed: 3,
-  edited: 3,
-  renamed: 3,
-  deleted: 4,
-  removed: 4,
-};
 
 /** OCSF user type ids: 1 User, 3 System, 99 Other. */
 const USER_TYPES: Record<ActorType, { type_id: number; type: string }> = {
@@ -105,7 +88,7 @@ function compact<T extends object>(value: T): T {
 
 /** The activity id the action's last word stands for, or 99 (Other). */
 export function ocsfActivity(action: string): number {
-  return VERBS[action.slice(action.lastIndexOf(".") + 1)] ?? 99;
+  return verbOf(action) ?? 99;
 }
 
 /**

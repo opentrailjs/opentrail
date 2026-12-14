@@ -1,6 +1,6 @@
 ---
 title: Security tools and archives
-description: Send events to Datadog, in OCSF or CloudEvents, archive them to S3 with Object Lock, and publish them to RabbitMQ.
+description: Send events to Datadog or Splunk, in OCSF or CloudEvents, archive them to S3 with Object Lock, and publish them to RabbitMQ.
 icon: Radar
 ---
 
@@ -8,7 +8,7 @@ Security teams want audit events in the tools they already watch, in a shape tho
 
 ## Formats
 
-By default a sink sends each event as Opentrail's own JSON. Pass a `format` to send it in a standard shape instead. Every sink that ships with Opentrail takes one: webhook, Kafka, RabbitMQ, S3 and Datadog.
+By default a sink sends each event as Opentrail's own JSON. Pass a `format` to send it in a standard shape instead. Every sink that ships with Opentrail takes one: webhook, Kafka, RabbitMQ, S3, Datadog and Splunk.
 
 ```ts
 import { cloudEvents, ocsf } from "opentrail/formats";
@@ -143,6 +143,90 @@ Each request is 5 MB or less, Datadog's limit, so a large batch is split into se
 
 Datadog keeps logs only as long as your plan's retention. For a copy you keep for years, add the [S3 archive](#s3-archive) next to it.
 
+## Splunk
+
+`splunkSink` sends events to Splunk through the HTTP Event Collector (HEC). Each event carries the field names of Splunk's Common Information Model (CIM), so the Change data model, Enterprise Security and your saved searches work on it without field aliases of your own.
+
+```ts
+import { splunkSink } from "opentrail/splunk";
+
+opentrail({
+  database,
+  plugins: [
+    splunkSink({
+      url: "https://splunk.acme.com:8088",
+      token: process.env.SPLUNK_HEC_TOKEN!,
+      index: "audit",
+    }),
+  ],
+});
+```
+
+Create the token in Splunk under **Settings > Data inputs > HTTP Event Collector**, and allow it to write to your index. On Splunk Cloud the address is usually `https://http-inputs-<your stack>.splunkcloud.com`.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `url` | | Your HEC address. A URL that already ends in `/services/collector/event` works too. |
+| `token` | | The HEC token. It is sent as `Authorization: Splunk <token>`. |
+| `index` | The token's default index | The index to write to. |
+| `source`, `sourcetype`, `host` | `"opentrail"`, `"opentrail:audit"`, none | The event's `source`, `sourcetype` and `host`. With a `format`, `sourcetype` defaults to `"opentrail:<format id>"`, such as `"opentrail:ocsf"`. |
+| `fields` | none | Indexed fields, as an object or a function of the event, for fast `tstats` searches. Values are text or lists of text. |
+| `format` | Opentrail's JSON with CIM fields | Sends the event as OCSF or CloudEvents instead. |
+| `ack` | off | Waits for indexer acknowledgment. See below. |
+| `maxBytes` | `1000000` | Most bytes per request. A larger batch is split into several requests. |
+| `batchSize` | `1000` | Events per batch. |
+| `startFrom` | `"beginning"` | Sends the events already in the table too. Use `"now"` to start with new events. |
+
+Each event looks like this:
+
+```json
+{
+  "time": 1797156000.123,
+  "source": "opentrail",
+  "sourcetype": "opentrail:audit",
+  "index": "audit",
+  "event": {
+    "message": "invoice.updated by user user_1 on invoice inv_12",
+    "action": "updated",
+    "status": "success",
+    "user": "user_1",
+    "src": "192.0.2.4",
+    "http_user_agent": "Firefox",
+    "object": "INV-12",
+    "object_id": "inv_12",
+    "object_category": "invoice",
+    "vendor_product": "Opentrail",
+    "opentrail": { "id": "0193b1f2-7c00-7000-8000-000000000001", "action": "invoice.updated" }
+  }
+}
+```
+
+- `action` is the CIM Change action, from the last word of Opentrail's action: `created`, `read`, `updated` or `deleted`, as in the [OCSF table](#ocsf). Other actions, such as `invoice.paid`, have no `action`. Search for them with `opentrail.action="invoice.paid"`.
+- `user` is the person: the user, or the user an agent or admin acted for. Events from a system or an API key have no `user`.
+- `object` is the target's name, or its id when it has none.
+- The whole event is under `opentrail` (shortened above).
+- With `format: ocsf()` or `cloudEvents()`, the formatted event is the whole `event`, with no CIM fields around it, for tools that read OCSF straight from Splunk.
+
+Splunk answers 200 once it has the events; any other answer is a failure and the batch is sent again later. The error says what Splunk said, such as `Invalid token (code 4)` or `Incorrect index (code 7)`.
+
+Splunk keeps events with their own time, so `startFrom` defaults to sending the events already stored. Everything sent counts toward your Splunk ingest, so start from `"now"` if the history is large and you already archive it in [S3](#s3-archive).
+
+### Indexer acknowledgment
+
+By default a batch counts as sent once Splunk has received it. With `ack`, it counts only once Splunk confirms it is indexed and searchable, so a crash inside Splunk can't lose it. Turn on **Enable indexer acknowledgement** for the token first, then:
+
+```ts
+splunkSink({ url, token, ack: true });
+// or wait longer, and ask less often:
+splunkSink({ url, token, ack: { timeout: "2m", interval: "2s" } });
+```
+
+The sink opens one channel for as long as it runs, sends the batch, then asks Splunk every `interval` (default 1s) until every request is confirmed. If they aren't within `timeout` (default 1m), the batch is sent again, so Splunk may get it twice. Behind your own load balancer, Splunk asks for sticky sessions, so the questions reach the indexer that has the events.
+
+### Your own certificate
+
+Splunk Enterprise serves HEC with its own certificate on port 8088 by default, which Node doesn't trust. Give Node your Splunk's certificate authority with `NODE_EXTRA_CA_CERTS=/path/to/splunk-ca.pem`, or pass your own `fetch` that trusts it. Don't turn off certificate checks: the token travels with every request.
+
 ## S3 archive
 
 `s3Sink` writes events to an S3 bucket, one object per batch with one event per line (NDJSON). It is the cheapest place to keep events for years, and with Object Lock nobody can change or delete them, not even a database admin.
@@ -238,4 +322,4 @@ Each message has the event id as its `messageId` and in the `opentrail-event-id`
 
 ## Tested
 
-The formats are checked field by field in unit tests. The S3 sink is tested against MinIO with Object Lock in CI, including that a locked object can't be deleted, and its request signing is checked against the signer the AWS SDK uses. The RabbitMQ sink is tested against a real RabbitMQ 4 broker. The Datadog sink is tested against a stand-in for Datadog's intake: the request it sends, gzip, the API key, splitting at 5 MB and sending again after a refusal.
+The formats are checked field by field in unit tests. The S3 sink is tested against MinIO with Object Lock in CI, including that a locked object can't be deleted, and its request signing is checked against the signer the AWS SDK uses. The RabbitMQ sink is tested against a real RabbitMQ 4 broker. The Datadog sink is tested against a stand-in for Datadog's intake: the request it sends, gzip, the API key, splitting at 5 MB and sending again after a refusal. The Splunk sink is tested against a stand-in HTTP Event Collector that runs as a real HTTP server in the tests: the token, Splunk's error answers, splitting at `maxBytes`, indexer acknowledgment on one channel, and sending again when Splunk doesn't confirm in time. It is not yet tested against a real Splunk in CI.

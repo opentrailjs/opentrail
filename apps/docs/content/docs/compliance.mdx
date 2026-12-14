@@ -35,7 +35,7 @@ A feature only helps once you turn it on. The last column names the page that sh
 | Retention with `prune()` | C1.2, P4.2, P4.3 | 5.33, 8.10 | | Art. 5(1)(e) | [Retention](/docs/retention) |
 | Legal holds | | 5.28, 5.33 | | | [Retention](/docs/retention#legal-holds) |
 | Export as CSV or NDJSON, customer download | CC4.1, P5.1 | 5.28 | | Art. 15, Art. 20 | [Retention](/docs/retention#export) |
-| Sinks to Datadog, Kafka and webhooks, in OCSF | CC7.2, CC7.3 | 8.16, 5.25 | 164.308(a)(1)(ii)(D) | Art. 33 | [Security tools](/docs/security-tools) |
+| Sinks to Datadog, Splunk, Kafka and webhooks, in OCSF | CC7.2, CC7.3 | 8.16, 5.25 | 164.308(a)(1)(ii)(D) | Art. 33 | [Security tools](/docs/security-tools) |
 | S3 archive with Object Lock | A1.2, CC6.1 | 8.13, 5.33 | 164.312(c)(1) | Art. 5(1)(f) | [Security tools](/docs/security-tools#s3-archive) |
 | Trace view and log explorer | CC7.3, CC7.4 | 5.25, 5.26, 8.16 | 164.308(a)(1)(ii)(D) | Art. 15 | [Log explorer](/docs/explorer) |
 
@@ -59,7 +59,7 @@ These are the audit-log questions that come up most in security questionnaires, 
 
 **Can a customer get a copy of their logs?** Yes. `GET /export` and `client.download()` return the customer's own events as CSV or NDJSON, and the [log explorer](/docs/explorer) has a download button.
 
-**Are logs sent to your security monitoring?** If you add a sink. Opentrail sends committed events to Datadog, Kafka, RabbitMQ, a webhook or S3, in OCSF or CloudEvents if you choose, and retries until each one arrives. See [Security tools](/docs/security-tools).
+**Are logs sent to your security monitoring?** If you add a sink. Opentrail sends committed events to Datadog, Splunk, Kafka, RabbitMQ, a webhook or S3, in OCSF or CloudEvents if you choose, and retries until each one arrives. See [Security tools](/docs/security-tools).
 
 **Are logs backed up somewhere an admin can't change?** The [S3 sink](/docs/security-tools#s3-archive) with Object Lock in `COMPLIANCE` mode writes events and checkpoints to objects nobody can change or delete before the lock ends.
 
@@ -130,7 +130,7 @@ The Security Rule applies when your app creates, receives, keeps or sends electr
 - **Keep ePHI out of events where you can.** `changes` and `metadata` copy what you give them. Use `ignore` on columns with health information, or hash mode, so the log doesn't become another place that holds ePHI.
 - **Retention**: HIPAA requires that you keep your security documentation for six years (164.316(b)(2)(i)), but it doesn't set a period for audit logs. Choose `keep` with your compliance team, and check your state's rules.
 - **Accounting of disclosures** (164.528) needs records of disclosures to people outside your organization. Audit events can help you build it, but Opentrail doesn't produce it.
-- Sign a business associate agreement with every service that receives events containing ePHI, including your sinks' destinations such as Datadog or an S3 provider.
+- Sign a business associate agreement with every service that receives events containing ePHI, including your sinks' destinations such as Datadog, Splunk Cloud or an S3 provider.
 - Encrypt the database and its backups at rest, and use TLS to the database and to every sink. Opentrail doesn't encrypt events itself.
 
 ## GDPR

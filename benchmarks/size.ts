@@ -23,6 +23,7 @@ const BUDGETS: Record<string, number> = {
   s3: 5,
   datadog: 3,
   metrics: 2,
+  splunk: 4,
   kysely: 30,
   express: 5,
   fastify: 5,
