@@ -20,13 +20,13 @@ icon: Map
 - **Retention and legal hold**: `audit.prune()` removes old events and keeps held ones, with the guard and checkpoints still working, and `audit.export()` writes CSV or NDJSON.
 - **Log explorer**: `LogExplorer` and `useLogExplorer` from `opentrail/explorer`, text search and an outcome filter on every adapter, and `GET /actions` for the action list.
 - **Reach**: a Kysely adapter for Postgres, MySQL, SQLite and SQL Server with `opentrail migrate`, and helpers for Express, Fastify, NestJS and tRPC.
+- **AI agents**: `opentrail/agent` records every tool call of an MCP server or an AI SDK agent, as the agent acting for the user.
 
 ## Next
 
 - A MongoDB adapter.
 - More sinks for SIEM tools, such as Microsoft Sentinel and Elastic.
 - Saved searches and alerts, such as "tell me when an admin role changes".
-- Recording actions taken by AI agents on a user's behalf.
 
 ## Later
 

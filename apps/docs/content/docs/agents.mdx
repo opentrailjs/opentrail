@@ -1,0 +1,102 @@
+---
+title: AI agents
+description: Record what an AI agent did through its tools, and who it did it for, in one line.
+icon: Bot
+---
+
+When an AI agent sends an invoice or changes a setting, the log should say that an agent did it, which user it acted for, which tool it used and whether the call worked. `opentrail/agent` records every tool call in one line, for MCP servers, the Vercel AI SDK and any other agent framework.
+
+Each tool call:
+
+- runs as the agent: events the tool logs, including the row changes that `withAudit` or `opentrailExtension` records, have the actor `{ type: "agent", id, onBehalfOf }`;
+- is logged as `tool.called` when it ends, with the outcome, the tool's name, its arguments and how long it took;
+- shares one trace id with the events it caused, so the feed shows the call and its changes as one item.
+
+`onBehalfOf` is the user already in the context, for example the signed-in user that `opentrailHono` or `withOpentrail` set. Arguments go through [redaction](/docs/security#secrets-in-events) like any metadata, so a `token` or `password` argument is stored as `[REDACTED]`.
+
+## MCP servers
+
+Call `opentrailMcp` once, before you register the tools:
+
+```ts title="server.ts"
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { opentrailMcp } from "opentrail/agent";
+import { z } from "zod";
+import { audit } from "./audit";
+
+const server = new McpServer({ name: "billing", version: "1.0.0" });
+opentrailMcp(audit, server, { agent: { id: "billing-mcp", name: "Billing assistant" } });
+
+server.registerTool("send_invoice", { inputSchema: { id: z.string() } }, async ({ id }) => {
+  await sendInvoice(id);
+  return { content: [{ type: "text", text: `Sent ${id}` }] };
+});
+```
+
+It works with version 1 of the SDK (`@modelcontextprotocol/sdk`) and version 2 (`@modelcontextprotocol/server`). A result with `isError: true` and a tool that throws are both logged as failures, with the error text.
+
+Without `agent`, the agent is the access token's client id when the server checks tokens, then the name the client gave when it connected, such as `claude-desktop`. To name the user from the token:
+
+```ts
+opentrailMcp(audit, server, {
+  onBehalfOf: (call) => call.auth?.extra?.userId as string | undefined,
+});
+```
+
+## Vercel AI SDK
+
+`opentrailTools` wraps the `execute` of every tool in a record:
+
+```ts
+import { generateText } from "ai";
+import { opentrailTools } from "opentrail/agent";
+
+const result = await generateText({
+  model,
+  tools: opentrailTools(audit, { sendInvoice, refund }, { agent: { id: "support-bot", name: "Support bot" } }),
+  prompt,
+});
+```
+
+The AI SDK's `toolCallId` is stored as `metadata.callId`. A tool written as `async function*` keeps streaming, and is logged when its stream ends. Any other record of tools with an `execute(input, options)` function works the same way.
+
+## Any other framework
+
+`auditTool` wraps one function:
+
+```ts
+import { auditTool } from "opentrail/agent";
+
+const sendInvoice = auditTool(audit, "send_invoice", (args: { id: string }) => send(args.id), {
+  agent: { id: "billing-bot" },
+});
+```
+
+## Options
+
+| Option | Default | |
+| --- | --- | --- |
+| `agent` | the token's client id, then the client's name (MCP) | `{ id, name? }`, or a function of the call. Required for `opentrailTools` and `auditTool`. |
+| `onBehalfOf` | the user in the context | The user the agent acts for. |
+| `organizationId` | the organization in the context | The tenant. |
+| `action` | `"tool.called"` | One action, a map such as `{ send_invoice: "invoice.sent" }`, or a function of the call. |
+| `target` | none | The record the call was about: `(call) => ({ type: "invoice", id: call.arguments.id })`. |
+| `arguments` | `true` | Keep the arguments in `metadata.arguments`. Arguments over 8 kB as JSON are left out and their size is kept. |
+| `metadata` | none | Extra metadata from the finished call, such as a short summary of `call.result`. |
+| `source` | `"mcp"` or `"agent"` | `context.source` for the call and everything it logs. |
+
+The functions get the call: `tool`, `arguments`, `callId`, `auth` (MCP) and `extra`, what the framework passed next to the arguments. `target` and `metadata` also get `outcome`, `result`, `error` and `durationMs`.
+
+## Feed wording and strict actions
+
+`agentActions` declares `tool.called` with the wording `{actor} used a tool`. Spread it into your actions, which `strictActions` needs:
+
+```ts
+import { agentActions } from "opentrail/agent";
+
+const actions = defineActions({ ...agentActions, "invoice.sent": { target: "invoice" } });
+```
+
+## When a log write fails
+
+The call is logged after the tool ends. With the default `onError: "warn"`, a failed write logs a warning and the tool's result goes back to the agent as usual. With `onError: "throw"`, the call fails even though the tool ran, so the agent may retry it.

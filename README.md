@@ -68,6 +68,7 @@ Everything ships in `opentrail`. Import what you use; the ORMs, Better Auth, Rea
 | `opentrail/splunk`      | `splunkSink`, which sends events to Splunk's HTTP Event Collector with CIM field names and optional indexer acknowledgment                                                 |
 | `opentrail/s3`          | `s3Sink`, which archives events to S3, R2 or MinIO with optional Object Lock, and `archiveCheckpoints`                                                                     |
 | `opentrail/metrics`     | `deliveryMetrics`, which exports each sink's lag, waiting events and failed tries as OpenTelemetry metrics from your own meter                                             |
+| `opentrail/agent`       | `opentrailMcp`, `opentrailTools` and `auditTool`, which log each tool call an AI agent makes, as the agent acting for the user                                             |
 | `opentrail/react`       | `createOpentrailClient`, `ActivityFeed`, `ActivityItem`, `ChangeList` and the headless `useActivity` hook, plus a shadcn/ui version to copy into your app                  |
 | `opentrail/explorer`    | `LogExplorer` and the headless `useLogExplorer` hook: search, filter, open and download events, plus a shadcn/ui version                                                   |
 | `opentrail/test-utils`  | `runAdapterTests()`, the shared suite every adapter must pass                                                                                                              |
@@ -172,6 +173,10 @@ export const POST = withOpentrail(
 // Anywhere else: jobs, server actions, scripts
 await audit.withContext({ actor: { type: "system", id: "billing-job" } }, () => runJob());
 
+// AI agents: every MCP tool call runs as the agent, for the signed-in user, and is logged
+import { opentrailMcp } from "opentrail/agent";
+opentrailMcp(audit, mcpServer, { agent: { id: "billing-mcp", name: "Billing assistant" } });
+
 // Through a queue: the worker's events keep the person who started the work
 const producer = kafkaProducer(audit, kafka.producer()); // adds a header signed with contextSecret
 await consumer.run({ eachMessage: kafkaSource(audit, ({ message }) => payInvoice(message)) });
@@ -200,10 +205,10 @@ runAdapterTests(() => myAdapter(db), { reset: () => db.exec("delete from audit_e
 4. **Prisma** (done): adapter, `opentrail generate --adapter prisma`, and `opentrailExtension` auto-capture.
 5. **Docs, examples and 0.1.0** (ready, not published): the docs site, the Next.js invoices example with browser tests, a security review and the release setup.
 6. **One package** (ready, not published): everything in `opentrail` with subpath imports, and a per-user limit for the feed.
-7. **Plugins and enterprise features** (ready, not published): context through queues, sinks and delivery, traces, signed checkpoints, retention and export, security tool formats with the Datadog, Splunk and S3 sinks, delivery health numbers, the Kysely adapter with `opentrail migrate`, and Express, Fastify, NestJS and tRPC helpers.
+7. **Plugins and enterprise features** (ready, not published): context through queues, sinks and delivery, traces, signed checkpoints, retention and export, security tool formats with the Datadog, Splunk and S3 sinks, delivery health numbers, `opentrail/agent` for AI agent tool calls, the Kysely adapter with `opentrail migrate`, and Express, Fastify, NestJS and tRPC helpers.
 8. **Log explorer and compliance** (ready, not published): `opentrail/explorer` to search, filter and download events, with each customer seeing only their organization, and a compliance page in the docs.
 
-Next: per-person encryption so one person's details can be erased, and recording what AI agents do. Later: a MongoDB adapter, more SIEM sinks such as Sentinel and Elastic, and saved searches with alerts.
+Next: per-person encryption so one person's details can be erased. Later: a MongoDB adapter, more SIEM sinks such as Sentinel and Elastic, and saved searches with alerts.
 
 ## Development
 

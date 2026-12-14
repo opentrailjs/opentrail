@@ -29,6 +29,7 @@ const BUDGETS: Record<string, number> = {
   fastify: 5,
   nestjs: 5,
   trpc: 5,
+  agent: 4,
 };
 
 /**

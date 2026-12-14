@@ -42,6 +42,7 @@ export default defineConfig([
       datadog: "src/datadog/index.ts",
       metrics: "src/metrics/index.ts",
       splunk: "src/splunk/index.ts",
+      agent: "src/agent/index.ts",
       "test-utils": "src/test-utils/index.ts",
     },
     format: ["esm", "cjs"],

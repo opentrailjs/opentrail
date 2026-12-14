@@ -46,6 +46,7 @@ await audit.log({
 | `opentrail/splunk`      | `splunkSink` for Splunk's HTTP Event Collector                                                                                   |
 | `opentrail/s3`          | `s3Sink` and `archiveCheckpoints` for S3, R2 and MinIO                                                                           |
 | `opentrail/metrics`     | `deliveryMetrics` for OpenTelemetry                                                                                              |
+| `opentrail/agent`       | `opentrailMcp`, `opentrailTools` and `auditTool` for AI agent tool calls                                                         |
 | `opentrail/react`       | `ActivityFeed`, `useActivity` and the client                                                                                     |
 | `opentrail/explorer`    | `LogExplorer` and `useLogExplorer`                                                                                               |
 | `opentrail/test-utils`  | The shared test suite every adapter passes                                                                                       |

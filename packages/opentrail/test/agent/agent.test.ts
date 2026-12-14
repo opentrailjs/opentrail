@@ -1,0 +1,398 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { InMemoryTransport as InMemoryTransportV2, McpServer as McpServerV2 } from "@modelcontextprotocol/server";
+import { generateText, jsonSchema, streamText, tool } from "ai";
+import { MockLanguageModelV4 } from "ai/test";
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+import { defineActions } from "../../src/actions";
+import { memoryAdapter } from "../../src/adapters/memory";
+import { agentActions, auditTool, opentrailMcp, opentrailTools } from "../../src/agent";
+import { opentrail } from "../../src/opentrail";
+import type { AuditEvent } from "../../src/types";
+
+const bot = { id: "billing-bot", name: "Billing bot" };
+const user = { type: "user" as const, id: "u1", name: "Abebe" };
+
+function make() {
+  return opentrail({ database: memoryAdapter(), onError: "throw" });
+}
+
+async function events(audit: { query(): Promise<{ events: AuditEvent[] }> }) {
+  return (await audit.query()).events.reverse();
+}
+
+describe("auditTool", () => {
+  it("logs the call as the agent, acting for the signed-in user", async () => {
+    const audit = make();
+    const send = auditTool(
+      audit,
+      "send_invoice",
+      async (args: { invoiceId: string; apiKey: string }) => {
+        // Changes the tool makes are the agent's too, in the same trace.
+        await audit.log({ action: "invoice.sent", target: { type: "invoice", id: args.invoiceId } });
+        return { sent: true };
+      },
+      { agent: bot },
+    );
+
+    const result = await audit.withContext({ actor: user, organizationId: "org_1", requestId: "r1" }, () =>
+      send({ invoiceId: "inv_1", apiKey: "sk_live_1" }),
+    );
+    expect(result).toEqual({ sent: true });
+
+    const [inner, call] = await events(audit);
+    const agent = { type: "agent", id: "billing-bot", name: "Billing bot", onBehalfOf: "u1" };
+    expect(inner).toMatchObject({ action: "invoice.sent", actor: agent, organizationId: "org_1" });
+    expect(call).toMatchObject({
+      action: "tool.called",
+      outcome: "success",
+      actor: agent,
+      organizationId: "org_1",
+      context: { requestId: "r1", source: "agent" },
+      metadata: { tool: "send_invoice", arguments: { invoiceId: "inv_1", apiKey: "[REDACTED]" } },
+    });
+    expect(call?.metadata?.durationMs).toEqual(expect.any(Number));
+    expect(inner?.context?.traceId).toMatch(/^[0-9a-f]{32}$/);
+    expect(call?.context?.traceId).toBe(inner?.context?.traceId);
+  });
+
+  it("keeps a trace id that is already set, and the context after the call", async () => {
+    const audit = make();
+    const ping = auditTool(audit, "ping", () => "pong", { agent: bot });
+    await audit.withContext({ actor: user, traceId: "trace_1" }, async () => {
+      await ping(undefined);
+      expect(audit.context()?.actor).toEqual(user);
+    });
+    const [call] = await events(audit);
+    expect(call?.context?.traceId).toBe("trace_1");
+  });
+
+  it("logs a failure with the error and rethrows it", async () => {
+    const audit = make();
+    const refund = auditTool(
+      audit,
+      "refund",
+      () => {
+        throw new Error("Card declined");
+      },
+      { agent: bot },
+    );
+    await expect(refund({})).rejects.toThrow("Card declined");
+    const [call] = await events(audit);
+    expect(call).toMatchObject({ outcome: "failure", actor: { type: "agent", id: "billing-bot" } });
+    expect(call?.metadata?.error).toBe("Card declined");
+    expect(call?.actor.onBehalfOf).toBeUndefined();
+  });
+
+  it("names actions per tool, adds a target and metadata, and can leave out arguments", async () => {
+    const audit = opentrail({
+      database: memoryAdapter(),
+      onError: "throw",
+      strictActions: true,
+      actions: defineActions({ ...agentActions, "invoice.sent": { target: "invoice" } }),
+    });
+    const options = {
+      agent: () => bot,
+      onBehalfOf: () => "u9",
+      organizationId: () => "org_9",
+      action: { send_invoice: "invoice.sent" },
+      target: (call: { arguments: unknown }) => ({
+        type: "invoice",
+        id: (call.arguments as { id: string }).id,
+      }),
+      metadata: (call: { result?: unknown }) => ({ total: (call.result as { total: number }).total }),
+      arguments: false,
+      source: "assistant",
+    };
+    const send = auditTool(audit, "send_invoice", (args: { id: string }) => ({ ...args, total: 40 }), options);
+    const look = auditTool(audit, "look_up", (args: { id: string }) => ({ ...args, total: 0 }), options);
+    await send({ id: "inv_2" });
+    await look({ id: "inv_3" });
+    const [sent, looked] = await events(audit);
+    expect(sent).toMatchObject({
+      action: "invoice.sent",
+      actor: { type: "agent", id: "billing-bot", onBehalfOf: "u9" },
+      organizationId: "org_9",
+      target: { type: "invoice", id: "inv_2" },
+      context: { source: "assistant" },
+      metadata: { tool: "send_invoice", total: 40 },
+    });
+    expect(sent?.metadata).not.toHaveProperty("arguments");
+    expect(looked?.action).toBe("tool.called");
+  });
+
+  it("leaves out arguments over 8 kB", async () => {
+    const audit = make();
+    const store = auditTool(audit, "store_note", (_args: { text: string }) => true, { agent: bot });
+    await store({ text: "x".repeat(9000) });
+    const [call] = await events(audit);
+    expect(call?.metadata?.arguments).toBe("[left out: 9011 characters]");
+  });
+
+  it("needs an agent", async () => {
+    const audit = make();
+    const run = auditTool(audit, "ping", () => "pong");
+    await expect(run(undefined)).rejects.toThrow(/No agent for the "ping" tool call/);
+    expect(await events(audit)).toHaveLength(0);
+  });
+
+  it("uses the agent in the context as onBehalfOf's source when a user isn't set", async () => {
+    const audit = make();
+    const ping = auditTool(audit, "ping", () => "pong", { agent: { id: "sub-agent" } });
+    await audit.withContext({ actor: { type: "agent", id: "planner", onBehalfOf: "u1" } }, () => ping(undefined));
+    const [call] = await events(audit);
+    expect(call?.actor).toEqual({ type: "agent", id: "sub-agent", onBehalfOf: "u1" });
+  });
+});
+
+const usage = {
+  inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
+  outputTokens: { total: 1, text: 1, reasoning: 0 },
+};
+
+function toolCallModel(toolName: string, input: unknown) {
+  return new MockLanguageModelV4({
+    doGenerate: {
+      content: [{ type: "tool-call", toolCallId: "call_1", toolName, input: JSON.stringify(input) }],
+      finishReason: { unified: "tool-calls", raw: "tool_calls" },
+      usage,
+      warnings: [],
+    },
+    doStream: {
+      stream: new ReadableStream({
+        start(controller) {
+          controller.enqueue({ type: "stream-start", warnings: [] });
+          controller.enqueue({ type: "tool-call", toolCallId: "call_1", toolName, input: JSON.stringify(input) });
+          controller.enqueue({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" }, usage });
+          controller.close();
+        },
+      }),
+    },
+  });
+}
+
+describe("opentrailTools (AI SDK)", () => {
+  it("logs each tool call with the AI SDK's call id", async () => {
+    const audit = make();
+    const tools = opentrailTools(
+      audit,
+      {
+        sendInvoice: tool({
+          description: "Send an invoice",
+          inputSchema: z.object({ id: z.string() }),
+          execute: async ({ id }) => {
+            await audit.log({ action: "invoice.sent", target: { type: "invoice", id } });
+            return { sent: id };
+          },
+        }),
+        // A tool without execute is passed through.
+        ask: tool({ description: "Ask the user", inputSchema: z.object({ question: z.string() }) }),
+      },
+      { agent: { id: "support-bot" } },
+    );
+    expect(tools.ask.execute).toBeUndefined();
+
+    const result = await audit.withContext({ actor: user }, () =>
+      generateText({ model: toolCallModel("sendInvoice", { id: "inv_1" }), tools, prompt: "Send inv_1" }),
+    );
+    expect(result.toolResults[0]?.output).toEqual({ sent: "inv_1" });
+
+    const [inner, call] = await events(audit);
+    expect(inner).toMatchObject({ action: "invoice.sent", actor: { type: "agent", id: "support-bot" } });
+    expect(call).toMatchObject({
+      action: "tool.called",
+      outcome: "success",
+      actor: { type: "agent", id: "support-bot", onBehalfOf: "u1" },
+      context: { source: "agent" },
+      metadata: { tool: "sendInvoice", callId: "call_1", arguments: { id: "inv_1" } },
+    });
+  });
+
+  it("keeps a streaming tool streaming, and logs when the stream ends", async () => {
+    const audit = make();
+    const tools = opentrailTools(
+      audit,
+      {
+        report: tool({
+          inputSchema: jsonSchema<{ month: string }>({
+            type: "object",
+            properties: { month: { type: "string" } },
+            required: ["month"],
+          }),
+          async *execute({ month }) {
+            yield { status: "working" as const };
+            await audit.log({ action: "report.created", target: { type: "report", id: month } });
+            yield { status: "done" as const, month };
+          },
+        }),
+      },
+      { agent: { id: "support-bot" } },
+    );
+
+    const result = streamText({ model: toolCallModel("report", { month: "2026-11" }), tools, prompt: "Report" });
+    const outputs = (await result.toolResults).map((r) => r.output);
+    expect(outputs).toEqual([{ status: "done", month: "2026-11" }]);
+
+    const [inner, call] = await events(audit);
+    expect(inner).toMatchObject({ action: "report.created", actor: { type: "agent", id: "support-bot" } });
+    expect(call).toMatchObject({ action: "tool.called", outcome: "success", metadata: { tool: "report" } });
+    expect(call?.context?.traceId).toBe(inner?.context?.traceId);
+  });
+
+  it("logs a streaming tool that fails", async () => {
+    const audit = make();
+    const tools = opentrailTools(
+      audit,
+      {
+        report: {
+          async *execute() {
+            yield 1;
+            throw new Error("Out of paper");
+          },
+        },
+      },
+      { agent: bot },
+    );
+    const it = (tools.report.execute as () => AsyncIterable<unknown>)()[Symbol.asyncIterator]();
+    expect(await it.next()).toEqual({ value: 1, done: false });
+    await expect(it.next()).rejects.toThrow("Out of paper");
+    const [call] = await events(audit);
+    expect(call).toMatchObject({ outcome: "failure", metadata: { error: "Out of paper" } });
+  });
+});
+
+async function connectV1(server: McpServer, clientName = "claude-desktop") {
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: clientName, version: "1.0.0" });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  return client;
+}
+
+describe("opentrailMcp (MCP SDK version 1)", () => {
+  function setup(options: Parameters<typeof opentrailMcp>[2] = {}) {
+    const audit = make();
+    const server = opentrailMcp(audit, new McpServer({ name: "billing", version: "1.0.0" }), options);
+    server.registerTool("send_invoice", { inputSchema: { id: z.string(), token: z.string() } }, async ({ id }) => {
+      await audit.log({ action: "invoice.sent", target: { type: "invoice", id } });
+      return { content: [{ type: "text", text: `Sent ${id}` }] };
+    });
+    server.registerTool("void_invoice", { inputSchema: { id: z.string() } }, async () => ({
+      isError: true,
+      content: [{ type: "text", text: "Invoice is already paid" }],
+    }));
+    server.registerTool("crash", {}, async () => {
+      throw new Error("Database is down");
+    });
+    // The deprecated tool() form is wrapped too.
+    server.tool("status", async () => ({ content: [{ type: "text", text: "ok" }] }));
+    return { audit, server };
+  }
+
+  it("logs a tool call as the connected client when no agent is given", async () => {
+    const { audit, server } = setup();
+    const client = await connectV1(server);
+    const result = await client.callTool({ name: "send_invoice", arguments: { id: "inv_1", token: "t_1" } });
+    expect(result.content).toEqual([{ type: "text", text: "Sent inv_1" }]);
+
+    const [inner, call] = await events(audit);
+    expect(inner).toMatchObject({ action: "invoice.sent", actor: { type: "agent", id: "claude-desktop" } });
+    expect(call).toMatchObject({
+      action: "tool.called",
+      outcome: "success",
+      actor: { type: "agent", id: "claude-desktop" },
+      context: { source: "mcp" },
+      metadata: { tool: "send_invoice", arguments: { id: "inv_1", token: "[REDACTED]" } },
+    });
+    expect(call?.metadata?.callId).toEqual(expect.any(String));
+    expect(call?.context?.traceId).toBe(inner?.context?.traceId);
+  });
+
+  it("counts isError results and thrown errors as failures", async () => {
+    const { audit, server } = setup({ agent: bot });
+    const client = await connectV1(server);
+    const voided = await client.callTool({ name: "void_invoice", arguments: { id: "inv_1" } });
+    expect(voided.isError).toBe(true);
+    const crashed = await client.callTool({ name: "crash" });
+    expect(crashed.isError).toBe(true);
+    await client.callTool({ name: "status" });
+
+    const [voidCall, crashCall, statusCall] = await events(audit);
+    expect(voidCall).toMatchObject({
+      outcome: "failure",
+      actor: { id: "billing-bot", name: "Billing bot" },
+      metadata: { tool: "void_invoice", error: "Invoice is already paid" },
+    });
+    expect(crashCall).toMatchObject({ outcome: "failure", metadata: { tool: "crash", error: "Database is down" } });
+    expect(crashCall?.metadata).not.toHaveProperty("arguments");
+    expect(statusCall).toMatchObject({ outcome: "success", metadata: { tool: "status" } });
+  });
+
+  it("reads the agent and the user from the access token", async () => {
+    const audit = make();
+    const server = opentrailMcp(audit, new McpServer({ name: "billing", version: "1.0.0" }), {
+      onBehalfOf: (call) => call.auth?.extra?.userId as string | undefined,
+    });
+    server.registerTool("ping", {}, async () => ({ content: [{ type: "text", text: "pong" }] }));
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    // What a server with token auth hands to every request.
+    const send = clientTransport.send.bind(clientTransport);
+    clientTransport.send = (message, options) =>
+      send(message, {
+        ...options,
+        authInfo: { token: "t", clientId: "client_42", scopes: ["invoices"], extra: { userId: "u7" } },
+      });
+    const client = new Client({ name: "some-client", version: "1.0.0" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    await client.callTool({ name: "ping" });
+    const [call] = await events(audit);
+    expect(call?.actor).toEqual({ type: "agent", id: "client_42", onBehalfOf: "u7" });
+  });
+
+  it("wraps a server once", async () => {
+    const audit = make();
+    const server = new McpServer({ name: "billing", version: "1.0.0" });
+    opentrailMcp(audit, server, { agent: bot });
+    opentrailMcp(audit, server, { agent: bot });
+    server.registerTool("ping", {}, async () => ({ content: [{ type: "text", text: "pong" }] }));
+    const client = await connectV1(server);
+    await client.callTool({ name: "ping" });
+    expect(await events(audit)).toHaveLength(1);
+  });
+});
+
+describe("opentrailMcp (MCP SDK version 2)", () => {
+  it("logs tool calls on a @modelcontextprotocol/server McpServer", async () => {
+    const audit = make();
+    const server = opentrailMcp(audit, new McpServerV2({ name: "billing", version: "2.0.0" }), { agent: bot });
+    server.registerTool("send_invoice", { inputSchema: z.object({ id: z.string() }) }, async ({ id }) => {
+      await audit.log({ action: "invoice.sent", target: { type: "invoice", id } });
+      return { content: [{ type: "text", text: `Sent ${id}` }] };
+    });
+    server.registerTool("void_invoice", {}, async () => ({
+      isError: true,
+      content: [{ type: "text", text: "Invoice is already paid" }],
+    }));
+
+    const [clientTransport, serverTransport] = InMemoryTransportV2.createLinkedPair();
+    const client = new Client({ name: "claude-desktop", version: "1.0.0" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    await audit.withContext({ actor: user }, async () => {
+      await client.callTool({ name: "send_invoice", arguments: { id: "inv_1" } });
+      await client.callTool({ name: "void_invoice" });
+    });
+
+    const [inner, sent, voided] = await events(audit);
+    const actor = { type: "agent", id: "billing-bot", name: "Billing bot" };
+    expect(inner).toMatchObject({ action: "invoice.sent", actor });
+    expect(sent).toMatchObject({
+      action: "tool.called",
+      outcome: "success",
+      actor,
+      metadata: { tool: "send_invoice", arguments: { id: "inv_1" } },
+    });
+    expect(sent?.metadata?.callId).toEqual(expect.any(String));
+    expect(voided).toMatchObject({ outcome: "failure", metadata: { error: "Invoice is already paid" } });
+  });
+});
