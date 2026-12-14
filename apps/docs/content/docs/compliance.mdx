@@ -1,0 +1,176 @@
+---
+title: Compliance
+description: Which SOC 2, ISO 27001, HIPAA and GDPR questions Opentrail helps you answer, and what is still up to you.
+icon: ClipboardCheck
+---
+
+Security reviewers and auditors ask the same questions about audit logs: what gets recorded, who can read it, whether anyone can change it, how long it is kept and whether a customer can get a copy. This page maps each Opentrail feature to the controls those questions come from, so you can point a reviewer to the right place.
+
+<Callout type="warn" title="Opentrail doesn't make you compliant">
+  Opentrail is a library that runs inside your app. It is not certified against SOC 2, ISO 27001, HIPAA or GDPR, and using it doesn't make your app compliant with any of them. Your auditor assesses your whole system: your policies, your people, your infrastructure and how you set Opentrail up. This page is a guide to what Opentrail can help you show, not legal advice.
+</Callout>
+
+The control identifiers come from these documents:
+
+- **SOC 2**: the AICPA 2017 Trust Services Criteria, with the points of focus revised in 2022. `CC` criteria are the common criteria for security, `C` is confidentiality, `P` is privacy and `A` is availability.
+- **ISO 27001**: Annex A of ISO/IEC 27001:2022. The controls are described in ISO/IEC 27002:2022.
+- **HIPAA**: the Security Rule, 45 CFR Part 164 Subpart C.
+- **GDPR**: Regulation (EU) 2016/679.
+
+## At a glance
+
+A feature only helps once you turn it on. The last column names the page that shows how.
+
+| Feature | SOC 2 | ISO 27001 | HIPAA | GDPR | How |
+| ------- | ----- | --------- | ----- | ---- | --- |
+| Events record who, what, when, the result, the IP and the trace | CC7.2, CC7.3 | 8.15 | 164.312(b) | Art. 5(2) | [Concepts](/docs/concepts#the-event) |
+| Sign-ins, failed sign-ins, password changes | CC6.1, CC7.2 | 8.5, 8.15 | 164.308(a)(5)(ii)(C) | Art. 32 | [Better Auth](/docs/better-auth#what-it-records) |
+| Member added, removed, role changed | CC6.2, CC6.3 | 5.18, 8.2 | 164.308(a)(4)(ii)(C) | Art. 32 | [Better Auth](/docs/better-auth#what-it-records) |
+| Row changes with before and after values | CC7.2, CC8.1 | 8.15 | 164.312(b), 164.312(c)(1) | Art. 5(2) | [Drizzle](/docs/drizzle), [Prisma](/docs/prisma) |
+| Reads need `authorize`, limited to one organization or one person | CC6.1, CC6.3 | 5.15, 8.3 | 164.312(a)(1) | Art. 5(1)(f), Art. 32 | [The feed](/docs/feed#who-can-read-what) |
+| Redaction, hash mode, IP truncation | C1.1, P4.2 | 8.11 | 164.502(b) | Art. 5(1)(c), Art. 25 | [Concepts](/docs/concepts#redaction) |
+| Append-only guard | CC6.1, CC7.2 | 8.15, 5.33 | 164.312(c)(1) | Art. 5(1)(f) | [Tamper-proof log](/docs/tamper-proof#the-append-only-guard) |
+| Signed checkpoints and `opentrail verify` | CC7.2, CC4.1 | 8.15, 5.28, 5.33 | 164.312(c)(2) | Art. 5(1)(f) | [Tamper-proof log](/docs/tamper-proof) |
+| Signed context headers and webhooks | CC6.7 | 8.24 | 164.312(e)(2)(i) | Art. 32 | [Queues](/docs/queues), [Delivery](/docs/delivery#webhook-sink) |
+| Retention with `prune()` | C1.2, P4.2, P4.3 | 5.33, 8.10 | | Art. 5(1)(e) | [Retention](/docs/retention) |
+| Legal holds | | 5.28, 5.33 | | | [Retention](/docs/retention#legal-holds) |
+| Export as CSV or NDJSON, customer download | CC4.1, P5.1 | 5.28 | | Art. 15, Art. 20 | [Retention](/docs/retention#export) |
+| Sinks to Datadog, Kafka and webhooks, in OCSF | CC7.2, CC7.3 | 8.16, 5.25 | 164.308(a)(1)(ii)(D) | Art. 33 | [Security tools](/docs/security-tools) |
+| S3 archive with Object Lock | A1.2, CC6.1 | 8.13, 5.33 | 164.312(c)(1) | Art. 5(1)(f) | [Security tools](/docs/security-tools#s3-archive) |
+| Trace view and log explorer | CC7.3, CC7.4 | 5.25, 5.26, 8.16 | 164.308(a)(1)(ii)(D) | Art. 15 | [Log explorer](/docs/explorer) |
+
+An empty cell means the framework has no control that fits the feature well. The sections below say more for each framework.
+
+## Questions reviewers ask
+
+These are the audit-log questions that come up most in security questionnaires, with what to answer.
+
+**Do you log security-relevant activity?** Yes, if you log it. The [Better Auth plugin](/docs/better-auth) records sign-ins, failed sign-ins, sign-outs, password changes and resets, account deletion and organization membership. `withAudit` and `opentrailExtension` record changes to the tables you choose. Anything else, such as an admin exporting customer data or changing a setting, is an event you add with `audit.log()`.
+
+**What does each event contain?** The action, the result (success or failure), the actor and who they acted for, the record it happened to, the organization, the time, the IP address, the user agent, the request id and the trace id. See [The event](/docs/concepts#the-event).
+
+**Can anyone change or delete the logs?** With the [append-only guard](/docs/tamper-proof#the-append-only-guard), the database refuses `UPDATE` and `DELETE` on the audit tables, for the app's own user too. With [checkpoints](/docs/tamper-proof), `opentrail verify` finds any event that was changed, added or deleted by someone who got past the guard, and names it. Give the app's database user only `INSERT` and `SELECT` on the audit tables.
+
+**Who can read the logs?** Nobody, until you pass `authorize`. Customers see only their own organization, or only their own activity. Your own staff see more only through a separate handler whose `authorize` you limit to admins. See [The feed](/docs/feed#who-can-read-what).
+
+**Do the logs hold passwords, tokens or card numbers?** Redaction removes them by key name before an event is stored, at any depth. Secrets kept under ordinary key names are not caught, so add those keys yourself. See [Secrets in events](/docs/security#secrets-in-events).
+
+**How long are logs kept?** As long as you set in `retention.keep`. Old events are removed by `prune()`, except those under a legal hold. See [Retention](/docs/retention).
+
+**Can a customer get a copy of their logs?** Yes. `GET /export` and `client.download()` return the customer's own events as CSV or NDJSON, and the [log explorer](/docs/explorer) has a download button.
+
+**Are logs sent to your security monitoring?** If you add a sink. Opentrail sends committed events to Datadog, Kafka, RabbitMQ, a webhook or S3, in OCSF or CloudEvents if you choose, and retries until each one arrives. See [Security tools](/docs/security-tools).
+
+**Are logs backed up somewhere an admin can't change?** The [S3 sink](/docs/security-tools#s3-archive) with Object Lock in `COMPLIANCE` mode writes events and checkpoints to objects nobody can change or delete before the lock ends.
+
+## SOC 2
+
+### What Opentrail helps with
+
+- **CC7.2** (monitoring system components for anomalies): events for sign-ins, failed sign-ins, role changes and data changes, sent to your security tools by sinks.
+- **CC7.3** (evaluating security events): the log explorer and the trace view let your team search events and follow one request or job from start to end.
+- **CC7.4** (incident response): trace ids and export give you the record of what happened during an incident, and legal holds keep it from being removed.
+- **CC6.1** (logical access security): reads need `authorize`, the guard blocks edits to the log, and the S3 archive with Object Lock keeps a copy nobody can change.
+- **CC6.2 and CC6.3** (granting, changing and removing access): member added, member removed and role changed events show when access changed and who changed it.
+- **CC6.7** (moving information): context headers and webhook payloads are signed with HMAC-SHA256, so a queue or a receiver can check they weren't changed on the way.
+- **CC8.1** (change management): row changes with before and after values show who changed a record. It covers data in your app, not deployments of your code.
+- **CC4.1** (evaluating controls): `opentrail verify` is a check an auditor can run, and export gives them the events to sample.
+- **C1.1, C1.2, P4.2 and P4.3** (keeping and disposing of confidential and personal information): redaction keeps secrets out, and retention removes events once they are past `keep`.
+- **P5.1** (people's access to their own information): `ownActivity` and a feed limited to `{ actorId }` show each person their own activity.
+
+### What you still do
+
+- Write the policies the criteria ask for: what you log, how long you keep it, who reviews it and how often.
+- Review the events. SOC 2 asks that someone looks at them; Opentrail only records and sends them. Set alerts in your security tool.
+- Run `checkpoint()`, `prune()` and `startDelivery()` on a schedule, and keep evidence that they ran.
+- Keep the checkpoint secret, the redaction hash key and the context secret in a secret manager, and limit who can read them.
+- Keep a copy of the newest checkpoint hash outside the database. See [Keep a copy of the newest hash](/docs/tamper-proof#keep-a-copy-of-the-newest-hash).
+
+## ISO 27001
+
+### What Opentrail helps with
+
+- **8.15 Logging**: the control asks for logs that record activities, exceptions and other relevant events, and that are protected against tampering and unauthorized access. Events cover the first part. The guard, checkpoints and `authorize` cover the second.
+- **8.16 Monitoring activities**: sinks send events to the tools you watch, in OCSF where those tools read it.
+- **5.25 Assessment and decision on information security events** and **5.26 Response to information security incidents**: the log explorer, trace ids and export help you look into an event and record what happened.
+- **5.28 Collection of evidence**: export, legal holds and `opentrail verify` let you hand over events and show they weren't changed since they were written.
+- **5.33 Protection of records**: the guard, checkpoints, retention and the S3 archive with Object Lock protect the log from loss, change and early deletion.
+- **5.15 Access control** and **8.3 Information access restriction**: `authorize` limits who reads which events.
+- **5.18 Access rights** and **8.2 Privileged access rights**: membership and role change events record when rights were granted or removed. When an admin impersonates a user through Better Auth, the event records both people, with the admin as the actor and the user in `onBehalfOf`.
+- **8.5 Secure authentication**: sign-in, failed sign-in and password events. Opentrail records authentication; it doesn't do it.
+- **8.10 Information deletion**: `prune()` deletes events past `keep`, and records each removal.
+- **8.11 Data masking**: redaction, hash mode and IP truncation.
+- **8.13 Information backup**: the S3 archive keeps a copy outside the database.
+- **8.24 Use of cryptography**: SHA-256 hashes, HMAC-SHA256 signatures and constant-time checks through Web Crypto. The checkpoint and context secrets can be rotated by passing a list: the first one signs, all of them verify.
+
+### What you still do
+
+- **8.17 Clock synchronization**: `occurredAt` comes from the clock of the server that writes the event, not from the database. Keep your servers in sync with NTP, or events from different servers may appear in the wrong order.
+- Decide what to log, record it in your Statement of Applicability and your logging policy, and review the logs.
+- Protect the database, its backups and the secrets. Opentrail can't stop the database owner from dropping the guard, so keep checkpoints on and limit who owns the tables.
+- Log access to the logs themselves. Opentrail doesn't add an event when someone reads the feed or downloads an export. Add one in `authorize` or around `audit.export()` if your policy asks for it.
+
+## HIPAA
+
+The Security Rule applies when your app creates, receives, keeps or sends electronic protected health information (ePHI).
+
+### What Opentrail helps with
+
+- **164.312(b) Audit controls** (required): "record and examine activity in information systems that contain or use electronic protected health information". Events record the activity, and the log explorer lets you examine it.
+- **164.308(a)(1)(ii)(D) Information system activity review** (required): the explorer, export and sinks to your security tools give your team the records to review.
+- **164.308(a)(5)(ii)(C) Log-in monitoring** (addressable): sign-in and failed sign-in events.
+- **164.308(a)(4)(ii)(C) Access establishment and modification** (addressable): membership and role change events.
+- **164.312(a)(1) Access control** (standard): reads of the log need `authorize`.
+- **164.312(c)(1) Integrity** and **164.312(c)(2) Mechanism to authenticate ePHI** (addressable): row changes record who changed a record and how, and checkpoints with `opentrail verify` show the log itself wasn't changed.
+- **164.312(e)(2)(i) Integrity controls** for transmission (addressable): signed context headers and signed webhooks.
+- **164.502(b) Minimum necessary** (Privacy Rule): redaction and `ignore` keep fields out of events.
+
+### What you still do
+
+- **Keep ePHI out of events where you can.** `changes` and `metadata` copy what you give them. Use `ignore` on columns with health information, or hash mode, so the log doesn't become another place that holds ePHI.
+- **Retention**: HIPAA requires that you keep your security documentation for six years (164.316(b)(2)(i)), but it doesn't set a period for audit logs. Choose `keep` with your compliance team, and check your state's rules.
+- **Accounting of disclosures** (164.528) needs records of disclosures to people outside your organization. Audit events can help you build it, but Opentrail doesn't produce it.
+- Sign a business associate agreement with every service that receives events containing ePHI, including your sinks' destinations such as Datadog or an S3 provider.
+- Encrypt the database and its backups at rest, and use TLS to the database and to every sink. Opentrail doesn't encrypt events itself.
+
+## GDPR
+
+Audit events usually hold personal data: names, ids, IP addresses and user agents. GDPR applies to them like any other personal data.
+
+### What Opentrail helps with
+
+- **Art. 5(1)(c) Data minimisation**: redaction, `ignore`, `ip: "truncate"` or `ip: "off"`, and failed sign-ins for unknown emails stored without the email.
+- **Art. 5(1)(e) Storage limitation**: `retention.keep` and `prune()` remove events once you no longer need them.
+- **Art. 5(1)(f) Integrity and confidentiality** and **Art. 32 Security of processing**: `authorize` on reads, the guard, checkpoints and signed headers.
+- **Art. 5(2) Accountability**: the log is a record of who did what with personal data in your app.
+- **Art. 15 Right of access** and **Art. 20 Right to data portability**: a feed limited to `{ actorId }` shows a person their own activity, and export gives it to them as CSV or NDJSON.
+- **Art. 25 Data protection by design and by default**: secrets are redacted by default, and reads are refused until you write `authorize`.
+- **Art. 33 Notification of a personal data breach**: events in your security tools, trace ids and the log explorer help you find out what a breach touched, and when.
+
+### What you still do
+
+- **Erasure (Art. 17)**: the guard and checkpoints exist to stop events from being deleted, and that includes deleting one person's events early. Per-person encryption, which would let you erase a person without breaking the proof, is on the [roadmap](/docs/roadmap). Until then, keep personal data in events small (ids rather than names or emails), set a retention period, and decide with your legal advisor whether keeping audit records is covered by an exception in Art. 17(3), such as a legal obligation or legal claims.
+- **Records of processing activities (Art. 30)** are a document you write about your processing. The audit log doesn't replace it. List the audit log in it, with its purpose and retention period.
+- Have a lawful basis for keeping the log, usually legitimate interests or a legal obligation, and say so in your privacy notice.
+- Sign data processing agreements with sink destinations outside your own systems, and check where they store data if it leaves the EU.
+
+## Not covered yet
+
+Be ready to tell a reviewer about these:
+
+- Per-person encryption for erasure, and public-key signing for context headers. Both are on the [roadmap](/docs/roadmap).
+- The append-only guard isn't available for SQL Server. Give the app's user only `INSERT` and `SELECT` there.
+- Reads of the log, through the feed, the explorer or export, aren't logged unless you add an event.
+- The guard doesn't know about legal holds, so someone with database access could delete a held event. `opentrail verify` catches it.
+- Events written outside a transaction can be lost if the audit write fails; the change still goes through and a warning is logged. Write events in the same transaction when every change must have one.
+
+## Evidence for an auditor
+
+When an auditor asks you to show a control works, these are quick to produce:
+
+- The output of `opentrail verify`, run on the day.
+- The guard migration from `opentrail guard`, and a failed `UPDATE` against the audit table.
+- Your `opentrail()` config, showing `authorize`, `redact`, `retention` and `checkpoints`.
+- An export of a sample period, and the `audit_log.pruned` and `legal_hold.placed` events.
+- A screenshot of events arriving in your security tool, and the S3 bucket's Object Lock settings.
+- The grants on the audit tables, showing the app's user has only `INSERT` and `SELECT`.
