@@ -1,3 +1,4 @@
+import type { DeliveryHealth, DeliveryHealthOptions } from "./delivery-health";
 import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
 import { idTimestamp, minIdAt } from "./id";
@@ -37,6 +38,8 @@ export interface SinkReport {
   error?: unknown;
   /** When the sink will be tried again, after a failure. */
   retryAt?: Date;
+  /** `true` when the sink was skipped because its next try isn't due yet. `error` is then the last one, not a new one. */
+  waiting?: boolean;
 }
 
 export interface DeliveryReport {
@@ -48,6 +51,12 @@ export interface StartDeliveryOptions extends DeliverOptions {
   every?: Duration;
   /** Stops delivery when aborted, like calling `stop()`. */
   signal?: AbortSignal;
+  /**
+   * Called after each run with what every sink sent and whether it failed,
+   * for example to count sends and failures in your metrics. An error it
+   * throws is logged and delivery goes on.
+   */
+  onReport?: (report: DeliveryReport) => void | Promise<void>;
 }
 
 export interface DeliveryWorker {
@@ -81,7 +90,7 @@ interface Deps {
   ensureInit(): Promise<void>;
 }
 
-function readMark(row: Record<string, unknown> | null, sinkId: string): DeliveryMark | null {
+export function readMark(row: Record<string, unknown> | null, sinkId: string): DeliveryMark | null {
   if (!row) return null;
   let recent: unknown = row.recent;
   if (typeof recent === "string") recent = JSON.parse(recent);
@@ -191,6 +200,7 @@ export function createDelivery(deps: Deps) {
     }
     if (!opts.force && mark.nextAttemptAt && mark.nextAttemptAt.getTime() > Date.now()) {
       report.retryAt = mark.nextAttemptAt;
+      report.waiting = true;
       if (mark.lastError) report.error = new Error(mark.lastError);
       return report;
     }
@@ -250,15 +260,18 @@ export function createDelivery(deps: Deps) {
     return report;
   }
 
+  function chooseSinks(ids: string[] | undefined) {
+    if (!ids) return sinks;
+    const unknown = ids.filter((id) => !sinks.some((s) => s.id === id));
+    if (unknown.length > 0) throw new OpentrailError("CONFIG", `No sink plugin with the id "${unknown[0]}".`);
+    return sinks.filter((s) => ids.includes(s.id));
+  }
+
   async function deliver(opts: DeliverOptions = {}): Promise<DeliveryReport> {
     await deps.ensureInit();
     if (sinks.length === 0) return { sinks: [] };
     requireAdapter();
-    const chosen = opts.sinks ? sinks.filter((s) => opts.sinks?.includes(s.id)) : sinks;
-    if (opts.sinks) {
-      const unknown = opts.sinks.filter((id) => !sinks.some((s) => s.id === id));
-      if (unknown.length > 0) throw new OpentrailError("CONFIG", `No sink plugin with the id "${unknown[0]}".`);
-    }
+    const chosen = chooseSinks(opts.sinks);
     const reports: SinkReport[] = [];
     for (const s of chosen) reports.push(await runSink(s, opts));
     return { sinks: reports };
@@ -271,9 +284,24 @@ export function createDelivery(deps: Deps) {
     return run;
   }
 
+  /** Reads where each sink stands. The code that counts loads on first use. */
+  async function health(opts: DeliveryHealthOptions = {}): Promise<DeliveryHealth> {
+    await deps.ensureInit();
+    if (sinks.length === 0) return { ok: true, checkedAt: new Date(), sinks: [] };
+    const adapter = requireAdapter();
+    const chosen = chooseSinks(opts.sinks);
+    const marks = [];
+    for (const s of chosen) {
+      marks.push({ id: s.id, sink: s.sink, mark: readMark(await adapter.getRow(deps.tableName, s.id), s.id) });
+    }
+    const { readDeliveryHealth } = await import("./delivery-health");
+    return readDeliveryHealth(adapter, marks, deps.window, opts);
+  }
+
   return {
     sinkCount: sinks.length,
     deliver: deliverQueued,
+    health,
     start(opts: StartDeliveryOptions = {}): DeliveryWorker {
       const every = parseDuration(opts.every ?? "5s", "startDelivery every");
       if (sinks.length === 0) throw new OpentrailError("CONFIG", "startDelivery() needs at least one sink plugin.");
@@ -285,9 +313,18 @@ export function createDelivery(deps: Deps) {
 
       const loop = async () => {
         while (!stopped) {
-          current = deliverQueued(opts).catch((error) => {
-            deps.logger.warn("[opentrail] Delivery failed.", error);
-          });
+          current = deliverQueued(opts).then(
+            async (report) => {
+              try {
+                await opts.onReport?.(report);
+              } catch (error) {
+                deps.logger.warn("[opentrail] startDelivery onReport failed.", error);
+              }
+            },
+            (error) => {
+              deps.logger.warn("[opentrail] Delivery failed.", error);
+            },
+          );
           await current;
           if (stopped) break;
           await new Promise<void>((resolve) => {

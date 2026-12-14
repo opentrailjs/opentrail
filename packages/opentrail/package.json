@@ -34,7 +34,8 @@
     "fastify",
     "nestjs",
     "trpc",
-    "audit-log-viewer"
+    "audit-log-viewer",
+    "opentelemetry"
   ],
   "sideEffects": false,
   "files": [
@@ -225,6 +226,16 @@
       "require": {
         "types": "./dist/datadog.d.cts",
         "default": "./dist/datadog.cjs"
+      }
+    },
+    "./metrics": {
+      "import": {
+        "types": "./dist/metrics.d.ts",
+        "default": "./dist/metrics.js"
+      },
+      "require": {
+        "types": "./dist/metrics.d.cts",
+        "default": "./dist/metrics.cjs"
       }
     },
     "./s3": {

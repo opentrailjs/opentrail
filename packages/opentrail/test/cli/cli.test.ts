@@ -350,3 +350,72 @@ export const audit = opentrail({ database: memoryAdapter() });
     expect(flags.stderr.join("")).toContain("leave out --adapter");
   });
 });
+
+describe("opentrail health", () => {
+  const src = join(__dirname, "../../src");
+  const config = `
+import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
+import { memoryAdapter } from ${JSON.stringify(join(src, "adapters/memory.ts"))};
+import { definePlugin } from ${JSON.stringify(join(src, "plugin.ts"))};
+export const state = { fail: false };
+const sink = (id) => definePlugin({
+  id,
+  sink: {
+    retry: { base: "1m" },
+    async send() {
+      if (id === "siem" && state.fail) throw new Error("connection refused");
+    },
+  },
+});
+export const database = memoryAdapter();
+export const audit = opentrail({ database, plugins: [sink("webhook"), sink("siem")] });
+`;
+
+  it("prints each sink and exits with 1 when one is failing", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const file = join(cwd, "audit.mjs");
+    writeFileSync(file, config);
+    const { audit, state } = await import(file);
+    await audit.log({ action: "invoice.created" });
+
+    const fresh = io(cwd);
+    expect(await run(["health", "--config", "audit.mjs"], fresh)).toBe(0);
+    expect(fresh.stdout.join("")).toMatch(/^Sink {5}Status {2}Lag +Waiting\nwebhook +ok +\S+ +1 +not started yet\n/);
+
+    await audit.deliver();
+    state.fail = true;
+    await audit.log({ action: "invoice.paid" });
+    await audit.deliver();
+    const failing = io(cwd);
+    expect(await run(["health", "--config", "audit.mjs", "--behind-after", "5m"], failing)).toBe(1);
+    const text = failing.stderr.join("");
+    expect(text).toMatch(/webhook +ok +0ms +0/);
+    expect(text).toMatch(/siem +failing +\S+ +1 +1 failed try: connection refused \(next try /);
+
+    const json = io(cwd);
+    expect(await run(["health", "--config", "audit.mjs", "--json"], json)).toBe(1);
+    const parsed = JSON.parse(json.stdout.join(""));
+    expect(parsed.ok).toBe(false);
+    expect(parsed.sinks.map((s: { id: string; status: string }) => `${s.id}:${s.status}`)).toEqual([
+      "webhook:ok",
+      "siem:failing",
+    ]);
+  });
+
+  it("needs --config, and says when there are no sinks", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const t = io(cwd);
+    expect(await run(["health"], t)).toBe(1);
+    expect(t.stderr.join("")).toContain("health needs --config");
+    writeFileSync(
+      join(cwd, "plain.mjs"),
+      `import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
+import { memoryAdapter } from ${JSON.stringify(join(src, "adapters/memory.ts"))};
+export const audit = opentrail({ database: memoryAdapter() });
+`,
+    );
+    const none = io(cwd);
+    expect(await run(["health", "--config", "plain.mjs"], none)).toBe(0);
+    expect(none.stdout.join("")).toBe("There are no sink plugins to deliver to.\n");
+  });
+});

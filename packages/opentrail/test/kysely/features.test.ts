@@ -110,10 +110,19 @@ for (const target of kyselyDatabases) {
       sink.state.fail = true;
       await audit.log({ action: "invoice.paid" });
       expect((await audit.deliver()).sinks[0]?.error).toBeInstanceOf(Error);
+      expect((await audit.deliveryHealth()).sinks[0]).toMatchObject({
+        id: "webhook-test",
+        status: "failing",
+        started: true,
+        pending: 1,
+        failures: 1,
+        lastError: "down",
+      });
       sink.state.fail = false;
       expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 1, caughtUp: true });
       expect((await audit.deliver()).sinks[0]?.sent).toBe(0);
       expect(sink.received).toHaveLength(7);
+      expect((await audit.deliveryHealth()).sinks[0]).toMatchObject({ status: "ok", pending: 0, lag: 0, failures: 0 });
     });
 
     it("signs checkpoints that verify, and names an event changed in the database", async () => {

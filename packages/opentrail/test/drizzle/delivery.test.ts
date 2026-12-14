@@ -93,12 +93,21 @@ for (const target of testDatabases) {
       const [failedMark] = await db.select().from(marks);
       expect(failedMark).toMatchObject({ attempts: 1, lastError: "down", position: received[5]?.id });
       expect(failedMark.nextAttemptAt).toBeInstanceOf(Date);
+      expect((await audit.deliveryHealth()).sinks[0]).toMatchObject({
+        id: "webhook-test",
+        status: "failing",
+        started: true,
+        pending: 2,
+        failures: 1,
+        lastError: "down",
+      });
 
       state.fail = false;
       expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 2, caughtUp: true });
       expect(new Set(received.map((e) => e.id)).size).toBe(8);
       expect(received).toHaveLength(8);
       expect((await audit.deliver()).sinks[0]?.sent).toBe(0);
+      expect((await audit.deliveryHealth()).sinks[0]).toMatchObject({ status: "ok", pending: 0, lag: 0, failures: 0 });
     });
 
     it("never sends an event whose transaction rolled back, and sends one once it commits", async (t) => {

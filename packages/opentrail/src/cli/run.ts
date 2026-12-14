@@ -8,6 +8,7 @@ import { generateDrizzleSchema } from "../drizzle/generate";
 import { appendOnlyGuard } from "../guard";
 import { generateKyselySchema } from "../kysely/sql";
 import type { Opentrail, OpentrailOptions } from "../opentrail";
+import type { Duration } from "../plugin";
 import { generatePrismaModel } from "../prisma/generate";
 import { DEFAULT_RETENTION_TABLE } from "../retention-config";
 import { opentrailSchema } from "../schema";
@@ -30,6 +31,9 @@ Commands:
   prune        Remove events older than retention.keep, except those on legal
                hold. Needs --config, and the retention option in it.
   export       Write events to a file as CSV or NDJSON. Needs --config.
+  health       Show each sink's delivery lag, waiting events and failed tries.
+               Exits with 1 when a sink is failing or behind, for cron jobs and
+               health probes. Needs --config.
 
 Options:
   --adapter <name>     generate: drizzle, prisma or kysely. Default: drizzle
@@ -50,6 +54,9 @@ Options:
   --organization <id>  export: only this organization's events
   --from <date>        export: events at or after this ISO date
   --to <date>          export: events before this ISO date
+  --behind-after <t>   health: a sink is behind when its oldest waiting event
+                       is older than this, such as 30s, 5m or 1h. Default: 1m
+  --json               health: print the result as JSON
   --force              Overwrite the file if it exists
   -h, --help           Show this help
 `;
@@ -92,6 +99,8 @@ export async function run(argv: string[], io: Io): Promise<number> {
       return prune(values, io);
     case "export":
       return exportEvents(values, io);
+    case "health":
+      return health(values, io);
     default:
       io.err(`Unknown command "${command}".\n\n${HELP}`);
       return 1;
@@ -399,6 +408,61 @@ async function prune(values: Values, io: Io): Promise<number> {
   }
 }
 
+/** "1m 30s" style text for a lag in milliseconds. */
+function lagText(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return s % 60 ? `${m}m ${s % 60}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return m % 60 ? `${h}h ${m % 60}m` : `${h}h`;
+  return `${Math.floor(h / 24)}d`;
+}
+
+async function health(values: Values, io: Io): Promise<number> {
+  const audit = await requireInstance(values, io, "health", null);
+  if (!audit) return 1;
+  try {
+    const raw = values["behind-after"];
+    const behindAfter = raw === undefined ? undefined : /^\d+$/.test(raw) ? Number(raw) : raw;
+    const report = await audit.deliveryHealth(
+      behindAfter === undefined ? {} : { behindAfter: behindAfter as Duration },
+    );
+    if (values.json) {
+      io.out(`${JSON.stringify(report, null, 2)}\n`);
+      return report.ok ? 0 : 1;
+    }
+    if (report.sinks.length === 0) {
+      io.out("There are no sink plugins to deliver to.\n");
+      return 0;
+    }
+    const rows = report.sinks.map((s) => {
+      const pending = `${s.pending}${s.morePending ? "+" : ""}`;
+      let note = s.started ? "" : "not started yet";
+      if (s.status === "failing") {
+        note = `${s.failures} failed ${s.failures === 1 ? "try" : "tries"}: ${s.lastError ?? "unknown error"}`;
+        if (s.retryAt) note += ` (next try ${s.retryAt.toISOString()})`;
+      }
+      return [s.id, s.status, lagText(s.lag), pending, note];
+    });
+    const head = ["Sink", "Status", "Lag", "Waiting", ""];
+    const widths = head.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] as string).length)));
+    const line = (cells: string[]) =>
+      cells
+        .map((c, i) => (i === cells.length - 1 ? c : c.padEnd(widths[i] as number)))
+        .join("  ")
+        .trimEnd();
+    const text = [line(head), ...rows.map(line)].join("\n");
+    if (report.ok) io.out(`${text}\n`);
+    else io.err(`${text}\n`);
+    return report.ok ? 0 : 1;
+  } catch (error) {
+    io.err(errorText(error));
+    return 1;
+  }
+}
+
 async function exportEvents(values: Values, io: Io): Promise<number> {
   const format = values.format ?? "csv";
   if (format !== "csv" && format !== "ndjson") {
@@ -493,6 +557,8 @@ function parse(argv: string[]) {
       organization: { type: "string" },
       from: { type: "string" },
       to: { type: "string" },
+      "behind-after": { type: "string" },
+      json: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });

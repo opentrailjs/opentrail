@@ -61,6 +61,50 @@ When a sink fails, its mark stays where it was and the run moves on to the next 
 webhookSink({ url, retry: { base: "2s", max: "10m" } });
 ```
 
+## Delivery health
+
+`audit.deliveryHealth()` says where each sink stands, so you notice a sink that fell behind before events pile up. It reads the delivery and event tables and changes nothing, so any process can call it, not only the one that delivers.
+
+```ts
+const health = await audit.deliveryHealth({ behindAfter: "5m" });
+// { ok: false, checkedAt, sinks: [{ id: "siem", status: "failing", pending: 120, lag: 418000, failures: 3, lastError: "...", retryAt }] }
+```
+
+| Field         | Meaning                                                                 |
+| ------------- | ----------------------------------------------------------------------- |
+| `status`      | `ok`, `behind` (oldest waiting event older than `behindAfter`) or `failing` (the last try failed) |
+| `lag`         | Milliseconds since the oldest waiting event was made. `0` when caught up |
+| `pending`     | Events waiting, up to `maxPending` (1000). `morePending` is `true` above it |
+| `failures`    | Failed tries in a row, with `lastError` and `retryAt`                    |
+| `sentUntil`   | When the newest event sent so far was made                               |
+| `started`     | `false` until the sink's first `deliver()`                               |
+
+`ok` is `true` when every sink is `ok`. `behindAfter` defaults to `"1m"`. Pass `sinks` to check only some.
+
+For a health probe or a cron job, `opentrail health --config ./audit.ts` prints a table and exits with 1 when a sink is failing or behind. Add `--json` for the full result.
+
+### Metrics
+
+`opentrail/metrics` turns the same numbers into OpenTelemetry metrics, one series per sink. It takes the meter from your own OpenTelemetry setup, so Opentrail adds no dependency:
+
+```ts
+import { metrics } from "@opentelemetry/api";
+import { deliveryMetrics } from "opentrail/metrics";
+
+const delivery = deliveryMetrics(audit, { meter: metrics.getMeter("opentrail") });
+audit.startDelivery({ onReport: delivery.record });
+```
+
+| Metric                          | Kind    | Meaning                                 |
+| ------------------------------- | ------- | --------------------------------------- |
+| `opentrail.delivery.lag`        | gauge   | Seconds since the oldest waiting event  |
+| `opentrail.delivery.pending`    | gauge   | Events waiting, up to `maxPending`      |
+| `opentrail.delivery.failures`   | gauge   | Failed tries in a row                   |
+| `opentrail.delivery.sent`       | counter | Events sent, from `record`              |
+| `opentrail.delivery.errors`     | counter | Failed tries, from `record`             |
+
+Without OpenTelemetry, `startDelivery({ onReport })` gets each run's report, with what every sink sent and whether it failed. Send those numbers wherever you keep yours.
+
 ## At least once
 
 Delivery sends every event at least once. Now and then an event can arrive twice, for example when a request succeeded but the answer was lost. So each receiver should skip event ids it has already seen. The ids are UUIDv7, so they also sort by time.

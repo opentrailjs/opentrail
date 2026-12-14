@@ -13,6 +13,7 @@ export type {
   SinkReport,
   StartDeliveryOptions,
 } from "./delivery";
+export type { DeliveryHealth, DeliveryHealthOptions, SinkHealth, SinkHealthStatus } from "./delivery-health";
 export { parseDuration } from "./duration";
 export { OpentrailError, type OpentrailErrorCode } from "./errors";
 export type { ExportFormat } from "./export";

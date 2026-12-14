@@ -40,6 +40,7 @@ export default defineConfig([
       formats: "src/formats/index.ts",
       s3: "src/s3/index.ts",
       datadog: "src/datadog/index.ts",
+      metrics: "src/metrics/index.ts",
       "test-utils": "src/test-utils/index.ts",
     },
     format: ["esm", "cjs"],

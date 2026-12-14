@@ -14,6 +14,7 @@ import {
   type DeliveryWorker,
   type StartDeliveryOptions,
 } from "./delivery";
+import type { DeliveryHealth, DeliveryHealthOptions } from "./delivery-health";
 import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
 import type { ExportFormat } from "./export";
@@ -253,6 +254,18 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
    * ```
    */
   startDelivery(opts?: StartDeliveryOptions): DeliveryWorker;
+  /**
+   * Where each sink stands: how many events wait, how old the oldest one is
+   * (the lag), and how many tries in a row failed. Reads the delivery and
+   * event tables and changes nothing, so any process can call it, for
+   * example a health route, a metrics exporter or `opentrail health`.
+   *
+   * ```ts
+   * const health = await audit.deliveryHealth({ behindAfter: "5m" });
+   * if (!health.ok) console.warn(health.sinks.filter((s) => s.status !== "ok"));
+   * ```
+   */
+  deliveryHealth(opts?: DeliveryHealthOptions): Promise<DeliveryHealth>;
   /**
    * Hashes the events written since the last checkpoint together with that
    * checkpoint's hash, signs the result with `checkpoints.secret` and stores
@@ -725,6 +738,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     handler: async (request) => (await loadHandler())(request),
     deliver: (opts) => delivery.deliver(opts),
     startDelivery: (opts) => delivery.start(opts),
+    deliveryHealth: (opts) => delivery.health(opts),
     checkpoint: async (opts) => (await requireCheckpoints("checkpoint()")).checkpoint(opts),
     verify: async () => (await requireCheckpoints("verify()")).verify(),
     prune: async () => (await requireRetention("prune()")).prune(),
