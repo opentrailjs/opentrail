@@ -31,7 +31,7 @@ await audit.log({
 const { events, nextCursor } = await audit.query({ target: { type: "invoice", id: invoice.id } });
 ```
 
-> **Status:** ready for 0.1.0, not published to npm yet. The docs are in [apps/docs](apps/docs/content/docs), and a full Next.js app is in [examples/next-drizzle-better-auth](examples/next-drizzle-better-auth).
+> **Status:** 0.1.0 is ready and not on npm yet. The docs are in [apps/docs](apps/docs/content/docs), and a full Next.js app is in [examples/next-drizzle-better-auth](examples/next-drizzle-better-auth).
 
 ## Why Opentrail
 
@@ -45,7 +45,7 @@ const { events, nextCursor } = await audit.query({ target: { type: "invoice", id
 
 ## One package
 
-Everything ships in `opentrail`. Import what you use; the ORMs, Better Auth and React are optional peer dependencies, and the queue helpers work with the Kafka or RabbitMQ client you already have.
+Everything ships in `opentrail`. Import what you use; the ORMs, Better Auth, React and the framework libraries are optional peer dependencies, and the queue helpers work with the Kafka or RabbitMQ client you already have.
 
 | Import                  | What it gives you                                                                                                                                                          |
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -61,12 +61,18 @@ Everything ships in `opentrail`. Import what you use; the ORMs, Better Auth and 
 | `opentrail/nestjs`      | `OpentrailInterceptor`, which runs after guards                                                                                                                            |
 | `opentrail/trpc`        | `opentrailTrpc` middleware for procedures                                                                                                                                  |
 | `opentrail/kafka`       | `kafkaSource` and `kafkaProducer`, which carry the actor and trace through Kafka with KafkaJS or Confluent's client, and `kafkaSink`                                       |
-| `opentrail/rabbitmq`    | `rabbitSource` and `rabbitPublisher`, which do the same for RabbitMQ with amqplib, and ack or nack each message                                                            |
+| `opentrail/rabbitmq`    | `rabbitSource` and `rabbitPublisher`, which do the same for RabbitMQ with amqplib, ack or nack each message, and `rabbitSink`                                              |
 | `opentrail/webhook`     | `webhookSink`, which sends every event to a URL after it commits, signed, with retries, and `verifyWebhook` for the receiver                                               |
+| `opentrail/formats`     | `ocsf()` and `cloudEvents()`, which write events in OCSF 1.6.0 or CloudEvents 1.0 for any sink                                                                             |
+| `opentrail/datadog`     | `datadogSink`, which sends events to Datadog's log intake                                                                                                                  |
+| `opentrail/splunk`      | `splunkSink`, which sends events to Splunk's HTTP Event Collector with CIM field names and optional indexer acknowledgment                                                 |
+| `opentrail/s3`          | `s3Sink`, which archives events to S3, R2 or MinIO with optional Object Lock, and `archiveCheckpoints`                                                                     |
+| `opentrail/metrics`     | `deliveryMetrics`, which exports each sink's lag, waiting events and failed tries as OpenTelemetry metrics from your own meter                                             |
 | `opentrail/react`       | `createOpentrailClient`, `ActivityFeed`, `ActivityItem`, `ChangeList` and the headless `useActivity` hook, plus a shadcn/ui version to copy into your app                  |
+| `opentrail/explorer`    | `LogExplorer` and the headless `useLogExplorer` hook: search, filter, open and download events, plus a shadcn/ui version                                                   |
 | `opentrail/test-utils`  | `runAdapterTests()`, the shared suite every adapter must pass                                                                                                              |
 
-The package also ships the `opentrail` CLI: `npx opentrail generate --adapter drizzle --provider pg` (or `--adapter prisma`, or `--adapter kysely` for SQL) writes the audit table for your schema, and with Kysely `npx opentrail migrate --config lib/audit.ts` creates it.
+The package also ships the `opentrail` CLI: `npx opentrail generate --adapter drizzle --provider pg` (or `--adapter prisma`, or `--adapter kysely` for SQL) writes the audit table for your schema, and with Kysely `npx opentrail migrate --config lib/audit.ts` creates it. `guard`, `checkpoint`, `verify`, `prune`, `export` and `health` cover the append-only guard, signed checkpoints, retention, export and delivery health; see [the CLI page](apps/docs/content/docs/cli.mdx).
 
 ### Drizzle
 
@@ -194,9 +200,10 @@ runAdapterTests(() => myAdapter(db), { reset: () => db.exec("delete from audit_e
 4. **Prisma** (done): adapter, `opentrail generate --adapter prisma`, and `opentrailExtension` auto-capture.
 5. **Docs, examples and 0.1.0** (ready, not published): the docs site, the Next.js invoices example with browser tests, a security review and the release setup.
 6. **One package** (ready, not published): everything in `opentrail` with subpath imports, and a per-user limit for the feed.
-7. **Plugins and enterprise features** (ready, not published): context through queues, sinks and delivery, traces, signed checkpoints, retention and export, security tool formats, the Kysely adapter with `opentrail migrate`, and Express, Fastify, NestJS and tRPC helpers.
+7. **Plugins and enterprise features** (ready, not published): context through queues, sinks and delivery, traces, signed checkpoints, retention and export, security tool formats with the Datadog, Splunk and S3 sinks, delivery health numbers, the Kysely adapter with `opentrail migrate`, and Express, Fastify, NestJS and tRPC helpers.
+8. **Log explorer and compliance** (ready, not published): `opentrail/explorer` to search, filter and download events, with each customer seeing only their organization, and a compliance page in the docs.
 
-Later: a MongoDB adapter, more SIEM sinks such as Sentinel and Elastic, a customer log viewer, and AI agent actions.
+Next: per-person encryption so one person's details can be erased, and recording what AI agents do. Later: a MongoDB adapter, more SIEM sinks such as Sentinel and Elastic, and saved searches with alerts.
 
 ## Development
 

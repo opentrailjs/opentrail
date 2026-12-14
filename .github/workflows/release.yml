@@ -2,7 +2,16 @@ name: Release
 
 # Runs only when started by hand from the Actions tab. With pending changesets it
 # opens a "Version packages" pull request; once that is merged, running it again
-# publishes the new versions to npm. Needs an NPM_TOKEN repository secret.
+# publishes the new versions to npm.
+#
+# Needs:
+# - an NPM_TOKEN repository secret: a granular npm access token with read and
+#   write access to packages (the Publish name placeholder workflow uses it too);
+# - "Allow GitHub Actions to create and approve pull requests" turned on under
+#   Settings > Actions > General, so the workflow can open the pull request.
+#
+# npm only signs provenance for public repositories, so provenance is turned on
+# when the repository is public and left off while it is private.
 on:
   workflow_dispatch:
 
@@ -31,6 +40,14 @@ jobs:
       - run: pnpm build
       - run: pnpm test
       - run: pnpm check:packages
+      - name: Stop if the NPM_TOKEN secret is missing
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "Add an NPM_TOKEN repository secret first (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       - uses: changesets/action@v1
         with:
           version: pnpm changeset version
@@ -40,4 +57,4 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_CONFIG_PROVENANCE: "true"
+          NPM_CONFIG_PROVENANCE: ${{ github.event.repository.private && 'false' || 'true' }}
