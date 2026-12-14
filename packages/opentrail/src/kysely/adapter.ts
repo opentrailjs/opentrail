@@ -281,10 +281,10 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
       }
       return readEvents(limited(qb.orderBy("id", "asc"), limit));
     },
-    async getRow(name, key) {
+    async getRow(name, key, { tx }) {
       const { def, columns } = tableColumns(name);
       const rows = await limited(
-        db.selectFrom(name).select(selection(columns)).where(columnName(def.primaryKey), "=", key),
+        (tx ?? db).selectFrom(name).select(selection(columns)).where(columnName(def.primaryKey), "=", key),
         1,
       ).execute();
       return rows[0] ? fromDb(rows[0], columns) : null;
@@ -298,11 +298,11 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
       const rows = await limited(qb.orderBy(key, newestFirst ? "desc" : "asc"), limit).execute();
       return rows.map((r: Record<string, unknown>) => fromDb(r, columns));
     },
-    async insertRow(name, row) {
+    async insertRow(name, row, { tx }) {
       const { def, columns } = tableColumns(name);
       const values = toColumns(row, columns);
       const key = columnName(def.primaryKey);
-      let q = db.insertInto(name).values(values);
+      let q = (tx ?? db).insertInto(name).values(values);
       if (provider === "mssql") {
         try {
           await q.execute();

@@ -34,6 +34,7 @@ A feature only helps once you turn it on. The last column names the page that sh
 | Signed context headers and webhooks | CC6.7 | 8.24 | 164.312(e)(2)(i) | Art. 32 | [Queues](/docs/queues), [Delivery](/docs/delivery#webhook-sink) |
 | Retention with `prune()` | C1.2, P4.2, P4.3 | 5.33, 8.10 | | Art. 5(1)(e) | [Retention](/docs/retention) |
 | Legal holds | | 5.28, 5.33 | | | [Retention](/docs/retention#legal-holds) |
+| Per-person encryption and `erase()` | P4.3 | 5.34, 8.10 | | Art. 17, Art. 25, Art. 32 | [Personal data](/docs/personal-data) |
 | Export as CSV or NDJSON, customer download | CC4.1, P5.1 | 5.28 | | Art. 15, Art. 20 | [Retention](/docs/retention#export) |
 | Sinks to Datadog, Splunk, Kafka and webhooks, in OCSF | CC7.2, CC7.3 | 8.16, 5.25 | 164.308(a)(1)(ii)(D) | Art. 33 | [Security tools](/docs/security-tools) |
 | S3 archive with Object Lock | A1.2, CC6.1 | 8.13, 5.33 | 164.312(c)(1) | Art. 5(1)(f) | [Security tools](/docs/security-tools#s3-archive) |
@@ -149,7 +150,7 @@ Audit events usually hold personal data: names, ids, IP addresses and user agent
 
 ### What you still do
 
-- **Erasure (Art. 17)**: the guard and checkpoints exist to stop events from being deleted, and that includes deleting one person's events early. Per-person encryption, which would let you erase a person without breaking the proof, is on the [roadmap](/docs/roadmap). Until then, keep personal data in events small (ids rather than names or emails), set a retention period, and decide with your legal advisor whether keeping audit records is covered by an exception in Art. 17(3), such as a legal obligation or legal claims.
+- **Erasure (Art. 17)**: with [personal data](/docs/personal-data) on, `audit.erase(id)` deletes a person's key, so their names, IP addresses and changes can't be read again, while checkpoints and `opentrail verify` keep working. Ids stay readable, copies already sent to sinks or archives are yours to remove, and whether you must erase or may keep audit records under an exception in Art. 17(3) is a decision for you and your legal advisor.
 - **Records of processing activities (Art. 30)** are a document you write about your processing. The audit log doesn't replace it. List the audit log in it, with its purpose and retention period.
 - Have a lawful basis for keeping the log, usually legitimate interests or a legal obligation, and say so in your privacy notice.
 - Sign data processing agreements with sink destinations outside your own systems, and check where they store data if it leaves the EU.
@@ -158,7 +159,8 @@ Audit events usually hold personal data: names, ids, IP addresses and user agent
 
 Be ready to tell a reviewer about these:
 
-- Per-person encryption for erasure, and public-key signing for context headers. Both are on the [roadmap](/docs/roadmap).
+- Public-key signing for context headers. It is on the [roadmap](/docs/roadmap).
+- Erasure removes a person's details, not their ids, and can't reach copies already sent to sinks or archives.
 - The append-only guard isn't available for SQL Server. Give the app's user only `INSERT` and `SELECT` there.
 - Reads of the log, through the feed, the explorer or export, aren't logged unless you add an event.
 - The guard doesn't know about legal holds, so someone with database access could delete a held event. `opentrail verify` catches it.

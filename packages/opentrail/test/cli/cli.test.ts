@@ -419,3 +419,48 @@ export const audit = opentrail({ database: memoryAdapter() });
     expect(none.stdout.join("")).toBe("There are no sink plugins to deliver to.\n");
   });
 });
+
+describe("opentrail erase", () => {
+  const src = join(__dirname, "../../src");
+  const config = `
+import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
+import { memoryAdapter } from ${JSON.stringify(join(src, "adapters/memory.ts"))};
+export const database = memoryAdapter();
+export const audit = opentrail({ database, personalData: { secret: "a-personal-data-secret-of-32-chars!" } });
+`;
+
+  it("asks, erases and says so", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    writeFileSync(join(cwd, "audit.mjs"), config);
+    const { audit } = await import(join(cwd, "audit.mjs"));
+    await audit.log({ action: "user.updated", actor: { type: "user", id: "user_1", name: "Ada" } });
+
+    const missing = io(cwd);
+    expect(await run(["erase", "--config", "audit.mjs"], missing)).toBe(1);
+    expect(missing.stderr.join("")).toContain("Pass the id of one person");
+    const noTty = io(cwd);
+    expect(await run(["erase", "user_1", "--config", "audit.mjs"], noTty)).toBe(1);
+    expect(noTty.stderr.join("")).toContain("--yes");
+    const declined = { ...io(cwd), confirm: async () => false };
+    expect(await run(["erase", "user_1", "--config", "audit.mjs"], declined)).toBe(1);
+    expect((await audit.query()).events[0].actor.name).toBe("Ada");
+
+    const done = io(cwd);
+    expect(await run(["erase", "user_1", "--config", "audit.mjs", "--yes", "--reason", "Request 7"], done)).toBe(0);
+    expect(done.stdout.join("")).toContain("Erased user_1.");
+    const events = (await audit.query()).events;
+    expect(events[0]).toMatchObject({ action: "personal_data.erased", metadata: { reason: "Request 7" } });
+    expect(events[1].erased).toEqual(["actor"]);
+    const again = io(cwd);
+    expect(await run(["erase", "user_1", "--config", "audit.mjs", "-y"], again)).toBe(0);
+    expect(again.stdout.join("")).toContain("was already erased");
+  });
+
+  it("needs the personalData option", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    writeFileSync(join(cwd, "plain.mjs"), "export const audit = { log() {}, options: {} };\n");
+    const t = io(cwd);
+    expect(await run(["erase", "user_1", "--config", "plain.mjs", "-y"], t)).toBe(1);
+    expect(t.stderr.join("")).toContain("needs personalData turned on");
+  });
+});

@@ -102,6 +102,8 @@ interface Deps {
   log: InternalLog;
   /** Set when checkpoints are on. */
   checkpoints?: () => Promise<CheckpointPrune>;
+  /** Turns stored rows into the events `archive` gets. Default: `fromStoredEvent`. */
+  toEvents?: (rows: StoredEvent[]) => Promise<AuditEvent[]>;
   now?: () => number;
 }
 
@@ -320,7 +322,9 @@ export function createRetention(deps: Deps) {
     const held = (e: StoredEvent) => active.some((h) => holdCovers(h, e));
     const archive = config.archive
       ? async (events: StoredEvent[]) => {
-          await config.archive?.(events.map((e) => fromStoredEvent(e)) as AuditEvent[]);
+          await config.archive?.(
+            deps.toEvents ? await deps.toEvents(events) : (events.map((e) => fromStoredEvent(e)) as AuditEvent[]),
+          );
         }
       : undefined;
 

@@ -20,6 +20,8 @@ import { OpentrailError } from "./errors";
 import type { ExportFormat } from "./export";
 import type { Authorize } from "./handler";
 import { generateId, isEventId } from "./id";
+import type { EraseOptions, EraseResult } from "./personal-data";
+import { ERASE_ACTION, type PersonalDataOptions, resolvePersonalDataOptions } from "./personal-data-config";
 import type { Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
 import {
   CONTEXT_HEADER,
@@ -100,6 +102,17 @@ export interface OpentrailOptions {
    * ```
    */
   retention?: RetentionOptions;
+  /**
+   * Turns on per-person encryption: the personal parts of an event (names, IP
+   * address, user agent, changes, metadata) are encrypted with a key for the
+   * person they belong to, and `audit.erase(id)` deletes that key, so the
+   * person is forgotten while `verify()` still passes.
+   *
+   * ```ts
+   * opentrail({ database, personalData: { secret: process.env.OPENTRAIL_PERSONAL_DATA_SECRET } });
+   * ```
+   */
+  personalData?: PersonalDataOptions;
 }
 
 /** What `audit.export()` writes: the same filters as `query()`, and a format. */
@@ -305,6 +318,27 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
    * ```
    */
   export(opts: ExportOptions<ActionName<O>>): Promise<ReadableStream<Uint8Array>>;
+  /**
+   * Forgets one person (GDPR right to erasure): deletes their key, so the
+   * personal parts of every event about them can never be read again. Events
+   * stay, with ids, actions and times, and `verify()` still passes. New events
+   * about them are stored without those parts. Throws when an active legal
+   * hold names them, unless `ignoreHolds` is set. Logs `personal_data.erased`.
+   * Needs the `personalData` option. Also run by `opentrail erase`.
+   *
+   * ```ts
+   * await audit.erase("user_123", { reason: "Deletion request 2026-881" });
+   * ```
+   */
+  erase(subjectId: string, opts?: EraseOptions): Promise<EraseResult>;
+  /** When a person was erased with `erase()`, or `null` when they weren't. */
+  erasedAt(subjectId: string): Promise<Date | null>;
+  /**
+   * Decrypts events whose personal data is still encrypted: those a sink or
+   * `retention.archive` got with `personalData.encryptCopies` on. Events from
+   * `query()` and `get()` are decrypted already.
+   */
+  decrypt<A extends string>(events: AuditEvent<A>[]): Promise<AuditEvent<A>[]>;
   readonly options: O;
   /** Types only: `typeof audit.$Infer.Event`. */
   readonly $Infer: { Event: AuditEvent<ActionName<O>>; Action: ActionName<O> };
@@ -333,7 +367,8 @@ function validate(event: AuditEvent, options: OpentrailOptions): void {
   if (
     options.strictActions &&
     !Object.hasOwn(options.actions ?? {}, event.action) &&
-    !isRetentionAction(event.action)
+    !isRetentionAction(event.action) &&
+    event.action !== ERASE_ACTION
   ) {
     fail(`Action "${event.action}" is not declared, and strictActions is on.`);
   }
@@ -450,7 +485,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   }
 
   /** Before hooks in order, then redaction (always last), then validation. */
-  async function prepare(input: LogInput<O, string>): Promise<StoredEvent | null> {
+  async function prepare(input: LogInput<O, string>): Promise<AuditEvent | null> {
     let event: AuditEvent | null = buildEvent(input);
     for (const p of plugins) {
       if (!p.hooks?.before || event === null) continue;
@@ -467,7 +502,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     validate(event, options);
     const fieldError = checkFieldValues(event.fields, schema.fields);
     if (fieldError) throw new OpentrailError("VALIDATION", fieldError);
-    return toStoredEvent(event);
+    return event;
   }
 
   async function runAfter(stored: StoredEvent[]): Promise<void> {
@@ -492,19 +527,27 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   }
 
   /**
-   * Prepares and inserts the events. Returns one stored event per input that
-   * no plugin dropped, in order: for an idempotency key that was already
-   * stored, the event already there.
+   * Prepares and inserts the events. Returns one event per input that no
+   * plugin dropped, in order: for an idempotency key that was already stored,
+   * the event already there. With `personalData` on, the events are stored
+   * encrypted and come back decrypted.
    */
-  async function write(inputs: LogInput<O, string>[], opts: WriteOptions | undefined): Promise<StoredEvent[]> {
+  async function write(inputs: LogInput<O, string>[], opts: WriteOptions | undefined): Promise<AuditEvent[]> {
     await ensureInit();
+    const prepared: AuditEvent[] = [];
+    for (const input of inputs) {
+      const event = await prepare(input);
+      if (event) prepared.push(event);
+    }
+    if (prepared.length === 0) return [];
+    const pd = personalDataConfig ? await requirePersonalData("log()") : undefined;
+    const rows = (pd ? await pd.encrypt(prepared, opts?.tx) : prepared).map(toStoredEvent);
+
     const fresh: StoredEvent[] = [];
     let results: StoredEvent[] = [];
     // The first event with each key; a repeat inside one batch returns it.
     const firstByKey = new Map<string, StoredEvent>();
-    for (const input of inputs) {
-      const s = await prepare(input);
-      if (!s) continue;
+    for (const s of rows) {
       if (s.idempotencyKey !== null) {
         const first = firstByKey.get(s.idempotencyKey);
         if (first) {
@@ -516,7 +559,6 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       fresh.push(s);
       results.push(s);
     }
-    if (fresh.length === 0) return [];
     if (firstByKey.size > 0 && !adapter.getByIdempotencyKeys) {
       throw new OpentrailError(
         "CONFIG",
@@ -545,7 +587,9 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       throw new OpentrailError("WRITE_FAILED", "Failed to write audit event.", { cause });
     }
     await runAfter(inserted);
-    return results;
+    const events = results.map((e) => fromStoredEvent(e));
+    // Read back as stored: a part of someone already erased comes back erased.
+    return pd ? pd.decrypt(events, opts?.tx) : events;
   }
 
   function normalizeQuery(q: QueryInput<string>): NormalizedQuery {
@@ -602,6 +646,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     window: parseDuration(options.delivery?.window ?? "30s", "delivery.window"),
     logger,
     ensureInit,
+    toEvents: copies,
   });
 
   // The options are checked now; the code that hashes and verifies loads on first use.
@@ -626,6 +671,40 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   }
 
   const retentionConfig = options.retention ? resolveRetentionOptions(options.retention) : undefined;
+
+  // The options are checked now; the code that encrypts and erases loads on first use.
+  const personalDataConfig = options.personalData ? resolvePersonalDataOptions(options.personalData) : undefined;
+  let personalData: Promise<import("./personal-data").PersonalData> | undefined;
+  function requirePersonalData(method: string) {
+    if (!personalDataConfig) {
+      throw new OpentrailError(
+        "CONFIG",
+        `${method} needs the personalData option: opentrail({ personalData: { secret: process.env.OPENTRAIL_PERSONAL_DATA_SECRET } }).`,
+      );
+    }
+    personalData ??= import("./personal-data").then((m) =>
+      m.createPersonalData({
+        adapter,
+        config: personalDataConfig,
+        ensureInit,
+        logger,
+        ...(retentionConfig
+          ? { holds: async () => (await requireRetention("erase()")).holds.list({ active: true }) }
+          : {}),
+        log: (event) => audit.log(event as unknown as LogInput<O, ActionName<O>>),
+      }),
+    );
+    return personalData;
+  }
+  /** Readable events: decrypted when personal data is on. */
+  async function readable<A extends string>(events: AuditEvent<A>[]): Promise<AuditEvent<A>[]> {
+    return personalDataConfig ? (await requirePersonalData("query()")).decrypt(events) : events;
+  }
+  /** Events for sinks and retention.archive: readable, unless encryptCopies is on. */
+  async function copies(rows: StoredEvent[]): Promise<AuditEvent[]> {
+    const events = rows.map((e) => fromStoredEvent(e));
+    return personalDataConfig && !personalDataConfig.encryptCopies ? readable(events) : events;
+  }
   let retention: Promise<ReturnType<typeof import("./retention").createRetention>> | undefined;
   function requireRetention(method: string) {
     if (!retentionConfig) {
@@ -641,6 +720,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         ensureInit,
         actor: () => store.get()?.actor,
         log: (event) => audit.log(event as LogInput<O, ActionName<O>>),
+        toEvents: copies,
         ...(checkpointConfig ? { checkpoints: () => requireCheckpoints("prune()") as Promise<CheckpointPrune> } : {}),
       }),
     );
@@ -677,7 +757,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     async log(event, opts) {
       try {
         const [stored] = await write([event as LogInput<O, string>], opts);
-        return stored ? (fromStoredEvent(stored) as AuditEvent<never>) : null;
+        return stored ? (stored as AuditEvent<never>) : null;
       } catch (error) {
         handleError(error, opts);
         return null;
@@ -685,8 +765,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     },
     async logMany(events, opts) {
       try {
-        const stored = await write(events as LogInput<O, string>[], opts);
-        return stored.map((s) => fromStoredEvent<ActionName<O>>(s));
+        return (await write(events as LogInput<O, string>[], opts)) as AuditEvent<ActionName<O>>[];
       } catch (error) {
         handleError(error, opts);
         return [];
@@ -694,14 +773,16 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     },
     async query(q = {}) {
       const result = await adapter.query(normalizeQuery(q as QueryInput<string>));
-      const out: QueryResult<ActionName<O>> = { events: result.events.map((e) => fromStoredEvent<ActionName<O>>(e)) };
+      const out: QueryResult<ActionName<O>> = {
+        events: await readable(result.events.map((e) => fromStoredEvent<ActionName<O>>(e))),
+      };
       if (result.nextCursor) out.nextCursor = encodeCursor(result.nextCursor);
       return out;
     },
     async get(id) {
       if (!isEventId(id)) return null;
       const row = await adapter.get(id);
-      return row ? fromStoredEvent<ActionName<O>>(row) : null;
+      return row ? ((await readable([fromStoredEvent<ActionName<O>>(row)]))[0] ?? null) : null;
     },
     withContext: (ctx, fn) => store.run(ctx, fn),
     context: () => store.get(),
@@ -748,6 +829,9 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       list: async (opts) => (await requireRetention("holds.list()")).holds.list(opts),
     },
     export: (opts) => exportEvents(opts as ExportOptions<string>),
+    erase: async (subjectId, opts) => (await requirePersonalData("erase()")).erase(subjectId, opts),
+    erasedAt: async (subjectId) => (await requirePersonalData("erasedAt()")).erasedAt(subjectId),
+    decrypt: async (events) => (await requirePersonalData("decrypt()")).decrypt(events),
     options,
     $Infer: {} as Opentrail<O>["$Infer"],
   };

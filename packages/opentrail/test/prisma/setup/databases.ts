@@ -26,7 +26,7 @@ export const MODELS = [
 /** The checkpoint tests' tables. Left out of MODELS: their guard blocks deleteMany, so they are recreated instead. */
 const PROOF_TABLES = ["proof_event", "proof_checkpoint"];
 /** The retention tests' tables, recreated the same way. */
-export const KEPT_TABLES = ["kept_event", "kept_checkpoint", "kept_retention", "kept_hold"];
+export const KEPT_TABLES = ["kept_event", "kept_checkpoint", "kept_retention", "kept_hold", "kept_subject_key"];
 const TABLES = [
   "invoices",
   "products",

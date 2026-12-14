@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AuditEvent } from "../../src/index";
-import { formatEvent, formatValue, humanize, relativeTime } from "../../src/react/format";
+import { actorName, formatEvent, formatValue, humanize, relativeTime } from "../../src/react/format";
 
 const abebe = { type: "user" as const, id: "u_abebe", name: "Abebe" };
 const sara = { type: "user" as const, id: "u_sara", name: "Sara" };
@@ -115,6 +115,7 @@ describe("formatEvent", () => {
 describe("formatValue", () => {
   it("shows hidden, empty and yes/no in words", () => {
     expect(formatValue("[REDACTED]")).toBe("hidden");
+    expect(formatValue("[ERASED]")).toBe("erased");
     expect(formatValue(null)).toBe("empty");
     expect(formatValue("")).toBe("empty");
     expect(formatValue(true)).toBe("yes");
@@ -122,6 +123,15 @@ describe("formatValue", () => {
     expect(formatValue(42)).toBe("42");
     expect(formatValue({ a: 1 })).toBe('{"a":1}');
     expect(formatValue("x".repeat(100))).toHaveLength(80);
+  });
+});
+
+describe("actorName", () => {
+  it("names an erased person without their name", () => {
+    const actor = { type: "user" as const, id: "user_1" };
+    expect(actorName({ actor })).toBe("Someone");
+    expect(actorName({ actor, erased: ["actor"] })).toBe("An erased person");
+    expect(actorName({ actor: { ...actor, name: "Ada" }, erased: ["target"] })).toBe("Ada");
   });
 });
 

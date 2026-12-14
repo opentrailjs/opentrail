@@ -51,7 +51,7 @@ export const PROOF_SCHEMA: OpentrailSchema = {
 };
 
 /**
- * The checkpoint, retention record and legal hold tables for the retention
+ * The checkpoint, retention record, legal hold and personal data key tables for the retention
  * tests: what `opentrailSchema()` returns for test/prisma/retention.test.ts. That test checks the two match.
  */
 export const KEPT_SCHEMA: OpentrailSchema = {
@@ -89,6 +89,15 @@ export const KEPT_SCHEMA: OpentrailSchema = {
         signature: { type: "string", required: true },
         version: { type: "number", required: true },
         createdAt: { type: "date", required: true },
+      },
+    },
+    kept_subject_key: {
+      primaryKey: "id",
+      fields: {
+        id: { type: "string", required: true },
+        key: { type: "string" },
+        createdAt: { type: "date", required: true },
+        erasedAt: { type: "date" },
       },
     },
   },

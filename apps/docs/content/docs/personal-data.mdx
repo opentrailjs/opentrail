@@ -1,0 +1,105 @@
+---
+title: Personal data and erasure
+description: Lock each person's names, IP addresses and changes with their own key, and erase one person without breaking checkpoints.
+icon: UserX
+---
+
+Audit events usually hold personal data: a name, an IP address, an email in a change. The [append-only guard and checkpoints](/docs/tamper-proof) stop anyone from editing or deleting events, so you can't remove one person's details from them either.
+
+With `personalData` on, Opentrail encrypts each person's details with a key of their own. Erasing a person deletes their key. Their events stay where they are, unchanged, so the guard never has to let a change through and `opentrail verify` still passes. Nobody can read the erased details again, not even with the database and the secret.
+
+## Turn it on
+
+```ts title="lib/audit.ts"
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  personalData: { secret: process.env.OPENTRAIL_PERSONAL_DATA_SECRET },
+});
+```
+
+The secret must be at least 32 characters. It encrypts the people's keys, not the events. Pass a list to rotate it: the first one encrypts new keys, and all of them are tried when reading.
+
+Personal data adds an `audit_subject_key` table. Create it with the CLI, then run your migration as usual:
+
+<Run command="opentrail generate --provider pg --config lib/audit.ts" />
+
+| `personalData` option | Default              | Meaning                                                                                       |
+| --------------------- | -------------------- | --------------------------------------------------------------------------------------------- |
+| `secret`              |                      | The secret, or a list of secrets, that encrypts each person's key. Required                   |
+| `subjects`            | users only           | `(event) => ({ actor, target })`: whose details each part of an event holds                   |
+| `tableName`           | `"audit_subject_key"` | The key table                                                                                 |
+| `cacheTtl`            | `"60s"`              | How long a process keeps a key in memory. `0` turns the cache off                             |
+| `encryptCopies`       | `false`              | Send events to sinks and the S3 archive still encrypted, instead of readable                  |
+
+## What gets encrypted
+
+Each event has two parts, and each part belongs to one person:
+
+| Part       | Fields                                                   | Whose key, by default                                        |
+| ---------- | -------------------------------------------------------- | ------------------------------------------------------------ |
+| The actor  | `actor.name`, `context.ip`, `context.userAgent`          | The actor, when `actor.type` is `"user"`, or `actor.onBehalfOf` |
+| The target | `target.name`, every value in `changes`, `metadata`      | The target, when `target.type` is `"user"`                   |
+
+A part with no person, such as an API key acting on an invoice, is stored as it is. To say who else counts as a person, pass `subjects`:
+
+```ts
+personalData: {
+  secret: process.env.OPENTRAIL_PERSONAL_DATA_SECRET,
+  subjects: (event) => ({
+    actor: event.actor?.type === "user" ? event.actor.id : undefined,
+    target: event.target?.type === "customer" ? `customer:${event.target.id}` : undefined,
+  }),
+},
+```
+
+Ids, actions, times, the organization, the request id and the trace id stay readable, so the feed, the [log explorer](/docs/explorer), filters and [retention](/docs/retention) work as before. In `changes`, the field names stay readable and only the values are encrypted. Searching the explorer by a name won't find encrypted names.
+
+Reads decrypt for you: `query()`, `get()`, the feed, the explorer and export all return readable events.
+
+## Erase a person
+
+```ts
+await audit.erase("user_123", { reason: "Erasure request 2026-41" });
+```
+
+Or from the command line, which asks first:
+
+<Run command="opentrail erase user_123 --config lib/audit.ts --reason 'Erasure request 2026-41'" />
+
+Erasing logs a `personal_data.erased` event, with the reason. It works with `strictActions` without being declared. Erasing someone twice does nothing the second time.
+
+After erasure, reads return the person's events with their details removed:
+
+```ts
+{
+  action: "user.updated",
+  actor: { type: "user", id: "user_123" },           // name gone
+  changes: { email: { before: "[ERASED]", after: "[ERASED]" } },
+  erased: ["actor", "target"],
+}
+```
+
+The ids stay, so you can still see that something happened and when. If an id itself is personal, such as an email address, use another id. The feed shows an erased actor as "An erased person".
+
+Events logged for the person after erasure are stored without their details too.
+
+### Legal holds
+
+With [retention](/docs/retention) on, `erase()` refuses with the code `LEGAL_HOLD` while an active hold names the person as its actor or target, because the hold means their data must be kept. Release the hold first, or pass `{ ignoreHolds: true }` (`--ignore-holds` on the command line), which is recorded in the erasure event. Holds over a whole organization or a time range aren't checked.
+
+## With checkpoints and the guard
+
+Checkpoints hash events as they are stored, encrypted. Erasing changes no event, so:
+
+- `opentrail verify` still checks every event, before and after erasure.
+- The guard stays as strict as it was. The key table isn't guarded, because erasing writes to it.
+- The key table isn't covered by checkpoints. Someone with database access could delete a key, which erases that person early, but they can't change what any event says.
+
+## Things to know
+
+- **Copies already sent**: events sent to sinks or archived to S3 are readable copies, unless you set `encryptCopies`. Erasure can't reach them, so remove the person there too, or turn on `encryptCopies` and decrypt with `audit.decrypt(events)` where you read them.
+- **Other processes**: a process that read a person's key keeps it for up to `cacheTtl` after erasure.
+- **Lost secret**: without the secret, nobody can read any personal details in the log. Keep it with your other secrets, and keep old ones in the list until no key needs them.
+- **Turning it on later**: events written before stay readable as they were.
+
+This is a technical way to erase data. Whether erasure is required, and whether you may keep audit records under an exception in GDPR Art. 17(3), is for you and your legal advisor. See [Compliance](/docs/compliance#gdpr).

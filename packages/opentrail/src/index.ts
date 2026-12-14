@@ -42,6 +42,16 @@ export {
   type WithHeadersOptions,
   type WriteOptions,
 } from "./opentrail";
+export type { EraseOptions, EraseResult, PersonalPart } from "./personal-data";
+export {
+  DEFAULT_KEY_TABLE,
+  defaultSubjects,
+  ERASE_ACTION,
+  ERASED,
+  type EventSubjects,
+  type PersonalDataOptions,
+  subjectKeyTable,
+} from "./personal-data-config";
 export {
   type Duration,
   definePlugin,

@@ -205,10 +205,10 @@ runAdapterTests(() => myAdapter(db), { reset: () => db.exec("delete from audit_e
 4. **Prisma** (done): adapter, `opentrail generate --adapter prisma`, and `opentrailExtension` auto-capture.
 5. **Docs, examples and 0.1.0** (ready, not published): the docs site, the Next.js invoices example with browser tests, a security review and the release setup.
 6. **One package** (ready, not published): everything in `opentrail` with subpath imports, and a per-user limit for the feed.
-7. **Plugins and enterprise features** (ready, not published): context through queues, sinks and delivery, traces, signed checkpoints, retention and export, security tool formats with the Datadog, Splunk and S3 sinks, delivery health numbers, `opentrail/agent` for AI agent tool calls, the Kysely adapter with `opentrail migrate`, and Express, Fastify, NestJS and tRPC helpers.
+7. **Plugins and enterprise features** (ready, not published): context through queues, sinks and delivery, traces, signed checkpoints, retention and export, per-person erasure, security tool formats with the Datadog, Splunk and S3 sinks, delivery health numbers, `opentrail/agent` for AI agent tool calls, the Kysely adapter with `opentrail migrate`, and Express, Fastify, NestJS and tRPC helpers.
 8. **Log explorer and compliance** (ready, not published): `opentrail/explorer` to search, filter and download events, with each customer seeing only their organization, and a compliance page in the docs.
 
-Next: per-person encryption so one person's details can be erased. Later: a MongoDB adapter, more SIEM sinks such as Sentinel and Elastic, and saved searches with alerts.
+Later: a MongoDB adapter, more SIEM sinks such as Sentinel and Elastic, and saved searches with alerts.
 
 ## Development
 

@@ -4,7 +4,7 @@ import { OpentrailError } from "./errors";
 import { idTimestamp, minIdAt } from "./id";
 import type { Duration, Logger, OpentrailPlugin, OpentrailSink } from "./plugin";
 import { fromStoredEvent } from "./stored";
-import type { OpentrailAdapter, StoredEvent } from "./types";
+import type { AuditEvent, OpentrailAdapter, StoredEvent } from "./types";
 
 export interface DeliveryOptions {
   /** The delivery mark table. Default `audit_delivery`. */
@@ -88,6 +88,8 @@ interface Deps {
   window: number;
   logger: Logger;
   ensureInit(): Promise<void>;
+  /** Turns stored rows into the events a sink gets. Default: `fromStoredEvent`. */
+  toEvents?: (rows: StoredEvent[]) => Promise<AuditEvent[]>;
 }
 
 export function readMark(row: Record<string, unknown> | null, sinkId: string): DeliveryMark | null {
@@ -212,10 +214,8 @@ export function createDelivery(deps: Deps) {
         break;
       }
       try {
-        await sink.send(
-          batch.map((e) => fromStoredEvent(e)),
-          { attempt: mark.attempts + 1 },
-        );
+        const events = deps.toEvents ? await deps.toEvents(batch) : batch.map((e) => fromStoredEvent(e));
+        await sink.send(events, { attempt: mark.attempts + 1 });
       } catch (error) {
         const attempts = mark.attempts + 1;
         const wait = Math.min(max, base * 2 ** (attempts - 1));

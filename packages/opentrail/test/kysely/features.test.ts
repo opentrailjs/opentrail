@@ -52,6 +52,7 @@ const TABLES = [
   "k_checkpoint",
   "k_retention",
   "k_hold",
+  "k_subject_key",
   "m_event",
   "m_delivery",
 ];
@@ -141,6 +142,41 @@ for (const target of kyselyDatabases) {
         `UPDATE ${q("k_event")} SET ${q("action")} = 'invoice.deleted' WHERE ${q("id")} = '${row?.id}'`,
       );
       expect((await audit.verify()).problem).toMatchObject({ kind: "changed", eventId: row?.id });
+    });
+
+    it("locks one person's data, erases it, and verify still passes", async () => {
+      const options = {
+        checkpoints: { secret: SECRET, tableName: "k_checkpoint", delay: 0 },
+        personalData: { secret: "a-personal-data-secret-of-32-chars!", tableName: "k_subject_key", cacheTtl: 0 },
+      } as const;
+      const audit = await fresh(options, "k_event");
+      for (const [id, name] of [
+        ["user_1", "Ada"],
+        ["user_2", "Alan"],
+      ] as const) {
+        await audit.log({
+          action: "user.updated",
+          actor: { type: "user", id, name },
+          target: { type: "user", id, name },
+          changes: { email: { before: `${id}@old.test`, after: `${id}@new.test` } },
+        });
+      }
+      const { db } = await connect();
+      const rows = await db.selectFrom("k_event").selectAll().execute();
+      expect(JSON.stringify(rows)).not.toContain("Ada");
+      expect(JSON.stringify(rows)).not.toContain("user_1@old.test");
+      await sleep(5);
+      await audit.checkpoint();
+      await audit.erase("user_1");
+      const events = (await audit.query()).events;
+      const ada = events.find((e) => e.actor?.id === "user_1");
+      expect(ada?.erased).toEqual(["actor", "target"]);
+      expect(ada?.changes?.email).toEqual({ before: "[ERASED]", after: "[ERASED]" });
+      expect(ada?.actor?.name).toBeUndefined();
+      expect(events.find((e) => e.actor?.id === "user_2")?.actor?.name).toBe("Alan");
+      await sleep(5);
+      await audit.checkpoint();
+      expect(await audit.verify()).toMatchObject({ ok: true, events: 3 });
     });
 
     it("prunes old events, keeps held ones, and verify still passes", async () => {

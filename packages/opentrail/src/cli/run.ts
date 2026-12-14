@@ -34,6 +34,9 @@ Commands:
   health       Show each sink's delivery lag, waiting events and failed tries.
                Exits with 1 when a sink is failing or behind, for cron jobs and
                health probes. Needs --config.
+  erase <id>   Forget one person: delete their key, so the personal data in
+               their events can't be read again. Asks first. Needs --config,
+               and the personalData option in it.
 
 Options:
   --adapter <name>     generate: drizzle, prisma or kysely. Default: drizzle
@@ -49,7 +52,7 @@ Options:
                        ./audit-schema.sql (Kysely), ./audit-guard.sql (guard),
                        ./audit-export.csv (export). For migrate, writes the SQL
                        there instead of running it.
-  -y, --yes            migrate: run the SQL without asking
+  -y, --yes            migrate, erase: go ahead without asking
   --format <name>      export: csv or ndjson. Default: csv
   --organization <id>  export: only this organization's events
   --from <date>        export: events at or after this ISO date
@@ -57,6 +60,8 @@ Options:
   --behind-after <t>   health: a sink is behind when its oldest waiting event
                        is older than this, such as 30s, 5m or 1h. Default: 1m
   --json               health: print the result as JSON
+  --reason <text>      erase: why, recorded in the personal_data.erased event
+  --ignore-holds       erase: erase even when a legal hold names the person
   --force              Overwrite the file if it exists
   -h, --help           Show this help
 `;
@@ -101,6 +106,8 @@ export async function run(argv: string[], io: Io): Promise<number> {
       return exportEvents(values, io);
     case "health":
       return health(values, io);
+    case "erase":
+      return erase(positionals.slice(1), values, io);
     default:
       io.err(`Unknown command "${command}".\n\n${HELP}`);
       return 1;
@@ -298,7 +305,7 @@ async function requireInstance(
   values: Values,
   io: Io,
   command: string,
-  needs: "checkpoints" | "retention" | null = "checkpoints",
+  needs: "checkpoints" | "retention" | "personalData" | null = "checkpoints",
 ): Promise<Opentrail | undefined> {
   if (values.config === undefined) {
     io.err(`${command} needs --config: the file that exports your opentrail() instance.\n`);
@@ -306,6 +313,12 @@ async function requireInstance(
   }
   try {
     const audit = await loadInstance(resolve(io.cwd, values.config));
+    if (needs === "personalData" && !audit.options.personalData) {
+      io.err(
+        `${command} needs personalData turned on: opentrail({ personalData: { secret: process.env.OPENTRAIL_PERSONAL_DATA_SECRET } }).\n`,
+      );
+      return undefined;
+    }
     if (needs === "retention" && !audit.options.retention) {
       io.err(`${command} needs retention turned on: opentrail({ retention: { keep: "400d" } }).\n`);
       return undefined;
@@ -463,6 +476,42 @@ async function health(values: Values, io: Io): Promise<number> {
   }
 }
 
+async function erase(ids: string[], values: Values, io: Io): Promise<number> {
+  const [subjectId] = ids;
+  if (ids.length !== 1 || !subjectId) {
+    io.err("Pass the id of one person to erase: opentrail erase user_123 --config audit.ts\n");
+    return 1;
+  }
+  const audit = await requireInstance(values, io, "erase", "personalData");
+  if (!audit) return 1;
+  try {
+    if (!values.yes) {
+      if (!io.confirm) {
+        io.err("Erasing can't be undone. Pass --yes to erase without asking.\n");
+        return 1;
+      }
+      const question = `Erase ${subjectId}? Their names, IP addresses, changes and metadata can't be read again.`;
+      if (!(await io.confirm(question))) {
+        io.out("Nothing was changed.\n");
+        return 1;
+      }
+    }
+    const result = await audit.erase(subjectId, {
+      ...(values.reason !== undefined ? { reason: values.reason } : {}),
+      ...(values["ignore-holds"] ? { ignoreHolds: true } : {}),
+    });
+    io.out(
+      result.alreadyErased
+        ? `${subjectId} was already erased on ${result.erasedAt.toISOString()}.\n`
+        : `Erased ${subjectId}. Their events stay, so \`opentrail verify\` still passes.\n`,
+    );
+    return 0;
+  } catch (error) {
+    io.err(errorText(error));
+    return 1;
+  }
+}
+
 async function exportEvents(values: Values, io: Io): Promise<number> {
   const format = values.format ?? "csv";
   if (format !== "csv" && format !== "ndjson") {
@@ -559,6 +608,8 @@ function parse(argv: string[]) {
       to: { type: "string" },
       "behind-after": { type: "string" },
       json: { type: "boolean" },
+      reason: { type: "string" },
+      "ignore-holds": { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });

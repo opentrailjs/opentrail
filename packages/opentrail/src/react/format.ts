@@ -2,6 +2,8 @@ import type { ActionMap, AuditEvent } from "../index";
 
 /** Matches `REDACTED` in `opentrail`. Kept here so the browser bundle never loads core. */
 const REDACTED = "[REDACTED]";
+/** Matches `ERASED` in `opentrail`: a value of a person who was erased. */
+const ERASED = "[ERASED]";
 
 /** One piece of a feed sentence. Components wrap names and values so they can be styled. */
 export type Segment =
@@ -33,9 +35,10 @@ export function humanize(key: string): string {
 }
 
 /** The actor's display name. */
-export function actorName(event: Pick<AuditEvent, "actor">): string {
+export function actorName(event: Pick<AuditEvent, "actor"> & Partial<Pick<AuditEvent, "erased">>): string {
   const { actor } = event;
   if (actor.name) return actor.name;
+  if (event.erased?.includes("actor")) return "An erased person";
   switch (actor.type) {
     case "system":
       return "System";
@@ -58,6 +61,7 @@ export function targetName(event: Pick<AuditEvent, "target">): string {
 /** A changed value as people read it. */
 export function formatValue(value: unknown): string {
   if (value === REDACTED) return "hidden";
+  if (value === ERASED) return "erased";
   if (value === null || value === undefined || value === "") return "empty";
   if (typeof value === "boolean") return value ? "yes" : "no";
   if (typeof value === "number" || typeof value === "bigint") return String(value);

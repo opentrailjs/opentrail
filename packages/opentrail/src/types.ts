@@ -60,6 +60,13 @@ export interface AuditEvent<A extends string = string> {
    * second event with the same key is not stored: `log()` returns the first.
    */
   idempotencyKey?: string;
+  /**
+   * Set when `personalData` is on and a person this event names was erased
+   * with `audit.erase()`. `"actor"`: the actor's name, IP address and user
+   * agent are gone. `"target"`: the target's name and the metadata are gone,
+   * and every value in `changes` reads `"[ERASED]"`. Ids stay.
+   */
+  erased?: ("actor" | "target")[];
   schemaVersion: 1;
 }
 
@@ -164,8 +171,8 @@ export interface OpentrailAdapter {
   configure?(schema: OpentrailSchema): void;
   /** Events with an id above `after` (all events when it is left out), oldest first. Used by delivery. */
   readAfter?(opts: { after?: string; limit: number }): Promise<StoredEvent[]>;
-  /** Reads one row of a plugin table by its primary key. */
-  getRow?(table: string, key: string): Promise<Record<string, unknown> | null>;
+  /** Reads one row of a plugin table by its primary key. With `tx`, inside the caller's transaction. */
+  getRow?(table: string, key: string, opts?: { tx?: unknown }): Promise<Record<string, unknown> | null>;
   /** Inserts a row into a plugin table, or replaces the row with the same primary key. */
   upsertRow?(table: string, row: Record<string, unknown>): Promise<void>;
   /**
@@ -175,9 +182,10 @@ export interface OpentrailAdapter {
   readRows?(table: string, opts: RowReadOptions): Promise<Record<string, unknown>[]>;
   /**
    * Inserts a row into a plugin table. When a row with the same primary key is
-   * already stored, it is kept as it is, without an error. Used by checkpoints.
+   * already stored, it is kept as it is, without an error. Used by checkpoints,
+   * and with `tx` by personal data keys made inside the caller's transaction.
    */
-  insertRow?(table: string, row: Record<string, unknown>): Promise<void>;
+  insertRow?(table: string, row: Record<string, unknown>, opts?: { tx?: unknown }): Promise<void>;
   /**
    * Deletes the events with these ids and returns how many were deleted. Used
    * only by retention (`audit.prune()`), never by `log()` or the feed.

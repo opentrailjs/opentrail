@@ -47,13 +47,13 @@ export interface CreateAdapterConfig {
   /** Rows with an id above `after` (every row when it is left out), oldest first (by `id`, ascending). */
   readAfter?(opts: { after?: string; limit: number }, ctx: { tableName: string }): Promise<AdapterRow[]>;
   /** One row of a plugin table by primary key, with fields named as in its `TableDef`. */
-  getRow?(table: string, key: string): Promise<Record<string, unknown> | null>;
+  getRow?(table: string, key: string, opts: { tx?: unknown }): Promise<Record<string, unknown> | null>;
   /** Inserts or replaces one row of a plugin table. */
   upsertRow?(table: string, row: Record<string, unknown>): Promise<void>;
   /** Rows of a plugin table in primary key order, fields named as in its `TableDef`. See `OpentrailAdapter.readRows`. */
   readRows?(table: string, opts: RowReadOptions): Promise<Record<string, unknown>[]>;
   /** Inserts one row of a plugin table, keeping the stored row when the key is taken. */
-  insertRow?(table: string, row: Record<string, unknown>): Promise<void>;
+  insertRow?(table: string, row: Record<string, unknown>, opts: { tx?: unknown }): Promise<void>;
   /** Deletes the events with these ids (at most 500 at a time) and returns how many were deleted. Used by retention. */
   deleteEvents?(ids: string[], opts: { tableName: string }): Promise<number>;
 }
@@ -217,9 +217,9 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
     return out;
   };
   if (getRow) {
-    adapter.getRow = async (table, key) => {
+    adapter.getRow = async (table, key, opts) => {
       tableDef(table);
-      const row = await getRow(table, key);
+      const row = await getRow(table, key, { tx: opts?.tx });
       return row ? decodeRow(table, row) : null;
     };
   }
@@ -236,8 +236,8 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
     };
   }
   if (insertRow) {
-    adapter.insertRow = async (table, row) => {
-      await insertRow(table, encodeRow(table, row));
+    adapter.insertRow = async (table, row, opts) => {
+      await insertRow(table, encodeRow(table, row), { tx: opts?.tx });
     };
   }
   return adapter;

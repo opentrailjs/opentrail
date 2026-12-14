@@ -58,11 +58,11 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
 
   let schema: OpentrailSchema = { fields: {}, tables: {} };
   let jsonFields: string[] = [...JSON_FIELDS];
-  const pluginTable = (table: string): { d: AnyPrisma; def: TableDef } => {
+  const pluginTable = (table: string, client: AnyPrisma = prisma): { d: AnyPrisma; def: TableDef } => {
     const def = schema.tables[table];
     if (!def) throw new OpentrailError("CONFIG", `No plugin adds a table named "${table}".`);
     const name = modelNameFor(table);
-    const d = prisma?.[delegateName(name)];
+    const d = client?.[delegateName(name)];
     if (!d || typeof d.findUnique !== "function") {
       throw new OpentrailError(
         "CONFIG",
@@ -178,8 +178,8 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
             { AND: [{ occurredAt: { gte: new Date(idTimestamp(after)) } }, { id: { gt: after } }] };
       return (await delegate(prisma).findMany({ where, orderBy: { id: "asc" }, take: limit })) as AdapterRow[];
     },
-    async getRow(table, key) {
-      const { d, def } = pluginTable(table);
+    async getRow(table, key, { tx }) {
+      const { d, def } = pluginTable(table, tx ?? prisma);
       return ((await d.findUnique({ where: { [def.primaryKey]: key } })) as Record<string, unknown> | null) ?? null;
     },
     async readRows(table, { after, limit, order }) {
@@ -191,8 +191,8 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
         unknown
       >[];
     },
-    async insertRow(table, row) {
-      const { d, def } = pluginTable(table);
+    async insertRow(table, row, { tx }) {
+      const { d, def } = pluginTable(table, tx ?? prisma);
       const data: Record<string, unknown> = { ...row };
       for (const [field, f] of Object.entries(def.fields)) {
         if (f.type === "json" && (data[field] === null || data[field] === undefined)) delete data[field];

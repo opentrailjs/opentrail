@@ -16,6 +16,7 @@ const TABLE = "kept_event";
 const options = {
   checkpoints: { tableName: "kept_checkpoint" },
   retention: { tableName: "kept_retention", holdTableName: "kept_hold" },
+  personalData: { tableName: "kept_subject_key" },
 };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -47,6 +48,7 @@ for (const target of testDatabases) {
       database,
       checkpoints: { secret: SECRET, tableName: "kept_checkpoint", delay: 0, maxEvents: 3 },
       retention: { keep: "365d", tableName: "kept_retention", holdTableName: "kept_hold" },
+      personalData: { secret: "a-personal-data-secret-of-32-chars!", tableName: "kept_subject_key", cacheTtl: 0 },
     });
     const old = oldEvents(6, 400);
     await database.insert(old);
@@ -78,6 +80,35 @@ for (const target of testDatabases) {
 
       const csv = await new Response(await audit.export({ format: "csv" })).text();
       expect(csv.split("\r\n")[0]).toMatch(/^id,occurred_at,action/);
+    });
+
+    it("locks one person's data, keeps it while a hold names them, then erases it", async () => {
+      const { prisma, audit } = await setup();
+      const logged = await audit.log({
+        action: "user.updated",
+        actor: { type: "user", id: "user_1", name: "Ada" },
+        target: { type: "user", id: "user_1", name: "Ada" },
+        context: { ip: "10.0.0.1" },
+        changes: { email: { before: "ada@old.test", after: "ada@new.test" } },
+      });
+      expect(logged?.actor?.name).toBe("Ada");
+      const row = await prisma.keptEvent.findUnique({ where: { id: logged?.id } });
+      expect(JSON.stringify(row)).not.toContain("Ada");
+      expect(JSON.stringify(row)).not.toContain("ada@old.test");
+      expect(await prisma.keptSubjectKey.count()).toBe(1);
+
+      const hold = await audit.holds.place({ reason: "Case 9", actor: { id: "user_1" } });
+      await expect(audit.erase("user_1")).rejects.toMatchObject({ code: "LEGAL_HOLD" });
+      await audit.holds.release(hold.id, { reason: "Closed" });
+      await audit.checkpoint();
+      expect(await audit.erase("user_1", { reason: "Request 7" })).toMatchObject({ alreadyErased: false });
+      const read = await audit.get(logged?.id as string);
+      expect(read?.erased).toEqual(["actor", "target"]);
+      expect(read?.context?.ip).toBeUndefined();
+      expect(read?.changes?.email).toEqual({ before: "[ERASED]", after: "[ERASED]" });
+      await sleep(5);
+      await audit.checkpoint();
+      expect(await audit.verify()).toMatchObject({ ok: true });
     });
   });
 }

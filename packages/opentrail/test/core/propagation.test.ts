@@ -91,7 +91,14 @@ describe("context headers", () => {
       .replace(/\+/g, "-")
       .replace(/\//g, "_")
       .replace(/=+$/, "");
-    const tampered = [`${v}.${forgedBody}.${mac}`, `${v}.${body}.${mac?.slice(0, -2)}AA`, "v1.garbage", "nonsense", ""];
+    // Change the signature's first character: it always changes the bytes, unlike its last ones.
+    const tampered = [
+      `${v}.${forgedBody}.${mac}`,
+      `${v}.${body}.${mac?.startsWith("A") ? "B" : "A"}${mac?.slice(1)}`,
+      "v1.garbage",
+      "nonsense",
+      "",
+    ];
     for (const t of tampered) {
       const e = await audit.withHeaders({ [CONTEXT_HEADER]: t }, () => audit.log({ action: "invoice.paid" }));
       expect(e?.actor).toEqual({ type: "system", id: "system" });

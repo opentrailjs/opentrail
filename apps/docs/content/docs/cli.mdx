@@ -49,5 +49,6 @@ Run the command again after adding a plugin, then create a migration.
 | `opentrail prune`      | Removes events older than `retention.keep`, except those on legal hold, until none are left. Needs `--config` |
 | `opentrail export`     | Writes events to `./audit-export.csv`. Takes `--format csv` or `ndjson`, `--organization`, `--from`, `--to`, `--output` and `--force`. Needs `--config` |
 | `opentrail health`     | Shows each sink's delivery lag, waiting events and failed tries, and exits with 1 when one is failing or behind. Takes `--behind-after` and `--json`. Needs `--config` |
+| `opentrail erase <id>` | Erases one person's details by deleting their key. Asks first. Takes `--reason`, `--ignore-holds` and `--yes`. Needs `--config` with `personalData` |
 
-`migrate` is explained on [Kysely](/docs/kysely). `guard`, `checkpoint` and `verify` are explained on [Tamper-proof log](/docs/tamper-proof), `prune` and `export` on [Retention and legal hold](/docs/retention), and `health` on [Delivery](/docs/delivery#delivery-health). With `retention` in the config, `guard` lets old events be deleted.
+`migrate` is explained on [Kysely](/docs/kysely). `guard`, `checkpoint` and `verify` are explained on [Tamper-proof log](/docs/tamper-proof), `prune` and `export` on [Retention and legal hold](/docs/retention), `health` on [Delivery](/docs/delivery#delivery-health), and `erase` on [Personal data and erasure](/docs/personal-data). With `retention` in the config, `guard` lets old events be deleted.
