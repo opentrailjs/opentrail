@@ -23,11 +23,11 @@ opentrail({
 
 Return `{ organizationId }` to keep each customer inside their own organization, or `{ actorId }` to show each person only their own activity. An empty id answers 403, never "everyone". The full table is on [The feed endpoint](/docs/feed#who-can-read-what).
 
-`authorize` runs before anything else, so a refused caller gets 403 even when its query is bad. Only `true` or a plain object allows a read. Anything else, such as a session object, gets 403, and an object with keys other than `organizationId`, `actorId` and `actorType` is a mistake in your code: the request fails with 500 and a warning is logged, so a typo never widens a read. Numeric ids are read as text.
+`authorize` runs before anything else, so a refused caller gets 403 even when its query is bad. Only a plain object with an id, or `{ all: true }`, allows a read. An empty object gets 403, so `{ ...(orgId && { organizationId: orgId }) }` for a user with no active organization never reads everyone's events. Anything else, such as a session object, gets 403. Returning `true`, an object with keys other than `organizationId`, `actorId`, `actorType` and `all`, or `all: true` next to an id is a mistake in your code: the request fails with 500 and a warning is logged, so a typo never widens a read. Numeric ids are read as text.
 
 Asking for one event by id outside those limits returns 404, the same as an id that doesn't exist. Responses carry `cache-control: no-store`, and the handler adds no CORS headers, so other sites can't read the feed from a user's browser.
 
-Return `{ organizationId }` or `{ actorId }` for anything your customers can see. Use `true` only where you have already checked that the user is one of your own admins.
+Return `{ organizationId }` or `{ actorId }` for anything your customers can see. Return `{ all: true }` only where you have already checked that the user is one of your own admins.
 
 ## Secrets in events
 

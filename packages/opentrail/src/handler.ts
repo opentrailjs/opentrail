@@ -36,7 +36,6 @@ export interface HandlerQuery {
 /**
  * What `authorize` returns.
  * - `false`, `null` or `undefined`: the request gets 403.
- * - `true` or `{}`: allowed as asked.
  * - `{ organizationId }`: allowed, and every read is forced into that organization.
  *   An `organizationId` that is `undefined`, `null` or `""` refuses the request, so a
  *   user with no active organization never reads every organization's events.
@@ -44,17 +43,23 @@ export interface HandlerQuery {
  *   person only ever sees their own activity. Add `actorType` to match the type too.
  *   An `actorId` that is `undefined`, `null` or `""` refuses the request, so a signed-out
  *   visitor never reads everyone's events.
+ * - `{ all: true }`: allowed as asked, across every organization. Only for your own
+ *   admins, after your own check. `{ all: false }` is the same as `{}`.
+ * - `{}`: 403. A scope with nothing in it never means "everything".
  *
  * `organizationId` and `actorId` can be returned together: the read is limited to both.
  * Numeric ids are read as text. Anything else, such as a session object, gets
- * 403, and an object with other keys throws, so a typo never widens a read.
+ * 403. `true`, an object with other keys, or `all: true` next to an id throws,
+ * so a mistake never widens a read.
  */
 export type AuthorizeResult =
-  | boolean
+  | false
   | {
       organizationId?: string | number | bigint | null | undefined;
       actorId?: string | number | bigint | null | undefined;
       actorType?: ActorType | undefined;
+      /** `true` reads every organization. Never together with an id. */
+      all?: boolean | undefined;
     }
   | null
   | undefined;
@@ -238,7 +243,7 @@ function matchPath(pattern: string, path: string): Record<string, string> | unde
   return params;
 }
 
-const SCOPE_KEYS = ["organizationId", "actorId", "actorType"];
+const SCOPE_KEYS = ["organizationId", "actorId", "actorType", "all"];
 
 /** An id from `authorize`: a string, or a number or bigint as text. Empty or missing is `undefined`. */
 function scopeId(value: unknown, name: string): string | undefined {
@@ -250,9 +255,17 @@ function scopeId(value: unknown, name: string): string | undefined {
 }
 
 function toScope(result: AuthorizeResult): AccessScope | undefined {
-  if (result === true) return {};
-  // Only `true` or a plain object allows. Anything else (a session, a
-  // Response, an array) is refused, so a mistake never reads every organization.
+  // `return isAdmin` is easy to write and reads every organization when it is
+  // true; the caller has to say so with `{ all: true }`.
+  if ((result as unknown) === true) {
+    throw new OpentrailError(
+      "CONFIG",
+      "authorize returned true. Return { all: true } to read every organization, " +
+        "or { organizationId } or { actorId } to limit the read.",
+    );
+  }
+  // Only a plain object allows. Anything else (a session, a Response, an
+  // array) is refused, so a mistake never reads every organization.
   if (typeof result !== "object" || result === null) return undefined;
   const proto = Object.getPrototypeOf(result);
   if (proto !== Object.prototype && proto !== null) return undefined;
@@ -260,8 +273,24 @@ function toScope(result: AuthorizeResult): AccessScope | undefined {
   if (unknown.length > 0) {
     throw new OpentrailError(
       "CONFIG",
-      `authorize returned unknown keys: ${unknown.join(", ")}. Return true, or an object with only ${SCOPE_KEYS.join(", ")}.`,
+      `authorize returned unknown keys: ${unknown.join(", ")}. Return an object with only ${SCOPE_KEYS.join(", ")}.`,
     );
+  }
+  const all = (result as { all?: unknown }).all;
+  if (all !== undefined && typeof all !== "boolean") {
+    throw new OpentrailError("CONFIG", "authorize returned an all that is not true or false.");
+  }
+  if (all === true) {
+    const limits = ["organizationId", "actorId", "actorType"].filter(
+      (k) => (result as Record<string, unknown>)[k] !== undefined,
+    );
+    if (limits.length > 0) {
+      throw new OpentrailError(
+        "CONFIG",
+        `authorize returned all: true with ${limits.join(", ")}. Return { all: true } alone to read every organization, or the ids alone to limit the read.`,
+      );
+    }
+    return {};
   }
   const scope: AccessScope = {};
   // `{ organizationId: session.activeOrganizationId }` with no active
@@ -286,6 +315,8 @@ function toScope(result: AuthorizeResult): AccessScope | undefined {
   } else if (result.actorType !== undefined) {
     throw new OpentrailError("CONFIG", "authorize returned an actorType without an actorId.");
   }
+  // `{}` or `{ all: false }`: nothing allowed. Only `{ all: true }` reads everything.
+  if (scope.organizationId === undefined && scope.actor === undefined) return undefined;
   return scope;
 }
 

@@ -9,7 +9,7 @@ export interface LogExplorerProps extends Omit<UseLogExplorerOptions, "client"> 
   client: OpentrailClient<string>;
   /**
    * Show a field to pick the organization, for admins whose `authorize`
-   * returns `true`. Leave it off for customers: their `authorize` returns
+   * returns `{ all: true }`. Leave it off for customers: their `authorize` returns
    * `{ organizationId }`, which wins over anything the page asks for.
    */
   showOrganization?: boolean;

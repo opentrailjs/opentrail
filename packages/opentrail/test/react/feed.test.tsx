@@ -21,7 +21,7 @@ const actions = defineActions({
 
 const abebe = { type: "user" as const, id: "u_abebe", name: "Abebe" };
 
-function setup(authorize: Authorize | null = () => true) {
+function setup(authorize: Authorize | null = () => ({ all: true })) {
   const audit = opentrail({
     database: memoryAdapter(),
     actions,
@@ -298,7 +298,7 @@ describe("createOpentrailClient", () => {
   it("reads one event and plugin endpoints", async () => {
     const audit = opentrail({
       database: memoryAdapter(),
-      authorize: () => true,
+      authorize: () => ({ all: true }),
       plugins: [
         {
           id: "stats",

@@ -46,7 +46,7 @@ A customer can't see another organization's events by editing the URL, because t
 
 ## For your own admins
 
-Your support or security team may need every organization. Mount a second handler for them, with its own `authorize` that returns `true` only for admins, and show the organization field:
+Your support or security team may need every organization. Mount a second handler for them, with its own `authorize` that returns `{ all: true }` only for admins, and show the organization field:
 
 ```ts title="lib/admin-audit.ts"
 import { opentrail } from "opentrail";
@@ -57,7 +57,7 @@ export const adminAudit = opentrail({
   basePath: "/api/admin/audit",
   authorize: async (request) => {
     const session = await auth.api.getSession({ headers: request.headers });
-    return session?.user.role === "admin";
+    return session?.user.role === "admin" ? { all: true } : false;
   },
 });
 ```

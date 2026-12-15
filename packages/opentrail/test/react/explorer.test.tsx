@@ -15,7 +15,7 @@ const actions = defineActions({
 const abebe = { type: "user" as const, id: "u_abebe", name: "Abebe" };
 const sara = { type: "user" as const, id: "u_sara", name: "Sara" };
 
-async function setup(authorize: Authorize = () => true) {
+async function setup(authorize: Authorize = () => ({ all: true })) {
   const audit = opentrail({ database: memoryAdapter(), actions, logger: { warn: vi.fn() }, authorize });
   const handler = vi.fn((url: string, init?: RequestInit) =>
     audit.handler(new Request(url, { method: init?.method ?? "GET", headers: init?.headers ?? {} })),
@@ -157,7 +157,7 @@ describe("LogExplorer", () => {
   });
 
   it("lets an admin pick the organization, inside what authorize allows", async () => {
-    const { client } = await setup(() => true);
+    const { client } = await setup(() => ({ all: true }));
     render(<LogExplorer client={client} searchDelay={0} showOrganization />);
     await waitFor(() => expect(rows()).toHaveLength(4));
     fireEvent.change(screen.getByLabelText("Organization"), { target: { value: "org_b" } });

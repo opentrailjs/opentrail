@@ -17,7 +17,7 @@ const cx = (...classes: (string | false | undefined)[]) => classes.filter(Boolea
 
 export interface LogExplorerProps extends Omit<UseLogExplorerOptions, "client"> {
   client: OpentrailClient;
-  /** A field to pick the organization, for admins whose authorize returns true. */
+  /** A field to pick the organization, for admins whose authorize returns { all: true }. */
   showOrganization?: boolean;
   className?: string;
 }

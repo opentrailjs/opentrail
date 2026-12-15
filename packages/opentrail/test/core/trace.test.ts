@@ -79,7 +79,7 @@ describe("trace id", () => {
   });
 
   it("passes traceId to authorize", async () => {
-    const authorize = vi.fn(() => true);
+    const authorize = vi.fn(() => ({ all: true }));
     const handler = createHandler({
       basePath: "/api/audit",
       authorize,

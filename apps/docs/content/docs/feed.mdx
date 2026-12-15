@@ -46,9 +46,12 @@ opentrail({
 | `{ actorId, actorType }`                    | The same, for one kind of actor, such as `"user"` or `"api_key"`          |
 | `{ organizationId, actorId }`               | Both: that person's own events in that organization                       |
 | `organizationId` or `actorId` empty         | 403. A missing id never means "everyone"                                  |
-| `true` or `{}`                              | Every event can be read. Only for an admin screen behind its own check    |
+| `{}` or `{ all: false }`                    | 403. An empty scope never means "everyone"                                |
+| `{ all: true }`                             | Every event can be read. Only for an admin screen behind its own check    |
+| `true`                                      | 500, and a warning says to return `{ all: true }`                         |
 | anything else, such as a session object     | 403                                                                       |
 | an object with other keys                   | 500, and a warning is logged, so a typo never widens a read               |
+| `{ all: true }` with an id                  | 500, and a warning is logged                                              |
 | throws                                      | 500, with no details in the response                                      |
 
 `authorize` runs before anything else, so a refused caller gets 403 even when its query is bad, and only an allowed caller learns why a query is bad. Numeric ids are read as text.

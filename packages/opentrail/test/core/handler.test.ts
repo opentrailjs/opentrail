@@ -56,7 +56,7 @@ describe("audit.handler without authorize", () => {
     expect(logger.warn).toHaveBeenCalledTimes(1);
   });
 
-  it.each([false, null, undefined])("refuses when authorize returns %s", async (result) => {
+  it.each([false, null, undefined] as const)("refuses when authorize returns %s", async (result) => {
     const { audit } = setup({ authorize: () => result });
     expect((await audit.handler(get("/api/audit/feed"))).status).toBe(403);
   });
@@ -64,7 +64,7 @@ describe("audit.handler without authorize", () => {
 
 describe("GET /feed", () => {
   it("returns events newest first, with cache disabled and the wording for their actions", async () => {
-    const { audit } = setup({ authorize: () => true });
+    const { audit } = setup({ authorize: () => ({ all: true }) });
     await seed(audit);
     const res = await audit.handler(get("/api/audit/feed"));
     expect(res.status).toBe(200);
@@ -89,7 +89,7 @@ describe("GET /feed", () => {
     const { audit } = setup({
       authorize: (_req, q) => {
         seen.push(q);
-        return true;
+        return { all: true };
       },
     });
     await seed(audit);
@@ -141,20 +141,51 @@ describe("GET /feed", () => {
     expect((await audit.handler(get(`/api/audit/events/${event?.id}`))).status).toBe(403);
   });
 
-  it("still allows everything for true or an empty object", async () => {
-    for (const result of [true, {}]) {
+  it("reads every organization only for { all: true }", async () => {
+    const { audit } = setup({ authorize: () => ({ all: true }) });
+    await seed(audit);
+    const body = (await (await audit.handler(get("/api/audit/feed"))).json()) as FeedResponse;
+    expect(body.events).toHaveLength(4);
+  });
+
+  it("refuses an empty scope, so a missing id never reads every organization", async () => {
+    // What `{ ...(orgId && { organizationId: orgId }) }` returns for a user with no active organization.
+    for (const result of [{}, { all: false }, { all: undefined }]) {
       const { audit } = setup({ authorize: () => result });
       await seed(audit);
-      const body = (await (await audit.handler(get("/api/audit/feed"))).json()) as FeedResponse;
-      expect(body.events).toHaveLength(4);
+      expect((await audit.handler(get("/api/audit/feed"))).status).toBe(403);
     }
+  });
+
+  it("answers 500 for true, and says to return { all: true }", async () => {
+    const { audit, logger } = setup({ authorize: () => true as never });
+    await seed(audit);
+    const res = await audit.handler(get("/api/audit/feed"));
+    expect(res.status).toBe(500);
+    expect(String(logger.warn.mock.calls[0]?.[1])).toMatch(/\{ all: true \}/);
+  });
+
+  it("answers 500 for all: true with a limit, or an all that isn't a boolean", async () => {
+    for (const result of [{ all: true, organizationId: "org_a" }, { all: true, actorId: "u_alice" }, { all: "yes" }]) {
+      const { audit, logger } = setup({ authorize: () => result as never });
+      await seed(audit);
+      expect((await audit.handler(get("/api/audit/feed"))).status).toBe(500);
+      expect(logger.warn).toHaveBeenCalled();
+    }
+  });
+
+  it("limits the read when all is false and an id is given", async () => {
+    const { audit } = setup({ authorize: () => ({ all: false, actorId: "u_alice" }) });
+    await seed(audit);
+    const body = (await (await audit.handler(get("/api/audit/feed"))).json()) as FeedResponse;
+    expect(body.events.map((e) => e.actor.id)).toEqual(["u_alice", "u_alice"]);
   });
 
   it("lets authorize decide from the request and the query", async () => {
     const authorize: Authorize = (req, q) => {
       const user = req.headers.get("x-user");
       if (!user) return false;
-      return q.actor?.id === user;
+      return q.actor?.id === user ? { actorId: user } : false;
     };
     const { audit } = setup({ authorize });
     await seed(audit);
@@ -178,7 +209,7 @@ describe("GET /feed", () => {
     ["actorType=user", "actorType needs actorId"],
     ["cursor=not-a-cursor", "cursor"],
   ])("answers 400 for %s", async (qs, message) => {
-    const { audit } = setup({ authorize: () => true });
+    const { audit } = setup({ authorize: () => ({ all: true }) });
     const res = await audit.handler(get(`/api/audit/feed?${qs}`));
     expect(res.status).toBe(400);
     const body = (await res.json()) as { error: { message: string } };
@@ -186,7 +217,7 @@ describe("GET /feed", () => {
   });
 
   it("accepts ISO 8601 dates with a time zone", async () => {
-    const { audit } = setup({ authorize: () => true });
+    const { audit } = setup({ authorize: () => ({ all: true }) });
     await seed(audit);
     for (const qs of ["from=2020-01-01", "from=2020-01-01T00:00:00Z", "from=2020-01-01T03:00:00.5%2B03:00"]) {
       const res = await audit.handler(get(`/api/audit/feed?${qs}`));
@@ -206,14 +237,14 @@ describe("GET /feed", () => {
   });
 
   it("caps the page at 100 events", async () => {
-    const { audit } = setup({ authorize: () => true });
+    const { audit } = setup({ authorize: () => ({ all: true }) });
     await audit.logMany(Array.from({ length: 105 }, () => ({ action: "report.generated" })));
     const body = (await (await audit.handler(get("/api/audit/feed?limit=500"))).json()) as FeedResponse;
     expect(body.events).toHaveLength(100);
   });
 
   it("only allows GET", async () => {
-    const { audit } = setup({ authorize: () => true });
+    const { audit } = setup({ authorize: () => ({ all: true }) });
     const res = await audit.handler(get("/api/audit/feed", { method: "POST" }));
     expect(res.status).toBe(405);
     expect(res.headers.get("allow")).toBe("GET");
@@ -236,7 +267,7 @@ describe("GET /events/:id", () => {
   });
 
   it("tells authorize which event is asked for", async () => {
-    const authorize = vi.fn(() => true);
+    const authorize = vi.fn(() => ({ all: true }));
     const { audit } = setup({ authorize });
     const event = await audit.log({ action: "report.generated" });
     await audit.handler(get(`/api/audit/events/${event?.id}`));
@@ -249,7 +280,7 @@ describe("GET /events/:id", () => {
 
 describe("routing", () => {
   it("serves a custom base path and answers 404 outside it", async () => {
-    const { audit } = setup({ authorize: () => true, basePath: "/internal/activity/" });
+    const { audit } = setup({ authorize: () => ({ all: true }), basePath: "/internal/activity/" });
     expect((await audit.handler(get("/internal/activity/feed"))).status).toBe(200);
     expect((await audit.handler(get("/internal/activity/feed/"))).status).toBe(200);
     expect((await audit.handler(get("/api/audit/feed"))).status).toBe(404);
@@ -257,7 +288,7 @@ describe("routing", () => {
   });
 
   it("serves at the root when basePath is empty", async () => {
-    const { audit } = setup({ authorize: () => true, basePath: "" });
+    const { audit } = setup({ authorize: () => ({ all: true }), basePath: "" });
     expect((await audit.handler(get("/feed"))).status).toBe(200);
   });
 
@@ -304,7 +335,7 @@ describe("plugin endpoints", () => {
   it("are refused without authorize and keep their method", async () => {
     const { audit } = setup({ plugins: [counts] });
     expect((await audit.handler(get("/api/audit/counts/invoice.updated"))).status).toBe(403);
-    const withAuth = setup({ authorize: () => true, plugins: [counts] }).audit;
+    const withAuth = setup({ authorize: () => ({ all: true }), plugins: [counts] }).audit;
     expect((await withAuth.handler(get("/api/audit/ping"))).status).toBe(405);
     const pong = await withAuth.handler(get("/api/audit/ping", { method: "POST" }));
     expect(await pong.text()).toBe("pong");
@@ -456,14 +487,14 @@ describe("explorer filters", () => {
   });
 
   it("passes search and outcome to authorize", async () => {
-    const authorize = vi.fn<Authorize>(() => true);
+    const authorize = vi.fn<Authorize>(() => ({ all: true }));
     const { audit } = setup({ authorize });
     await audit.handler(get("/api/audit/feed?search=inv&outcome=failure"));
     expect(authorize.mock.calls[0]?.[1]).toMatchObject({ search: "inv", outcome: "failure" });
   });
 
   it("answers 400 for an unknown outcome or a search that is too long", async () => {
-    const { audit } = setup({ authorize: () => true });
+    const { audit } = setup({ authorize: () => ({ all: true }) });
     expect((await audit.handler(get("/api/audit/feed?outcome=maybe"))).status).toBe(400);
     const res = await audit.handler(get(`/api/audit/feed?search=${"x".repeat(101)}`));
     expect(res.status).toBe(400);
@@ -471,7 +502,7 @@ describe("explorer filters", () => {
   });
 
   it("applies search and outcome to the export too", async () => {
-    const { audit } = setup({ authorize: () => true });
+    const { audit } = setup({ authorize: () => ({ all: true }) });
     await seed(audit);
     const res = await audit.handler(get("/api/audit/export?format=ndjson&search=bob"));
     const lines = (await res.text()).trim().split("\n");
@@ -480,14 +511,14 @@ describe("explorer filters", () => {
   });
 
   it("names limit when the export limit is 0", async () => {
-    const { audit } = setup({ authorize: () => true });
+    const { audit } = setup({ authorize: () => ({ all: true }) });
     const res = await audit.handler(get("/api/audit/export?limit=0"));
     expect(res.status).toBe(400);
     expect(((await res.json()) as { error: { message: string } }).error.message).toMatch(/^limit/);
   });
 
   it("starts a CSV with a byte order mark, so spreadsheets read UTF-8 text such as Amharic", async () => {
-    const { audit } = setup({ authorize: () => true });
+    const { audit } = setup({ authorize: () => ({ all: true }) });
     await audit.log({ action: "report.generated", actor: { type: "user", id: "u1", name: "አበበ" } });
     const bytes = new Uint8Array(await (await audit.handler(get("/api/audit/export"))).arrayBuffer());
     expect([...bytes.slice(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
@@ -513,7 +544,7 @@ describe("GET /actions", () => {
 
   it("is refused without authorize, returns an empty map without actions, and only allows GET", async () => {
     expect((await setup({ authorize: undefined }).audit.handler(get("/api/audit/actions"))).status).toBe(403);
-    const plain = opentrail({ database: memoryAdapter(), authorize: () => true });
+    const plain = opentrail({ database: memoryAdapter(), authorize: () => ({ all: true }) });
     expect(await (await plain.handler(get("/api/audit/actions"))).json()).toEqual({ actions: {} });
     const post = await plain.handler(get("/api/audit/actions", { method: "POST" }));
     expect(post.status).toBe(405);
