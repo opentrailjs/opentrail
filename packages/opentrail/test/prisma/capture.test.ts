@@ -393,6 +393,31 @@ for (const target of testDatabases) {
       expect((await all()).map((e) => e.action)).toEqual(["invoice.created", "invoice.updated"]);
     });
 
+    /** Teams with members, projects, tasks, badges and labels, tied by foreign keys. */
+    const seedTeams = async () => {
+      await raw.team.createMany({
+        data: [
+          { id: "t1", code: "red", name: "Red" },
+          { id: "t2", code: "blue", name: "Blue" },
+        ],
+      });
+      await raw.member.createMany({
+        data: [
+          { id: "m1", teamId: "t1", name: "Abebe" },
+          { id: "m2", teamId: "t2", name: "Sara" },
+        ],
+      });
+      await raw.project.create({ data: { id: "p1", teamId: "t1" } });
+      await raw.task.create({ data: { id: "k1", projectId: "p1", title: "Plan" } });
+      await raw.badge.createMany({
+        data: [
+          { id: "b1", memberId: "m1", label: "Lead" },
+          { id: "b2", memberId: "m2", label: "New" },
+        ],
+      });
+      await raw.label.create({ data: { id: "l1", teamCode: "red" } });
+    };
+
     describe("foreign keys", () => {
       const captured = { Team: true, Member: true, Task: true, Badge: true, Label: true } as const;
       let cdb: Any;
@@ -407,27 +432,7 @@ for (const target of testDatabases) {
 
       beforeEach(async () => {
         cdb = extend(audit, { models: captured });
-        await raw.team.createMany({
-          data: [
-            { id: "t1", code: "red", name: "Red" },
-            { id: "t2", code: "blue", name: "Blue" },
-          ],
-        });
-        await raw.member.createMany({
-          data: [
-            { id: "m1", teamId: "t1", name: "Abebe" },
-            { id: "m2", teamId: "t2", name: "Sara" },
-          ],
-        });
-        await raw.project.create({ data: { id: "p1", teamId: "t1" } });
-        await raw.task.create({ data: { id: "k1", projectId: "p1", title: "Plan" } });
-        await raw.badge.createMany({
-          data: [
-            { id: "b1", memberId: "m1", label: "Lead" },
-            { id: "b2", memberId: "m2", label: "New" },
-          ],
-        });
-        await raw.label.create({ data: { id: "l1", teamCode: "red" } });
+        await seedTeams();
       });
 
       it("records the rows a delete removes or changes through foreign keys", async () => {
@@ -500,6 +505,166 @@ for (const target of testDatabases) {
             .filter((e) => !e.startsWith("member") && !e.startsWith("badge"))
             .sort(),
         ).toEqual(["label.deleted l1", "task.deleted k1", "team.deleted t1"]);
+      });
+    });
+
+    describe("nested writes", () => {
+      const captured = { Team: true, Member: true, Task: true, Badge: true, Label: true } as const;
+      let ndb: Any;
+      const list = (events: AuditEvent[]) => events.map((e) => `${e.action} ${e.target?.id ?? ""}`.trim());
+
+      beforeEach(async () => {
+        ndb = extend(audit, { models: captured });
+        await seedTeams();
+      });
+
+      it("records the rows a nested create makes, from a captured model and from one that isn't", async () => {
+        await ndb.team.create({
+          data: {
+            id: "t3",
+            code: "green",
+            name: "Green",
+            members: { create: [{ id: "m5", name: "Hana", badges: { create: { id: "b5", label: "New" } } }] },
+            projects: { create: { id: "p3", tasks: { create: [{ id: "k3", title: "Start" }] } } },
+          },
+        });
+        // Project isn't captured: its nested tasks are.
+        await ndb.project.create({
+          data: { id: "p4", team: { connect: { id: "t1" } }, tasks: { create: { id: "k4", title: "Ship" } } },
+        });
+        // The relation from the side that holds the foreign key: Prisma makes the team first.
+        await ndb.member.create({
+          data: { id: "m8", name: "Sol", team: { create: { id: "t4", code: "gold", name: "Gold" } } },
+        });
+        const events = await all();
+        expect(list(events)).toEqual([
+          "team.created t3",
+          "member.created m5",
+          "badge.created b5",
+          "task.created k3",
+          "task.created k4",
+          "member.created m8",
+          "team.created t4",
+        ]);
+        expect(events[1]?.changes?.name).toEqual({ before: null, after: "Hana" });
+        expect(events[2]?.changes?.memberId).toEqual({ before: null, after: "m5" });
+      });
+
+      it("records the rows a nested update changes, makes and deletes, and what their foreign keys change", async () => {
+        await ndb.team.update({
+          where: { id: "t1" },
+          data: {
+            name: "Red team",
+            members: {
+              update: { where: { id: "m1" }, data: { name: "Abebe K." } },
+              create: { id: "m6", name: "Lulit" },
+            },
+          },
+        });
+        let events = await all();
+        expect(list(events)).toEqual(["team.updated t1", "member.updated m1", "member.created m6"]);
+        expect(events[1]?.changes).toEqual({ name: { before: "Abebe", after: "Abebe K." } });
+
+        // Deleting a member sets its badges' member to null.
+        await ndb.team.update({ where: { id: "t1" }, data: { members: { delete: { id: "m1" } } } });
+        events = (await all()).slice(3);
+        expect(list(events)).toEqual(["member.deleted m1", "badge.updated b1"]);
+        expect(events[1]?.metadata).toEqual({ cascadeFrom: "Member" });
+
+        // A new team code, set through the member, is copied to the team's labels.
+        await ndb.member.update({ where: { id: "m6" }, data: { team: { update: { code: "ruby" } } } });
+        events = (await all()).slice(5);
+        expect(list(events)).toEqual(["team.updated t1", "label.updated l1"]);
+        expect(events[1]?.changes).toEqual({ teamCode: { before: "red", after: "ruby" } });
+
+        // An upsert that updates, and a delete of a project, which isn't captured, through the team.
+        await ndb.team.upsert({
+          where: { id: "t2" },
+          create: { id: "t2", code: "blue", name: "Blue" },
+          update: { members: { create: { id: "m7", name: "Kebede" } } },
+        });
+        await ndb.team.update({ where: { id: "t1" }, data: { projects: { delete: { id: "p1" } } } });
+        events = (await all()).slice(7);
+        expect(list(events)).toEqual(["member.created m7", "task.deleted k1"]);
+        expect(events[1]?.metadata).toEqual({ cascadeFrom: "Project" });
+      });
+
+      it("records rows that connect, disconnect and set move, and a nested write from a model that isn't captured", async () => {
+        await ndb.member.update({
+          where: { id: "m2" },
+          data: { badges: { connect: { id: "b1" }, disconnect: { id: "b2" } } },
+        });
+        let events = await all();
+        expect(list(events).sort()).toEqual(["badge.updated b1", "badge.updated b2"]);
+        const by = (id: string) => events.find((e) => e.target?.id === id);
+        expect(by("b1")?.changes).toEqual({ memberId: { before: "m1", after: "m2" } });
+        expect(by("b2")?.changes).toEqual({ memberId: { before: "m2", after: null } });
+
+        await ndb.member.update({ where: { id: "m1" }, data: { badges: { set: [{ id: "b2" }] } } });
+        events = (await all()).slice(2);
+        expect(list(events)).toEqual(["badge.updated b2"]);
+        expect(events[0]?.changes).toEqual({ memberId: { before: null, after: "m1" } });
+
+        await ndb.project.update({
+          where: { id: "p1" },
+          data: { tasks: { update: { where: { id: "k1" }, data: { title: "Plan v2" } } } },
+        });
+        events = (await all()).slice(3);
+        expect(list(events)).toEqual(["task.updated k1"]);
+        expect(events[0]?.changes).toEqual({ title: { before: "Plan", after: "Plan v2" } });
+      });
+
+      it("records them in the transaction, and rolls them back with it", async () => {
+        const write = (tx: Any) =>
+          tx.team.update({ where: { id: "t2" }, data: { members: { create: { id: "m9", name: "Meron" } } } });
+        await expect(
+          ndb.$transaction(async (tx: Any) => {
+            await write(tx);
+            throw new Error("undo");
+          }),
+        ).rejects.toThrow("undo");
+        expect(await all()).toEqual([]);
+        await ndb.$transaction(async (tx: Any) => {
+          await write(tx);
+        });
+        expect(list(await all())).toEqual(["member.created m9"]);
+      });
+
+      it("warns once, and still records the call's own rows, when it can't read the schema", async () => {
+        const config = raw._engineConfig;
+        const schema = config.inlineSchema;
+        config.inlineSchema = undefined;
+        try {
+          ndb = extend(audit, { models: { Team: { id: ["id"] }, Member: { id: ["id"] } } });
+        } finally {
+          config.inlineSchema = schema;
+        }
+        // A create warns only for its nested writes.
+        await ndb.team.create({
+          data: { id: "t5", code: "gold", name: "Gold", members: { create: { id: "m9", name: "Meron" } } },
+        });
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("nor nested writes"));
+        await ndb.team.delete({ where: { id: "t1" } });
+        expect(list(await all())).toEqual(["team.created t5", "team.deleted t1"]);
+        expect(warn).toHaveBeenCalledTimes(1);
+      });
+
+      it("records a summary for a nested write on more than maxRows related rows", async () => {
+        await raw.member.createMany({
+          data: [
+            { id: "m3", teamId: "t1", name: "Dawit" },
+            { id: "m4", teamId: "t1", name: "Hana" },
+          ],
+        });
+        ndb = extend(audit, { models: captured, maxRows: 2 });
+        await ndb.team.update({
+          where: { id: "t1" },
+          data: { members: { updateMany: { where: {}, data: { name: "Someone" } } } },
+        });
+        const events = await all();
+        expect(list(events)).toEqual(["member.updated"]);
+        expect(events[0]?.metadata).toMatchObject({ summary: true, model: "Member" });
       });
     });
   });

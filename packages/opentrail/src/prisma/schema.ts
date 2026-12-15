@@ -148,3 +148,46 @@ export function readRelations(schema: string): Relation[] {
   }
   return out;
 }
+
+/** A relation field: the model it reaches, whether it holds a list, and the relation's name, if it has one. */
+export interface RelationField {
+  model: string;
+  list: boolean;
+  name: string | undefined;
+}
+
+/** Every relation field of every model, by model and field name. */
+export function readRelationFields(schema: string): Map<string, Map<string, RelationField>> {
+  const source = stripComments(schema);
+  const models = [...source.matchAll(/(?:^|\n)\s*model\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/g)].map((m) => m[1] as string);
+  const known = new Set(models);
+  const out = new Map<string, Map<string, RelationField>>();
+  for (const model of models) {
+    const fields = new Map<string, RelationField>();
+    for (const line of (modelBody(source, model) ?? "").split("\n")) {
+      const field = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(\[\])?\??(?:\s|$)/.exec(line);
+      if (!field || !known.has(field[2] as string)) continue;
+      const name = /@relation\s*\(\s*(?:name\s*:\s*)?"([^"]*)"/.exec(line)?.[1];
+      fields.set(field[1] as string, { model: field[2] as string, list: Boolean(field[3]), name });
+    }
+    out.set(model, fields);
+  }
+  return out;
+}
+
+/** The field on the other side of a relation: on the model `field` reaches, pointing back at `model`. */
+export function backField(
+  fields: Map<string, Map<string, RelationField>>,
+  model: string,
+  field: string,
+): { name: string; list: boolean } | undefined {
+  const relation = fields.get(model)?.get(field);
+  if (!relation) return undefined;
+  for (const [name, other] of fields.get(relation.model) ?? []) {
+    if (other.model !== model || other.name !== relation.name) continue;
+    // A relation from a model to itself has both sides on that model.
+    if (relation.model === model && name === field) continue;
+    return { name, list: other.list };
+  }
+  return undefined;
+}

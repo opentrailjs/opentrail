@@ -2,7 +2,14 @@ import { Prisma } from "@prisma/client/extension";
 import { type Changes, type LogInput, type Opentrail, OpentrailError } from "../index";
 import { tableNameRedactor } from "../redact-table";
 import { type AnyPrisma, delegateName, modelName, readSchema } from "./client";
-import { type KeyAction, readModelKeys, readRelations } from "./schema";
+import {
+  backField,
+  type KeyAction,
+  type RelationField,
+  readModelKeys,
+  readRelationFields,
+  readRelations,
+} from "./schema";
 import { diff, filterShape, normalize, type Row } from "./values";
 
 export interface CaptureModelOptions {
@@ -69,6 +76,12 @@ interface Shared {
   audit: Opentrail<AnyPrisma>;
   maxRows: number;
   models: Map<string, ModelInfo>;
+  /** The schema the client was generated from. Undefined when it can't be read. */
+  schema: string | undefined;
+  /** Relation fields, by model and field. Undefined when the schema can't be read. */
+  fields: Map<string, Map<string, RelationField>> | undefined;
+  /** The key fields of models that aren't captured, read from the schema when first needed. */
+  keys: Map<string, string[]>;
   /** Foreign keys that change rows, by the model they point at. Undefined when the schema can't be read. */
   references: Map<string, Reference[]> | undefined;
   /** Whether a write to a model can change rows in captured models through foreign keys, by kind and model. */
@@ -295,8 +308,7 @@ const FOLLOWED: Record<string, "update" | "delete"> = {
 };
 
 /** The foreign keys in the schema that delete or change rows, by the model they point at. */
-function readReferences(client: AnyPrisma): Map<string, Reference[]> | undefined {
-  const schema = readSchema(client);
+function readReferences(schema: string | undefined): Map<string, Reference[]> | undefined {
   if (!schema) return undefined;
   const out = new Map<string, Reference[]>();
   for (const r of readRelations(schema)) {
@@ -350,7 +362,8 @@ function warnWithoutSchema(shared: Shared): void {
   shared.warnedNoSchema = true;
   (shared.audit.options.logger ?? console).warn(
     "[opentrail] opentrailExtension can't read the Prisma schema from this client, so it can't record the rows " +
-      "that foreign keys delete or change in other models (onDelete: Cascade or SetNull, onUpdate: Cascade). " +
+      "that foreign keys delete or change in other models (onDelete: Cascade or SetNull, onUpdate: Cascade), " +
+      "nor nested writes (data: { lines: { create: [...] } }). " +
       "Please open an issue with your Prisma version.",
   );
 }
@@ -549,6 +562,354 @@ async function followOnly(shared: Shared, scope: Scope, info: ModelInfo, operati
   const cascade = before.length > 0 ? await readCascade(shared, scope, kind, before, refs) : undefined;
   const result = await run(args);
   if (cascade) await writeCascade(shared, scope, info.model, kind, cascade);
+  return result;
+}
+
+// ---------- nested writes ----------
+
+/** The calls that can hold nested writes in their data. */
+const NESTED = new Set(["create", "update", "upsert"]);
+/** Nested operations that can make a row. A row Opentrail didn't see before counts as created only after one of these. */
+const MAKES = new Set(["create", "createMany", "connectOrCreate", "upsert"]);
+
+/** One relation path a nested write goes down, from the model of the call. */
+interface NestedLevel {
+  /** The relation fields along it, and the models: `models[0]` is the call's model, `models[i + 1]` the one `fields[i]` reaches. */
+  fields: string[];
+  models: string[];
+  /** The nested operations at its end: create, update, delete, connect... */
+  ops: Set<string>;
+  /** Unique filters of rows it may bring in: connect, connectOrCreate, upsert and set. */
+  brings: Row[];
+  /** Filters of the rows its nested deletes and updates aim at: `{}` for every related row. */
+  deletes: Row[];
+  updates: Row[];
+  /** What its nested updates set, for the foreign keys that set off. */
+  sets: Row[];
+}
+
+function planNested(
+  shared: Shared,
+  model: string,
+  data: unknown,
+  fields: string[],
+  models: string[],
+  levels: Map<string, NestedLevel>,
+): void {
+  if (!data || typeof data !== "object" || fields.length >= MAX_DEPTH) return;
+  for (const [field, value] of Object.entries(data as Row)) {
+    const relation = shared.fields?.get(model)?.get(field);
+    if (!relation || !value || typeof value !== "object") continue;
+    const path = [...fields, field];
+    const along = [...models, relation.model];
+    const key = path.join(".");
+    const level = levels.get(key) ?? {
+      fields: path,
+      models: along,
+      ops: new Set<string>(),
+      brings: [],
+      deletes: [],
+      updates: [],
+      sets: [],
+    };
+    levels.set(key, level);
+    const down = (d: unknown) => planNested(shared, relation.model, d, path, along, levels);
+    for (const [op, arg] of Object.entries(value as Row)) {
+      if (arg === undefined) continue;
+      level.ops.add(op);
+      for (const item of Array.isArray(arg) ? arg : [arg]) {
+        // `delete: true` and `disconnect: true` aim at the one related row of a to-one relation.
+        const it = item && typeof item === "object" ? (item as Row) : {};
+        switch (op) {
+          case "create":
+            down(it);
+            break;
+          case "connectOrCreate":
+            level.brings.push(it.where as Row);
+            down(it.create);
+            break;
+          case "upsert":
+            if (it.where) level.brings.push(it.where as Row);
+            down(it.create);
+            down(it.update);
+            if (it.update) level.sets.push(it.update as Row);
+            break;
+          case "update": {
+            // A list relation, or `{ where, data }` on a to-one, wraps the data; a bare to-one update is the data.
+            const wrapped =
+              relation.list || ("data" in it && Object.keys(it).every((k) => k === "where" || k === "data"));
+            const d = wrapped ? it.data : it;
+            level.updates.push(wrapped ? ((it.where as Row | undefined) ?? {}) : {});
+            down(d);
+            if (d && typeof d === "object") level.sets.push(d as Row);
+            break;
+          }
+          case "updateMany":
+            level.updates.push((it.where as Row | undefined) ?? {});
+            if (it.data) level.sets.push(it.data as Row);
+            break;
+          case "delete":
+          case "deleteMany":
+            level.deletes.push(it);
+            break;
+          case "connect":
+          case "set":
+            level.brings.push(it);
+            break;
+        }
+      }
+    }
+  }
+}
+
+/** The relation paths a create, update or upsert writes down, when one reaches a captured model. */
+function nestedLevels(
+  shared: Shared,
+  model: string,
+  operation: string,
+  args: Row,
+): { levels: Map<string, NestedLevel>; followed: NestedLevel[] } | undefined {
+  if (!shared.fields) {
+    warnWithoutSchema(shared);
+    return undefined;
+  }
+  const levels = new Map<string, NestedLevel>();
+  const data = operation === "upsert" ? [args.create, args.update] : [args.data];
+  for (const d of data) planNested(shared, model, d, [], [model], levels);
+  const followed = [...levels.values()].filter((level) => followsLevel(shared, level));
+  return followed.length > 0 ? { levels, followed } : undefined;
+}
+
+function joinedKeys(rows: Row[]): Row {
+  return Object.assign({}, ...rows.filter((r) => r && typeof r === "object"));
+}
+
+/** Whether a path ends at a captured model, or at writes whose foreign keys reach one. */
+function followsLevel(shared: Shared, level: NestedLevel): boolean {
+  const end = level.models.at(-1) as string;
+  if (shared.models.has(end)) return true;
+  if (level.deletes.length > 0 && followed(shared, end, "delete").length > 0) return true;
+  return level.sets.length > 0 && followed(shared, end, "update", joinedKeys(level.sets)).length > 0;
+}
+
+/** The fields that identify a row of any model: the captured ones', or the schema's. */
+function keyFieldsOf(shared: Shared, model: string): string[] {
+  const info = shared.models.get(model);
+  if (info) return info.id;
+  let id = shared.keys.get(model);
+  if (!id) {
+    id = (shared.schema ? readModelKeys(shared.schema, model)?.id : undefined) ?? [];
+    shared.keys.set(model, id);
+  }
+  return id;
+}
+
+function rowWhere(fields: string[], row: Row | undefined): Row | undefined {
+  if (!row || fields.length === 0 || fields.some((f) => row[f] === undefined || row[f] === null)) return undefined;
+  return Object.fromEntries(fields.map((f) => [f, row[f]]));
+}
+
+/**
+ * A filter for the rows at the end of the path that hang, through it, off the
+ * row of `models[from]` that `where` finds, using the field on the other side
+ * of each relation.
+ */
+function chainWhere(shared: Shared, level: NestedLevel, from: number, where: Row | undefined): Row | undefined {
+  if (!where || !shared.fields) return undefined;
+  let filter = where;
+  for (let i = from; i < level.fields.length; i++) {
+    const back = backField(shared.fields, level.models[i] as string, level.fields[i] as string);
+    if (!back) return undefined;
+    filter = { [back.name]: back.list ? { some: filter } : { is: filter } };
+  }
+  return filter;
+}
+
+interface LevelPlan {
+  level: NestedLevel;
+  /** The model at its end, when it is captured. */
+  info: ModelInfo | undefined;
+  /** Its rows before the write: those hanging off the call's row, and those the write may bring in. */
+  before: Map<string, Row>;
+  /** Set when it has more rows than maxRows, or a path Opentrail can't follow: one summary then. */
+  summed: string | undefined;
+  cascades: { kind: "update" | "delete"; cascade: Cascade }[];
+}
+
+async function readLevel(
+  shared: Shared,
+  scope: Scope,
+  level: NestedLevel,
+  levels: Map<string, NestedLevel>,
+  top: Row | undefined,
+): Promise<LevelPlan> {
+  const end = level.models.at(-1) as string;
+  const info = shared.models.get(end);
+  const plan: LevelPlan = { level, info, before: new Map(), summed: undefined, cascades: [] };
+  const reader = scope.reader[delegateName(end)];
+  const take = shared.maxRows + 1;
+  const idOf = (row: Row) => (info ? keyString(keyOf(info, row) ?? []) : JSON.stringify(normalize(row)));
+  const add = (rows: Row[]) => {
+    for (const row of rows) plan.before.set(idOf(row), row);
+  };
+  const under = async (from: number, where: Row | undefined, also?: Row): Promise<Row[]> => {
+    const filter = chainWhere(shared, level, from, where);
+    if (!filter) {
+      plan.summed = "a nested write Opentrail couldn't follow";
+      return [];
+    }
+    return reader.findMany({ where: also ? { AND: [filter, also] } : filter, take });
+  };
+  const topWhere = top ? rowWhere(keyFieldsOf(shared, level.models[0] as string), top) : undefined;
+  // The rows that hang off the call's row now.
+  if (top) add(await under(0, topWhere));
+  // Rows that hang off a row an earlier step brings in, such as the tasks of a project it connects.
+  for (let j = 1; j < level.fields.length; j++) {
+    const step = levels.get(level.fields.slice(0, j).join("."));
+    const model = level.models[j] as string;
+    for (const where of step?.brings ?? []) {
+      const brought: Row | null = await scope.reader[delegateName(model)].findUnique({ where }).catch(() => null);
+      if (brought) add(await under(j, rowWhere(keyFieldsOf(shared, model), brought)));
+    }
+  }
+  // The rows this step brings in itself. A filter Prisma refuses makes the write fail on its own.
+  for (const where of level.brings) {
+    const row: Row | null = await reader.findUnique({ where }).catch(() => null);
+    if (row) add([row]);
+  }
+  if (plan.before.size > shared.maxRows) plan.summed = `a nested write on more than ${shared.maxRows} related rows`;
+  if (plan.summed) return plan;
+
+  // The rows its deletes and updates aim at, for the foreign keys those set off.
+  const aimed = async (filters: Row[]): Promise<Row[]> => {
+    if (!top) return [];
+    const out = new Map<string, Row>();
+    for (const f of filters) {
+      const rows = await under(0, topWhere, Object.keys(f).length > 0 ? f : undefined).catch(() => [
+        ...plan.before.values(),
+      ]);
+      for (const row of rows) out.set(idOf(row), row);
+    }
+    return [...out.values()];
+  };
+  if (level.deletes.length > 0) {
+    const refs = followed(shared, end, "delete");
+    if (refs.length > 0) {
+      const rows = await aimed(level.deletes);
+      if (rows.length > 0) {
+        plan.cascades.push({ kind: "delete", cascade: await readCascade(shared, scope, "delete", rows, refs) });
+      }
+    }
+  }
+  if (level.sets.length > 0) {
+    const refs = followed(shared, end, "update", joinedKeys(level.sets));
+    if (refs.length > 0) {
+      const rows = await aimed(level.updates.length > 0 ? level.updates : [{}]);
+      if (rows.length > 0) {
+        plan.cascades.push({ kind: "update", cascade: await readCascade(shared, scope, "update", rows, refs) });
+      }
+    }
+  }
+  return plan;
+}
+
+/** Records what a nested write did at the end of one path, read again after the call. */
+async function writeLevel(shared: Shared, scope: Scope, plan: LevelPlan, top: Row | undefined): Promise<void> {
+  const { info, level } = plan;
+  if (info) {
+    const ops = [...level.ops];
+    const makes = ops.some((op) => MAKES.has(op));
+    const verb: Verb = ops.every((op) => MAKES.has(op))
+      ? "created"
+      : ops.every((op) => op === "delete" || op === "deleteMany")
+        ? "deleted"
+        : "updated";
+    const topWhere = top ? rowWhere(keyFieldsOf(shared, level.models[0] as string), top) : undefined;
+    const filter = plan.summed ? undefined : chainWhere(shared, level, 0, topWhere);
+    const after: Row[] = filter
+      ? await delegate(scope.reader, info).findMany({ where: filter, take: shared.maxRows + 1 })
+      : [];
+    const summed =
+      plan.summed ??
+      (!filter && makes ? "rows of a nested write under a row Opentrail couldn't identify" : undefined) ??
+      (after.length > shared.maxRows ? `a nested write on more than ${shared.maxRows} related rows` : undefined);
+    if (summed) {
+      await write(shared, scope, info, [summaryEvent(info, verb, undefined, undefined, summed)]);
+    } else {
+      const events: Event[] = [];
+      const seen = new Set<string>();
+      let unknown = 0;
+      for (const row of after) {
+        const id = keyString(keyOf(info, row) ?? []);
+        seen.add(id);
+        const was = plan.before.get(id);
+        if (was) {
+          const event = rowEvent(info, "updated", row, was, row);
+          if (Object.keys(event.changes ?? {}).length > 0) events.push(event);
+        } else if (makes) events.push(rowEvent(info, "created", row, null, row));
+        else unknown++;
+      }
+      // Rows no longer tied to the call's row: deleted, or let go (disconnect, set, a connect elsewhere).
+      const gone = [...plan.before.entries()].filter(([id]) => !seen.has(id));
+      if (gone.length > 0) {
+        const now = await rowsByKey(
+          scope,
+          info,
+          gone.map(([, row]) => keyOf(info, row) as unknown[]),
+        );
+        for (const [id, row] of gone) {
+          const next = now.get(id);
+          if (!next) {
+            events.push(rowEvent(info, "deleted", row, row, null));
+            continue;
+          }
+          const event = rowEvent(info, "updated", next, row, next);
+          if (Object.keys(event.changes ?? {}).length > 0) events.push(event);
+        }
+      }
+      if (unknown > 0) {
+        events.push(
+          summaryEvent(info, "updated", unknown, undefined, "rows a nested write tied to this one, not seen before it"),
+        );
+      }
+      await write(shared, scope, info, events);
+    }
+  }
+  for (const { kind, cascade } of plan.cascades) {
+    await writeCascade(shared, scope, level.models.at(-1) as string, kind, cascade);
+  }
+}
+
+/**
+ * A create, update or upsert whose data writes to related models. Prisma runs
+ * those writes inside the one call, so Opentrail reads the related rows along
+ * each path before and after it, and records what changed.
+ */
+async function captureNested(
+  shared: Shared,
+  scope: Scope,
+  model: string,
+  operation: string,
+  args: Row,
+  levels: Map<string, NestedLevel>,
+  followedLevels: NestedLevel[],
+  run: Run,
+): Promise<unknown> {
+  const id = keyFieldsOf(shared, model);
+  const top: Row | undefined =
+    operation === "create"
+      ? undefined
+      : ((await scope.reader[delegateName(model)].findUnique({ where: args.where }).catch(() => null)) ?? undefined);
+  const plans: LevelPlan[] = [];
+  for (const level of followedLevels) plans.push(await readLevel(shared, scope, level, levels, top));
+  // The call's row after the write: its key comes back with the result, even under a select.
+  const self = { id } as unknown as ModelInfo;
+  const k = withKeys(self, args);
+  const result = await run(k.args);
+  const key = id.length > 0 ? keyOf(self, result) : undefined;
+  strip(result, k.added);
+  const after = key ? Object.fromEntries(id.map((f, i) => [f, key[i]])) : top;
+  for (const plan of plans) await writeLevel(shared, scope, plan, after);
   return result;
 }
 
@@ -805,12 +1166,15 @@ function scopeFor(shared: Shared, transaction: { kind?: string } | undefined): S
  * reads, the change and the event share the transaction, so they commit or
  * roll back together.
  *
+ * Nested writes (`data: { lines: { create: [...] } }`) are recorded for
+ * the captured models they reach, from any model: Opentrail reads the related
+ * rows along each relation path before and after the call.
+ *
  * Rows that foreign keys delete or change in captured models
  * (`onDelete: Cascade` or `SetNull`, `onUpdate: Cascade`) are recorded as
  * well, with `metadata.cascadeFrom` naming the model the write was on.
  *
- * Not recorded: raw SQL (`$executeRaw`, `$queryRaw`), nested writes to
- * related models (`data: { lines: { create: [...] } }`), migrations and
+ * Not recorded: raw SQL (`$executeRaw`, `$queryRaw`), migrations and
  * changes made outside the app.
  */
 export function opentrailExtension(audit: Opentrail<AnyPrisma>, options: OpentrailExtensionOptions) {
@@ -822,12 +1186,16 @@ export function opentrailExtension(audit: Opentrail<AnyPrisma>, options: Opentra
     throw new OpentrailError("CONFIG", "opentrailExtension needs at least one model in `models`.");
   }
   return Prisma.defineExtension((client) => {
+    const schema = readSchema(client);
     const shared: Shared = {
       client,
       audit,
       maxRows,
       models: describeModels(client, audit, options),
-      references: readReferences(client),
+      schema,
+      fields: schema ? readRelationFields(schema) : undefined,
+      keys: new Map(),
+      references: readReferences(schema),
       reaches: new Map(),
       warnedNoSchema: false,
     };
@@ -840,43 +1208,45 @@ export function opentrailExtension(audit: Opentrail<AnyPrisma>, options: Opentra
             if (!model || !WRITES.has(operation)) return query(args);
             const a = (args ?? {}) as Row;
             const info = shared.models.get(model);
-            if (!info) {
-              // Not captured, but its foreign keys may delete or change captured rows.
-              const kind = FOLLOWED[operation];
-              if (!kind || !reaches(shared, model, kind)) return query(args);
-              return followOnly(
-                shared,
-                scopeFor(shared, __internalParams?.transaction),
-                otherModel(model),
-                operation,
-                a,
-                query,
-              );
-            }
+            const kind = FOLLOWED[operation];
+            // Not captured: followed only when its foreign keys may delete or change captured rows.
+            const follows = !info && kind !== undefined && reaches(shared, model, kind);
+            const nested = NESTED.has(operation) ? nestedLevels(shared, model, operation, a) : undefined;
+            if (!info && !follows && !nested) return query(args);
             const scope = scopeFor(shared, __internalParams?.transaction);
-            switch (operation) {
-              case "create":
-                return captureCreate(shared, scope, info, a, query);
-              case "createMany":
-                return captureCreateMany(shared, scope, info, a, query, false);
-              case "createManyAndReturn":
-                return captureCreateMany(shared, scope, info, a, query, true);
-              case "update":
-                return captureUpdate(shared, scope, info, a, query);
-              case "upsert":
-                return captureUpsert(shared, scope, info, a, query);
-              case "delete":
-                return captureDelete(shared, scope, info, a, query);
-              case "updateMany":
-                return captureMany(shared, scope, info, "update", a, query, false);
-              case "updateManyAndReturn":
-                return captureMany(shared, scope, info, "update", a, query, true);
-              default:
-                return captureMany(shared, scope, info, "delete", a, query, false);
-            }
+            const one = (x: Row): Promise<unknown> => {
+              if (info) return captureOne(shared, scope, info, operation, x, query);
+              return follows ? followOnly(shared, scope, otherModel(model), operation, x, query) : query(x);
+            };
+            if (!nested) return one(a);
+            return captureNested(shared, scope, model, operation, a, nested.levels, nested.followed, one);
           },
         },
       },
     });
   });
+}
+
+/** One write to a captured model. */
+function captureOne(shared: Shared, scope: Scope, info: ModelInfo, operation: string, a: Row, query: Run) {
+  switch (operation) {
+    case "create":
+      return captureCreate(shared, scope, info, a, query);
+    case "createMany":
+      return captureCreateMany(shared, scope, info, a, query, false);
+    case "createManyAndReturn":
+      return captureCreateMany(shared, scope, info, a, query, true);
+    case "update":
+      return captureUpdate(shared, scope, info, a, query);
+    case "upsert":
+      return captureUpsert(shared, scope, info, a, query);
+    case "delete":
+      return captureDelete(shared, scope, info, a, query);
+    case "updateMany":
+      return captureMany(shared, scope, info, "update", a, query, false);
+    case "updateManyAndReturn":
+      return captureMany(shared, scope, info, "update", a, query, true);
+    default:
+      return captureMany(shared, scope, info, "delete", a, query, false);
+  }
 }

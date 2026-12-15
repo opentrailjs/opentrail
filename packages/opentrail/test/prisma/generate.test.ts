@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { generatePrismaModel, modelNameFor } from "../../src/prisma/generate";
-import { readModelKeys, readRelations } from "../../src/prisma/schema";
+import { backField, readModelKeys, readRelationFields, readRelations } from "../../src/prisma/schema";
 
 // The generated model is also the one the adapter tests run against: test/setup/prepare.ts
 // puts it in each test schema and creates the tables from it with `prisma migrate diff`.
@@ -123,5 +123,36 @@ model Label {
         onUpdate: "none",
       },
     ]);
+  });
+
+  it("reads the relation fields of each model, and the field on the other side", () => {
+    const schema = `
+model Team {
+  id      String   @id
+  members Member[]
+  // lead  Member  (a comment, not a field)
+  leadId  String?
+  lead    Member?  @relation("Lead", fields: [leadId], references: [id])
+}
+model Member {
+  id     String @id
+  teamId String
+  team   Team   @relation(fields: [teamId], references: [id])
+  leads  Team[] @relation(name: "Lead")
+  boss   Member? @relation("Boss", fields: [bossId], references: [id])
+  bossId String?
+  staff  Member[] @relation("Boss")
+}`;
+    const fields = readRelationFields(schema);
+    expect(Object.fromEntries(fields.get("Team") ?? [])).toEqual({
+      members: { model: "Member", list: true, name: undefined },
+      lead: { model: "Member", list: false, name: "Lead" },
+    });
+    expect(backField(fields, "Team", "members")).toEqual({ name: "team", list: false });
+    expect(backField(fields, "Member", "team")).toEqual({ name: "members", list: true });
+    expect(backField(fields, "Team", "lead")).toEqual({ name: "leads", list: true });
+    // A relation from a model to itself.
+    expect(backField(fields, "Member", "boss")).toEqual({ name: "staff", list: true });
+    expect(backField(fields, "Member", "staff")).toEqual({ name: "boss", list: false });
   });
 });

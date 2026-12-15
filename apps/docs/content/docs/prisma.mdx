@@ -80,12 +80,13 @@ await db.invoice.update({ where: { id: "inv_1" }, data: { amount: 120, status: "
 - Prisma doesn't return old values, so Opentrail reads the rows first with the same `where`. Inside an interactive `$transaction`, that read and the event write happen in the same transaction. Outside one, and in batch `$transaction([...])`, events are written after the change.
 - More than `maxRows` rows (default 100) in one call records one summary event.
 - What the call returns is unchanged, `select` and `omit` included.
+- Nested writes are recorded for each captured model they reach, from any model, captured or not: `team.update({ data: { members: { create: [...] } } })` records `member.created` for each new member. Prisma runs them inside the one call, so Opentrail reads the related rows along each relation path before and after it: rows that are new are `created`, rows that are gone are `deleted`, and rows that `connect`, `disconnect` or `set` move, or that a nested update changes, are `updated`. More than `maxRows` related rows on one path records one summary event.
 - Rows that foreign keys delete or change are recorded too: `onDelete: Cascade`, `SetNull` and `SetDefault`, through models you don't capture, and `onUpdate: Cascade` one level down. An action left out gets Prisma's default: `SetNull` for an optional relation, and `Cascade` on update. Deleting a customer then records `invoice.deleted` for each of their invoices, with `metadata.cascadeFrom: "Customer"`. Opentrail reads those rows before the call, at most `maxRows` per model, and records a summary above that.
 
-Not recorded: raw SQL (`$executeRaw`, `$queryRaw`), nested writes to related models (the parent is recorded), migrations and changes made outside the app.
+Not recorded: raw SQL (`$executeRaw`, `$queryRaw`), migrations and changes made outside the app.
 
 ## Details
 
 - **`createMany` with database-made ids** (autoincrement, `dbgenerated`) can't name the rows, so Opentrail warns and records a summary. Use `createManyAndReturn`, or set the ids.
 - **Row locks:** Prisma has no `SELECT ... FOR UPDATE`, so the read of old values doesn't lock the rows. Two transactions changing the same row at once can both record the same "before" value. Use a serializable transaction where that matters.
-- **Prisma 7 only:** Prisma's runtime no longer exposes primary keys, so Opentrail reads them from the schema the client was generated from. That is internal to Prisma, which is why the supported range is Prisma 7 and it is tested on each release.
+- **Prisma 7 only:** Prisma's runtime no longer exposes primary keys, so Opentrail reads them, and the relations that nested writes and foreign keys follow, from the schema the client was generated from. That is internal to Prisma, which is why the supported range is Prisma 7 and it is tested on each release.
