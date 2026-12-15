@@ -392,6 +392,116 @@ for (const target of testDatabases) {
       });
       expect((await all()).map((e) => e.action)).toEqual(["invoice.created", "invoice.updated"]);
     });
+
+    describe("foreign keys", () => {
+      const captured = { Team: true, Member: true, Task: true, Badge: true, Label: true } as const;
+      let cdb: Any;
+      const list = (events: AuditEvent[]) => events.map((e) => `${e.action} ${e.target?.id ?? ""}`.trim());
+      const deletedWithTeam = [
+        "badge.updated b1",
+        "label.deleted l1",
+        "member.deleted m1",
+        "task.deleted k1",
+        "team.deleted t1",
+      ];
+
+      beforeEach(async () => {
+        cdb = extend(audit, { models: captured });
+        await raw.team.createMany({
+          data: [
+            { id: "t1", code: "red", name: "Red" },
+            { id: "t2", code: "blue", name: "Blue" },
+          ],
+        });
+        await raw.member.createMany({
+          data: [
+            { id: "m1", teamId: "t1", name: "Abebe" },
+            { id: "m2", teamId: "t2", name: "Sara" },
+          ],
+        });
+        await raw.project.create({ data: { id: "p1", teamId: "t1" } });
+        await raw.task.create({ data: { id: "k1", projectId: "p1", title: "Plan" } });
+        await raw.badge.createMany({
+          data: [
+            { id: "b1", memberId: "m1", label: "Lead" },
+            { id: "b2", memberId: "m2", label: "New" },
+          ],
+        });
+        await raw.label.create({ data: { id: "l1", teamCode: "red" } });
+      });
+
+      it("records the rows a delete removes or changes through foreign keys", async () => {
+        await cdb.team.delete({ where: { id: "t1" } });
+        const events = await all();
+        expect(events[0]?.action).toBe("team.deleted");
+        // Members and labels by onDelete: Cascade, tasks through Project, which isn't captured,
+        // and badges by the SetNull an optional relation gets. The other team's rows are left alone.
+        expect(list(events).sort()).toEqual(deletedWithTeam);
+        const by = (id: string) => events.find((e) => e.target?.id === id);
+        expect(by("m1")?.changes?.name).toEqual({ before: "Abebe", after: null });
+        expect(by("m1")?.metadata).toEqual({ cascadeFrom: "Team" });
+        expect(by("k1")?.metadata).toEqual({ cascadeFrom: "Team" });
+        expect(by("b1")?.changes).toEqual({ memberId: { before: "m1", after: null } });
+      });
+
+      it("records them for deleteMany, and when the model isn't captured", async () => {
+        await cdb.project.deleteMany({ where: { id: "p1" } });
+        let events = await all();
+        expect(list(events)).toEqual(["task.deleted k1"]);
+        expect(events[0]?.metadata).toEqual({ cascadeFrom: "Project" });
+        await cdb.team.deleteMany({ where: { id: "t2" } });
+        events = await all();
+        expect(list(events).slice(1).sort()).toEqual(["badge.updated b2", "member.deleted m2", "team.deleted t2"]);
+      });
+
+      it("records rows an update changes through onUpdate: Cascade", async () => {
+        await cdb.team.update({ where: { id: "t1" }, data: { code: "crimson" } });
+        await cdb.team.updateMany({ where: { id: "t2" }, data: { code: "navy" } });
+        const events = await all();
+        expect(list(events)).toEqual(["team.updated t1", "label.updated l1", "team.updated t2"]);
+        expect(events[1]?.changes).toEqual({ teamCode: { before: "red", after: "crimson" } });
+        expect(events[1]?.metadata).toEqual({ cascadeFrom: "Team" });
+      });
+
+      it("records them in the transaction, and rolls them back with it", async () => {
+        await expect(
+          cdb.$transaction(async (tx: Any) => {
+            await tx.team.delete({ where: { id: "t1" } });
+            throw new Error("undo");
+          }),
+        ).rejects.toThrow("undo");
+        expect(await all()).toEqual([]);
+        expect(await raw.member.count()).toBe(2);
+        await cdb.$transaction(async (tx: Any) => {
+          await tx.team.delete({ where: { id: "t1" } });
+        });
+        expect(list(await all()).sort()).toEqual(deletedWithTeam);
+      });
+
+      it("records a summary for cascaded rows above maxRows", async () => {
+        await raw.member.createMany({
+          data: [
+            { id: "m3", teamId: "t1", name: "Dawit" },
+            { id: "m4", teamId: "t1", name: "Hana" },
+          ],
+        });
+        cdb = extend(audit, { models: captured, maxRows: 2 });
+        await cdb.team.delete({ where: { id: "t1" } });
+        const events = await all();
+        const members = events.filter((e) => e.action === "member.deleted");
+        expect(members).toHaveLength(1);
+        expect(members[0]?.metadata).toMatchObject({ summary: true, model: "Member", rows: 3, cascadeFrom: "Team" });
+        // Badges hang off the members that were summed up, so they are summed up too.
+        const badges = events.filter((e) => e.action === "badge.updated");
+        expect(badges).toHaveLength(1);
+        expect(badges[0]?.metadata).toMatchObject({ summary: true, model: "Badge", cascadeFrom: "Team" });
+        expect(
+          list(events)
+            .filter((e) => !e.startsWith("member") && !e.startsWith("badge"))
+            .sort(),
+        ).toEqual(["label.deleted l1", "task.deleted k1", "team.deleted t1"]);
+      });
+    });
   });
 }
 

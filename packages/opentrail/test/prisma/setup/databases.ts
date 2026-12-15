@@ -12,7 +12,14 @@ const PG_URL = process.env.OPENTRAIL_PG_URL;
 const MYSQL_URL = process.env.OPENTRAIL_MYSQL_URL;
 
 /** The app's tables, for emptying and dropping. Audit tables last. */
+/** Children first, so foreign keys never stop a delete. */
 export const MODELS = [
+  "badge",
+  "task",
+  "label",
+  "member",
+  "project",
+  "team",
   "invoice",
   "product",
   "lineItem",
@@ -30,6 +37,12 @@ const PROOF_TABLES = ["proof_event", "proof_checkpoint"];
 /** The retention tests' tables, recreated the same way. */
 export const KEPT_TABLES = ["kept_event", "kept_checkpoint", "kept_retention", "kept_hold", "kept_subject_key"];
 const TABLES = [
+  "badges",
+  "tasks",
+  "labels",
+  "members",
+  "projects",
+  "teams",
   "invoices",
   "products",
   "line_items",

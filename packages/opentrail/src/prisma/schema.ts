@@ -86,3 +86,65 @@ export function readModelKeys(schema: string, model: string): ModelKeys | undefi
   }
   return { id, table };
 }
+
+/** What a foreign key does to its rows when the row it points at is deleted, or its key changes. */
+export type KeyAction = "cascade" | "set null" | "set default" | "none";
+
+/** A foreign key, from a relation field with `fields` and `references`. */
+export interface Relation {
+  /** The model holding the foreign key, and its fields. */
+  model: string;
+  fields: string[];
+  /** The model it points at, and the fields there. */
+  references: string;
+  to: string[];
+  onDelete: KeyAction;
+  onUpdate: KeyAction;
+}
+
+function action(value: string | undefined, fallback: KeyAction): KeyAction {
+  if (value === undefined) return fallback;
+  if (value === "Cascade") return "cascade";
+  if (value === "SetNull") return "set null";
+  if (value === "SetDefault") return "set default";
+  return "none";
+}
+
+function list(body: string, name: string): string[] {
+  const match = new RegExp(`${name}\\s*:\\s*\\[([^\\]]*)\\]`).exec(body);
+  return (match?.[1] ?? "")
+    .split(",")
+    .map((f) => f.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Every foreign key in the schema. An action left out gets Prisma's default:
+ * `onDelete` is `Restrict` for a required relation and `SetNull` for an
+ * optional one, and `onUpdate` is `Cascade`.
+ */
+export function readRelations(schema: string): Relation[] {
+  const source = stripComments(schema);
+  const out: Relation[] = [];
+  for (const match of source.matchAll(/(?:^|\n)\s*model\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/g)) {
+    const model = match[1] as string;
+    const body = modelBody(source, model) ?? "";
+    for (const line of body.split("\n")) {
+      const field = /^\s*[A-Za-z_][A-Za-z0-9_]*\s+([A-Za-z_][A-Za-z0-9_]*)(\?)?\s.*@relation\s*\((.*)\)/.exec(line);
+      if (!field) continue;
+      const [, references, optional, args = ""] = field;
+      const fields = list(args, "fields");
+      const to = list(args, "references");
+      if (fields.length === 0 || fields.length !== to.length) continue;
+      out.push({
+        model,
+        fields,
+        references: references as string,
+        to,
+        onDelete: action(/onDelete\s*:\s*(\w+)/.exec(args)?.[1], optional ? "set null" : "none"),
+        onUpdate: action(/onUpdate\s*:\s*(\w+)/.exec(args)?.[1], "cascade"),
+      });
+    }
+  }
+  return out;
+}

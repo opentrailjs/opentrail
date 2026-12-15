@@ -80,6 +80,7 @@ await db.invoice.update({ where: { id: "inv_1" }, data: { amount: 120, status: "
 - Prisma doesn't return old values, so Opentrail reads the rows first with the same `where`. Inside an interactive `$transaction`, that read and the event write happen in the same transaction. Outside one, and in batch `$transaction([...])`, events are written after the change.
 - More than `maxRows` rows (default 100) in one call records one summary event.
 - What the call returns is unchanged, `select` and `omit` included.
+- Rows that foreign keys delete or change are recorded too: `onDelete: Cascade`, `SetNull` and `SetDefault`, through models you don't capture, and `onUpdate: Cascade` one level down. An action left out gets Prisma's default: `SetNull` for an optional relation, and `Cascade` on update. Deleting a customer then records `invoice.deleted` for each of their invoices, with `metadata.cascadeFrom: "Customer"`. Opentrail reads those rows before the call, at most `maxRows` per model, and records a summary above that.
 
 Not recorded: raw SQL (`$executeRaw`, `$queryRaw`), nested writes to related models (the parent is recorded), migrations and changes made outside the app.
 

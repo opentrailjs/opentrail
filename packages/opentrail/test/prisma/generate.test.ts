@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { generatePrismaModel, modelNameFor } from "../../src/prisma/generate";
-import { readModelKeys } from "../../src/prisma/schema";
+import { readModelKeys, readRelations } from "../../src/prisma/schema";
 
 // The generated model is also the one the adapter tests run against: test/setup/prepare.ts
 // puts it in each test schema and creates the tables from it with `prisma migrate diff`.
@@ -75,5 +75,53 @@ model Loose {
 
   it("ignores models in comments and missing models", () => {
     expect(readModelKeys(schema, "Fake")).toBeUndefined();
+  });
+});
+
+describe("readRelations", () => {
+  const schema = `
+// model Fake { x Team @relation(fields: [y], references: [id], onDelete: Cascade) }
+model Team {
+  id      String   @id
+  code    String   @unique
+  members Member[]
+}
+model Member {
+  id     String @id
+  teamId String
+  team   Team   @relation(fields: [teamId], references: [id], onDelete: Cascade) // its team
+}
+model Badge {
+  id       String  @id
+  memberId String?
+  member   Member? @relation("held", fields: [memberId], references: [id])
+}
+model Label {
+  a    String
+  b    String
+  team Team   @relation(fields: [a, b], references: [code, id], onDelete: NoAction, onUpdate: Restrict)
+}
+`;
+
+  it("reads each foreign key, with Prisma's defaults for the actions left out", () => {
+    expect(readRelations(schema)).toEqual([
+      { model: "Member", fields: ["teamId"], references: "Team", to: ["id"], onDelete: "cascade", onUpdate: "cascade" },
+      {
+        model: "Badge",
+        fields: ["memberId"],
+        references: "Member",
+        to: ["id"],
+        onDelete: "set null",
+        onUpdate: "cascade",
+      },
+      {
+        model: "Label",
+        fields: ["a", "b"],
+        references: "Team",
+        to: ["code", "id"],
+        onDelete: "none",
+        onUpdate: "none",
+      },
+    ]);
   });
 });

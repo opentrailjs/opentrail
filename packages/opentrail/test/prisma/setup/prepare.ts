@@ -82,6 +82,65 @@ model Token {
 
   @@map("tokens")
 }
+
+/// Models tied by foreign keys, for the cascade tests.
+model Team {
+  id       String    @id
+  code     String    @unique
+  name     String
+  members  Member[]
+  projects Project[]
+  labels   Label[]
+
+  @@map("teams")
+}
+
+model Member {
+  id     String  @id
+  teamId String  @map("team_id")
+  name   String
+  team   Team    @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  badges Badge[]
+
+  @@map("members")
+}
+
+model Project {
+  id     String @id
+  teamId String @map("team_id")
+  team   Team   @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  tasks  Task[]
+
+  @@map("projects")
+}
+
+model Task {
+  id        String  @id
+  projectId String  @map("project_id")
+  title     String
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@map("tasks")
+}
+
+/// No onDelete: an optional relation sets its key to null.
+model Badge {
+  id       String  @id
+  memberId String? @map("member_id")
+  label    String
+  member   Member? @relation(fields: [memberId], references: [id])
+
+  @@map("badges")
+}
+
+/// No onUpdate: a new team code is copied here.
+model Label {
+  id       String @id
+  teamCode String @map("team_code")
+  team     Team   @relation(fields: [teamCode], references: [code], onDelete: Cascade)
+
+  @@map("labels")
+}
 `;
 }
 
