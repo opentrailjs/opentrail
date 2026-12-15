@@ -87,6 +87,18 @@ const targets: Target[] = [
     },
   },
   {
+    name: "Postgres (postgres-js)",
+    provider: "pg",
+    enabled: Boolean(PG_URL),
+    async connect() {
+      // drizzle-orm makes the client from the URL. postgres-js is drizzle-orm's peer, brought in by Prisma's CLI and pinned in the lockfile.
+      const { drizzle } = await import("drizzle-orm/postgres-js");
+      const db = drizzle({ connection: { url: PG_URL as string, max: 4, onnotice: () => {} } });
+      const client = db.$client;
+      return { db, exec: (s) => client.unsafe(s), close: () => client.end() };
+    },
+  },
+  {
     name: "MySQL (mysql2)",
     provider: "mysql",
     enabled: Boolean(MYSQL_URL),

@@ -21,11 +21,19 @@ export interface DrizzleAdapterOptions extends AdapterOptions {
 }
 
 /** Rows a DELETE removed, from whichever shape the driver returns. */
+/**
+ * Rows a write changed, from whatever the driver returns: `rowCount`
+ * (node-postgres, PGlite), `count` on the result list (postgres-js),
+ * `affectedRows` on the first item (mysql2), `rowsAffected` (libSQL) or
+ * `changes` (better-sqlite3).
+ */
 function affectedRows(result: AnyDrizzle, fallback: number): number {
-  const r = Array.isArray(result) ? result[0] : result;
-  for (const key of ["rowCount", "affectedRows", "rowsAffected", "changes"]) {
-    const n = r?.[key];
-    if (typeof n === "number") return n;
+  const places = Array.isArray(result) ? [result, result[0]] : [result];
+  for (const r of places) {
+    for (const key of ["rowCount", "count", "affectedRows", "rowsAffected", "changes"]) {
+      const n = r?.[key];
+      if (typeof n === "number") return n;
+    }
   }
   return fallback;
 }
