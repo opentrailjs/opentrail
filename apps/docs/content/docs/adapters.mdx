@@ -34,7 +34,7 @@ runAdapterTests(() => myAdapter(db), { reset: () => db.exec("delete from audit_e
 
 ## Plugin columns, delivery and checkpoints
 
-Plugins can add columns to the event table and tables of their own. `createAdapter` passes them to `configure(schema)` once, and stores the plugin columns of each event next to the others. For [sinks](/docs/delivery), an adapter also needs three more methods:
+Plugins can add columns to the event table and tables of their own. `createAdapter` passes them to `configure(schema)` once, and stores the plugin columns of each event next to the others. An index of a column with `index: true` is named `<table>_<column>_idx`. Opentrail's own adapters and generators pass each such name through `identifier(name)` from `opentrail`: a name of up to 63 characters stays as it is, and a longer one is cut to 54 characters with `_` and a hash of the whole name after it, so it fits Postgres and MySQL and two long names stay apart. Do the same for the indexes and triggers your adapter makes. For [sinks](/docs/delivery), an adapter also needs three more methods:
 
 | Method                     | What it does                                                   |
 | -------------------------- | -------------------------------------------------------------- |
