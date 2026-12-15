@@ -31,7 +31,14 @@ export function quoteName(provider: KyselyProvider, name: string): string {
   return `"${name}"`;
 }
 
-/** Column types, by kind. `key` is a short string that may be indexed. */
+/**
+ * Column types, by kind. `key` is a short string that may be indexed.
+ *
+ * MySQL and SQL Server compare text ignoring case by default, which would make
+ * organization "org_a" match "ORG_A" and two idempotency keys collide. The
+ * short key columns get a binary collation there, so they compare exactly.
+ * Search still ignores case: it compares `LOWER(column)`.
+ */
 type Kind = FieldDef["type"] | "key" | "id" | "short" | "text" | "int";
 
 const TYPES: Record<KyselyProvider, Record<Kind, string>> = {
@@ -48,9 +55,9 @@ const TYPES: Record<KyselyProvider, Record<Kind, string>> = {
     json: "jsonb",
   },
   mysql: {
-    id: "varchar(36)",
-    key: "varchar(255)",
-    short: "varchar(16)",
+    id: "varchar(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+    key: "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+    short: "varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
     text: "text",
     string: "text",
     int: "int",
@@ -72,9 +79,9 @@ const TYPES: Record<KyselyProvider, Record<Kind, string>> = {
     json: "text",
   },
   mssql: {
-    id: "nvarchar(36)",
-    key: "nvarchar(255)",
-    short: "nvarchar(16)",
+    id: "nvarchar(36) COLLATE Latin1_General_100_BIN2",
+    key: "nvarchar(255) COLLATE Latin1_General_100_BIN2",
+    short: "nvarchar(16) COLLATE Latin1_General_100_BIN2",
     text: "nvarchar(max)",
     string: "nvarchar(max)",
     int: "int",

@@ -21,7 +21,7 @@ export interface GenerateDrizzleSchemaOptions {
 
 const BUILDERS: Record<GenerateProvider, Record<FieldDef["type"], string>> = {
   pg: { string: "text", number: "doublePrecision", boolean: "boolean", date: "timestamp", json: "jsonb" },
-  mysql: { string: "varchar", number: "double", boolean: "boolean", date: "datetime", json: "json" },
+  mysql: { string: "opentrailKey", number: "double", boolean: "boolean", date: "datetime", json: "json" },
   sqlite: { string: "text", number: "real", boolean: "integer", date: "integer", json: "text" },
 };
 
@@ -51,7 +51,7 @@ function indexSources(table: string, fields: Record<string, FieldDef>): string[]
 const TABLE_FN: Record<GenerateProvider, string> = { pg: "pgTable", mysql: "mysqlTable", sqlite: "sqliteTable" };
 const CORE_IMPORTS: Record<GenerateProvider, string[]> = {
   pg: ["index", "integer", "jsonb", "pgTable", "text", "timestamp", "uniqueIndex"],
-  mysql: ["datetime", "index", "int", "json", "mysqlTable", "text", "uniqueIndex", "varchar"],
+  mysql: ["customType", "datetime", "index", "int", "json", "mysqlTable", "text", "uniqueIndex"],
   sqlite: ["index", "integer", "sqliteTable", "text", "uniqueIndex"],
 };
 
@@ -62,6 +62,8 @@ function importLine(provider: GenerateProvider, schema: Partial<OpentrailSchema>
     names.add(TABLE_FN[provider]);
     for (const def of Object.values(table.fields)) names.add(BUILDERS[provider][def.type]);
   }
+  // Defined in the file itself, not imported.
+  names.delete("opentrailKey");
   const sorted = [...names].sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" }) || (a < b ? -1 : 1));
   const from = provider === "pg" ? "pg-core" : provider === "mysql" ? "mysql-core" : "sqlite-core";
   return `import { ${sorted.join(", ")} } from "drizzle-orm/${from}";`;
@@ -99,6 +101,21 @@ ${columns}
     })
     .join("");
 }
+
+/**
+ * MySQL's default collation compares text ignoring case, which would make
+ * organization "org_a" match "ORG_A" and two idempotency keys collide. Drizzle
+ * has no collation option, so the MySQL schema defines a column type with a
+ * binary collation, the same one the adapter's own tables use.
+ */
+const MYSQL_KEY = [
+  "",
+  '/** A key column that compares exactly. MySQL\'s default collation would match "org_a" to "ORG_A". */',
+  "const opentrailKey = customType<{ data: string; driverData: string; config: { length: number } }>({",
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: this is source code for the generated file.
+  "  dataType: (config) => `varchar(${config?.length ?? 255}) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`,",
+  "});",
+].join("\n");
 
 const TABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const EXPORT_NAME_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -150,24 +167,25 @@ ${pluginTables("pg", x)}`;
 function mysql(t: string, v: string, x: Partial<OpentrailSchema>): string {
   return `${HEADER}
 ${importLine("mysql", x)}
+${MYSQL_KEY}
 
 export const ${v} = mysqlTable(
   "${t}",
   {
-    id: varchar("id", { length: 36 }).primaryKey(),
+    id: opentrailKey("id", { length: 36 }).primaryKey(),
     occurredAt: datetime("occurred_at", { mode: "date", fsp: 3 }).notNull(),
-    action: varchar("action", { length: 255 }).notNull(),
-    outcome: varchar("outcome", { length: 16 }).$type<"success" | "failure">().notNull(),
-    actorType: varchar("actor_type", { length: 16 }).$type<"user" | "system" | "api_key" | "agent">().notNull(),
-    actorId: varchar("actor_id", { length: 255 }).notNull(),
+    action: opentrailKey("action", { length: 255 }).notNull(),
+    outcome: opentrailKey("outcome", { length: 16 }).$type<"success" | "failure">().notNull(),
+    actorType: opentrailKey("actor_type", { length: 16 }).$type<"user" | "system" | "api_key" | "agent">().notNull(),
+    actorId: opentrailKey("actor_id", { length: 255 }).notNull(),
     actorName: text("actor_name"),
-    onBehalfOf: varchar("on_behalf_of", { length: 255 }),
-    targetType: varchar("target_type", { length: 255 }),
-    targetId: varchar("target_id", { length: 255 }),
+    onBehalfOf: opentrailKey("on_behalf_of", { length: 255 }),
+    targetType: opentrailKey("target_type", { length: 255 }),
+    targetId: opentrailKey("target_id", { length: 255 }),
     targetName: text("target_name"),
-    organizationId: varchar("organization_id", { length: 255 }),
-    traceId: varchar("trace_id", { length: 255 }),
-    idempotencyKey: varchar("idempotency_key", { length: 255 }),
+    organizationId: opentrailKey("organization_id", { length: 255 }),
+    traceId: opentrailKey("trace_id", { length: 255 }),
+    idempotencyKey: opentrailKey("idempotency_key", { length: 255 }),
     changes: json("changes"),
     context: json("context"),
     metadata: json("metadata"),

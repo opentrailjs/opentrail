@@ -220,6 +220,24 @@ export function runAdapterTests(source: AdapterSource, options: AdapterTestOptio
       expect(await adapter.get(again.id)).toBeNull();
     });
 
+    it("keeps idempotency keys that differ only in case apart", async (ctx) => {
+      // MySQL and SQL Server ignore case unless the column has a binary collation.
+      if (!adapter.getByIdempotencyKeys) return ctx.skip();
+      const lower = makeEvent({ idempotencyKey: "job_abc" });
+      const upper = makeEvent({ idempotencyKey: "job_ABC" });
+      await adapter.insert([lower]);
+      await adapter.insert([upper]);
+      expect((await adapter.query({ limit: 10 })).events.map((e) => e.id).sort()).toEqual([lower.id, upper.id].sort());
+      expect((await adapter.getByIdempotencyKeys(["job_ABC"])).map((e) => e.id)).toEqual([upper.id]);
+    });
+
+    it("filters by organization with case: org_a is not ORG_A", async () => {
+      const a = makeEvent({ organizationId: "org_a" });
+      const b = makeEvent({ organizationId: "ORG_A" });
+      await adapter.insert([a, b]);
+      expect((await adapter.query({ organizationId: "org_a", limit: 10 })).events.map((e) => e.id)).toEqual([a.id]);
+    });
+
     it("skips a repeated idempotency key inside one insert", async (ctx) => {
       if (!adapter.getByIdempotencyKeys) return ctx.skip();
       const a = makeEvent({ idempotencyKey: "same" });

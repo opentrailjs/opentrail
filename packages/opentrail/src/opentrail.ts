@@ -17,6 +17,7 @@ import {
 import type { DeliveryHealth, DeliveryHealthOptions } from "./delivery-health";
 import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
+import { withExactQuery } from "./exact";
 import type { ExportFormat } from "./export";
 import type { Authorize } from "./handler";
 import { generateId, idTimestamp, isEventId } from "./id";
@@ -435,6 +436,15 @@ const keyReused = () =>
     "idempotencyKey already used for a different event (another organization, action, actor or target).",
   );
 
+const keyNotStored = (key: string) =>
+  new OpentrailError(
+    "VALIDATION",
+    `The database didn't store the event with idempotencyKey ${JSON.stringify(key)}, and has no event with exactly that key: ` +
+      "it counts the key as the same as a stored one that differs only in case or trailing spaces. " +
+      "MySQL and SQL Server compare text that way by default: give the idempotency_key column a binary collation " +
+      "(the tables Opentrail generates have one), and don't end keys with spaces.",
+  );
+
 /** Whether a stored event with the same idempotency key is the same piece of work. */
 function sameWork(a: StoredEvent, b: StoredEvent): boolean {
   return (
@@ -461,7 +471,8 @@ function withoutUndefined<T extends object>(obj: T): T | undefined {
  * ```
  */
 export function opentrail<const O extends OpentrailOptions>(options: O): Opentrail<O> {
-  const adapter = options.database;
+  // Reads match text exactly, even on a database that ignores case (see exact.ts).
+  const adapter = withExactQuery(options.database);
   const plugins = options.plugins ?? [];
   const logger: Logger = options.logger ?? console;
   const store = createContextStore();
@@ -637,6 +648,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     const txOpts = opts?.tx !== undefined ? { tx: opts.tx } : undefined;
     let inserted = fresh;
     let reused = false;
+    let unmatched: string | undefined;
     try {
       await adapter.insert(fresh, txOpts);
       if (firstByKey.size > 0 && adapter.getByIdempotencyKeys) {
@@ -646,7 +658,10 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         const replaced = new Map<StoredEvent, StoredEvent>();
         for (const [key, mine] of firstByKey) {
           const existing = byKey.get(key);
-          if (existing && existing.id !== mine.id) {
+          // No event holds exactly this key, so the insert was skipped for one whose key the
+          // database counts as the same. Never hand back an event that wasn't stored.
+          if (!existing) unmatched ??= key;
+          else if (existing.id !== mine.id) {
             // Never hand back another tenant's or another action's event.
             if (sameWork(existing, mine)) replaced.set(mine, existing);
             else reused = true;
@@ -660,6 +675,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       throw new OpentrailError("WRITE_FAILED", "Failed to write audit event.", { cause });
     }
     await runAfter(inserted);
+    if (unmatched !== undefined) throw keyNotStored(unmatched);
     if (reused) throw keyReused();
     const events = results.map((e) => fromStoredEvent(e));
     // Read back as stored: a part of someone already erased comes back erased.

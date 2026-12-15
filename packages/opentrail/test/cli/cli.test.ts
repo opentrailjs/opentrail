@@ -35,6 +35,21 @@ describe("opentrail generate", () => {
     expect(named.stdout.join("")).toContain("model Audit {");
   });
 
+  it("prints the collation SQL a Prisma migration on MySQL needs", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const t = io(cwd);
+    expect(await run(["generate", "--adapter", "prisma", "--provider", "mysql", "--table", "team_audit"], t)).toBe(0);
+    const out = t.stdout.join("");
+    expect(out).toContain("--create-only");
+    expect(out).toContain("ALTER TABLE `team_audit`");
+    expect(out).toContain("MODIFY `idempotency_key` VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL;");
+    expect(readFileSync(join(cwd, "audit-model.prisma"), "utf8")).toContain("/// MySQL compares text ignoring case");
+    const pg = io(cwd);
+    expect(await run(["generate", "--adapter", "prisma", "--provider", "pg", "-o", "pg.prisma"], pg)).toBe(0);
+    expect(pg.stdout.join("")).not.toContain("ALTER TABLE");
+    expect(readFileSync(join(cwd, "pg.prisma"), "utf8")).not.toContain("MySQL");
+  });
+
   it("prints to the terminal with --output -", async () => {
     const t = io(tmpdir());
     expect(await run(["generate", "--provider", "sqlite", "--output", "-"], t)).toBe(0);

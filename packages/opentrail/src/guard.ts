@@ -187,19 +187,12 @@ BEGIN SELECT RAISE(ABORT, '${message("UPDATE", t)}'); END;`,
   return parts.join(`\n${BREAK}\n`);
 }
 
-/**
- * The primary key types \`opentrail generate --adapter kysely\` gives these
- * tables on SQL Server. A foreign key column needs the same type as the key.
- */
-const MSSQL_EVENT_ID = "nvarchar(36)";
-const MSSQL_ROW_ID = "nvarchar(255)";
 const MS_PER_DAY = 86_400_000;
 
 function mssql(tables: string[], keep: number | undefined): string {
   const parts: string[] = [];
   for (const [i, t] of tables.entries()) {
     const lock = `${t}_no_truncate`;
-    const type = i === 0 ? MSSQL_EVENT_ID : MSSQL_ROW_ID;
     // An AFTER trigger sees the changed rows in inserted and deleted: an
     // UPDATE fills both, a DELETE only deleted. THROW in a trigger rolls back
     // the whole statement. A statement that changed no row passes.
@@ -223,10 +216,12 @@ BEGIN
   SET NOCOUNT ON;
 ${body}
 END;`,
+      // SELECT INTO copies the id column's type and collation, which a foreign key needs to match.
       `IF OBJECT_ID(N'${lock}', N'U') IS NULL
-  CREATE TABLE [${lock}] (
-    [id] ${type} NULL CONSTRAINT [${lock}_fk] REFERENCES [${t}] ([id])
-  );`,
+BEGIN
+  SELECT TOP 0 [id] INTO [${lock}] FROM [${t}];
+  ALTER TABLE [${lock}] ADD CONSTRAINT [${lock}_fk] FOREIGN KEY ([id]) REFERENCES [${t}] ([id]);
+END;`,
       `CREATE OR ALTER TRIGGER [${lock}_empty] ON [${lock}] AFTER INSERT, UPDATE AS
 BEGIN
   SET NOCOUNT ON;

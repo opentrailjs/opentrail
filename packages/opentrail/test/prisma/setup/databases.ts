@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { GenerateProvider } from "../../../src/prisma/generate.ts";
+import { type GenerateProvider, prismaMysqlKeyCollation } from "../../../src/prisma/generate.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: the tests run the same code against three generated clients.
 type Any = any;
@@ -150,10 +150,15 @@ export async function clientModule(provider: GenerateProvider): Promise<Any> {
   return import(join(here, "..", "generated", provider, "client", "client.ts"));
 }
 
-/** The DDL `prisma migrate diff` wrote for the test schema, one statement at a time. */
+/**
+ * The DDL `prisma migrate diff` wrote for the test schema, one statement at a
+ * time. On MySQL, each event table also gets the statement the Prisma docs
+ * tell apps to add to their migration: Prisma can't set a column's collation,
+ * and MySQL's default one ignores case.
+ */
 function statements(provider: GenerateProvider): string[] {
   const sql = readFileSync(join(here, "..", "generated", provider, "schema.sql"), "utf8");
-  return sql
+  const out = sql
     .split(/;\s*\n/)
     .map((s) =>
       s
@@ -163,6 +168,12 @@ function statements(provider: GenerateProvider): string[] {
         .trim(),
     )
     .filter(Boolean);
+  if (provider !== "mysql") return out;
+  return out.flatMap((s) => {
+    const table = /^CREATE TABLE `(\w+)`/.exec(s)?.[1];
+    if (!table || !s.includes("`idempotency_key`")) return [s];
+    return [s, prismaMysqlKeyCollation(table).replace(/;$/, "")];
+  });
 }
 
 export async function openDatabase(target: Target): Promise<TestDatabase> {

@@ -9,7 +9,7 @@ import { appendOnlyGuard } from "../guard";
 import { generateKyselySchema } from "../kysely/sql";
 import type { Opentrail, OpentrailOptions } from "../opentrail";
 import type { Duration } from "../plugin";
-import { generatePrismaModel } from "../prisma/generate";
+import { generatePrismaModel, prismaMysqlKeyCollation } from "../prisma/generate";
 import { DEFAULT_RETENTION_TABLE } from "../retention-config";
 import { opentrailSchema } from "../schema";
 import type { OpentrailSchema } from "../types";
@@ -225,6 +225,14 @@ async function generate(values: Values, io: Io): Promise<number> {
       "run it once on your database, or add it to your Kysely migrations. `opentrail migrate --config` can run it for you.",
   };
   io.out(`Wrote ${written}.\nNext: ${next[adapter]}\n`);
+  if (adapter === "prisma" && provider === "mysql") {
+    // Prisma can't set a collation, and MySQL's default one ignores case.
+    io.out(
+      "On MySQL, create the migration with `npx prisma migrate dev --create-only` and add this at the end of its migration.sql, " +
+        `so organization ids and idempotency keys compare with case:\n\n${prismaMysqlKeyCollation(tableName)}\n\n` +
+        "Then run `npx prisma migrate dev`.\n",
+    );
+  }
   return 0;
 }
 

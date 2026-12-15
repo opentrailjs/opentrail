@@ -6,7 +6,6 @@ import {
   mysqlTable,
   text as mysqlText,
   uniqueIndex as mysqlUniqueIndex,
-  varchar,
 } from "drizzle-orm/mysql-core";
 import {
   jsonb,
@@ -25,7 +24,7 @@ import {
   uniqueIndex as sqliteUniqueIndex,
 } from "drizzle-orm/sqlite-core";
 import type { ActorType, FieldDef, JsonObject, Outcome } from "../index";
-import { fieldColumns, fieldIndexes } from "./fields";
+import { fieldColumns, fieldIndexes, mysqlKey } from "./fields";
 
 /** The databases Opentrail's Drizzle adapter supports. */
 export type DrizzleProvider = "pg" | "mysql" | "sqlite";
@@ -86,20 +85,20 @@ export function mysqlAuditTable(tableName = "audit_event", fields: Record<string
   return mysqlTable(
     tableName,
     {
-      id: varchar("id", { length: 36 }).primaryKey(),
+      id: mysqlKey("id", { length: 36 }).primaryKey(),
       occurredAt: datetime("occurred_at", { mode: "date", fsp: 3 }).notNull(),
-      action: varchar("action", { length: 255 }).notNull(),
-      outcome: varchar("outcome", { length: 16 }).$type<Outcome>().notNull(),
-      actorType: varchar("actor_type", { length: 16 }).$type<ActorType>().notNull(),
-      actorId: varchar("actor_id", { length: 255 }).notNull(),
+      action: mysqlKey("action", { length: 255 }).notNull(),
+      outcome: mysqlKey("outcome", { length: 16 }).$type<Outcome>().notNull(),
+      actorType: mysqlKey("actor_type", { length: 16 }).$type<ActorType>().notNull(),
+      actorId: mysqlKey("actor_id", { length: 255 }).notNull(),
       actorName: mysqlText("actor_name"),
-      onBehalfOf: varchar("on_behalf_of", { length: 255 }),
-      targetType: varchar("target_type", { length: 255 }),
-      targetId: varchar("target_id", { length: 255 }),
+      onBehalfOf: mysqlKey("on_behalf_of", { length: 255 }),
+      targetType: mysqlKey("target_type", { length: 255 }),
+      targetId: mysqlKey("target_id", { length: 255 }),
       targetName: mysqlText("target_name"),
-      organizationId: varchar("organization_id", { length: 255 }),
-      traceId: varchar("trace_id", { length: 255 }),
-      idempotencyKey: varchar("idempotency_key", { length: 255 }),
+      organizationId: mysqlKey("organization_id", { length: 255 }),
+      traceId: mysqlKey("trace_id", { length: 255 }),
+      idempotencyKey: mysqlKey("idempotency_key", { length: 255 }),
       changes: json("changes").$type<JsonObject>(),
       context: json("context").$type<JsonObject>(),
       metadata: json("metadata").$type<JsonObject>(),

@@ -603,10 +603,14 @@ describe("guard with retention", () => {
     const sql = appendOnlyGuard({ provider: "mssql", keep: "400d", checkpointTable: "cp", retentionTable: "rr" });
     expect(sql).toContain("CREATE OR ALTER TRIGGER [audit_event_append_only] ON [audit_event] AFTER UPDATE, DELETE AS");
     expect(sql).toContain("DATEADD(millisecond, -0, DATEADD(day, -400, SYSUTCDATETIME()))");
+    // The lock table copies the id column, so its type and collation match whatever the table has.
+    expect(sql).toContain("SELECT TOP 0 [id] INTO [audit_event_no_truncate] FROM [audit_event];");
     expect(sql).toContain(
-      "[id] nvarchar(36) NULL CONSTRAINT [audit_event_no_truncate_fk] REFERENCES [audit_event] ([id])",
+      "ALTER TABLE [audit_event_no_truncate] ADD CONSTRAINT [audit_event_no_truncate_fk] FOREIGN KEY ([id]) REFERENCES [audit_event] ([id]);",
     );
-    expect(sql).toContain("[id] nvarchar(255) NULL CONSTRAINT [cp_no_truncate_fk] REFERENCES [cp] ([id])");
+    expect(sql).toContain(
+      "ALTER TABLE [cp_no_truncate] ADD CONSTRAINT [cp_no_truncate_fk] FOREIGN KEY ([id]) REFERENCES [cp] ([id]);",
+    );
     expect(sql).toContain("CREATE OR ALTER TRIGGER [rr_append_only] ON [rr]");
     // Only the event table lets old rows go.
     expect(sql.match(/SYSUTCDATETIME/g)).toHaveLength(1);

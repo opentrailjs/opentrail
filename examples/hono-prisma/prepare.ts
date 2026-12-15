@@ -7,7 +7,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type GenerateProvider, generatePrismaModel } from "opentrail/prisma";
+import { type GenerateProvider, generatePrismaModel, prismaMysqlKeyCollation } from "opentrail/prisma";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const prismaCli = createRequire(import.meta.url).resolve("prisma/build/index.js");
@@ -59,8 +59,7 @@ ${generatePrismaModel({ provider })}`,
       env: { ...process.env, PRISMA_HIDE_UPDATE_MESSAGE: "1", CHECKPOINT_DISABLE: "1" },
     });
   prisma(["generate", "--schema", "./schema.prisma"]);
-  writeFileSync(
-    join(dir, "schema.sql"),
-    prisma(["migrate", "diff", "--from-empty", "--to-schema", "./schema.prisma", "--script"]),
-  );
+  const sql = prisma(["migrate", "diff", "--from-empty", "--to-schema", "./schema.prisma", "--script"]);
+  // On MySQL, what the Prisma docs tell apps to add to their migration: keys that compare with case.
+  writeFileSync(join(dir, "schema.sql"), provider === "mysql" ? `${sql}\n${prismaMysqlKeyCollation()}\n` : sql);
 }

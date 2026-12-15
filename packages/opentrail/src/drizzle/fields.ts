@@ -1,4 +1,5 @@
 import {
+  customType,
   datetime,
   double,
   boolean as mysqlBoolean,
@@ -6,7 +7,6 @@ import {
   json as mysqlJson,
   mysqlTable,
   text as mysqlText,
-  varchar,
 } from "drizzle-orm/mysql-core";
 import {
   doublePrecision,
@@ -23,6 +23,16 @@ import type { DrizzleProvider } from "./schema";
 
 // biome-ignore lint/suspicious/noExplicitAny: column builders differ per dialect.
 type AnyColumn = any;
+
+/**
+ * A MySQL key column that compares exactly. MySQL's default collation ignores
+ * case, which would make organization "org_a" match "ORG_A" and two
+ * idempotency keys collide. Drizzle has no collation option, so this is a
+ * custom type; `opentrail generate` writes the same one into the schema.
+ */
+export const mysqlKey = customType<{ data: string; driverData: string; config: { length: number } }>({
+  dataType: (config) => `varchar(${config?.length ?? 255}) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`,
+});
 
 /** A Drizzle column for a plugin field, with the same types the generated schema uses. */
 export function fieldColumn(provider: DrizzleProvider, name: string, def: FieldDef, primaryKey = false): AnyColumn {
@@ -44,7 +54,7 @@ export function fieldColumn(provider: DrizzleProvider, name: string, def: FieldD
       def.type === "string"
         ? // MySQL can only index a short string; others may be long, such as a hold's reason.
           primaryKey || def.index
-          ? varchar(col, { length: 255 })
+          ? mysqlKey(col, { length: 255 })
           : mysqlText(col)
         : def.type === "number"
           ? double(col)

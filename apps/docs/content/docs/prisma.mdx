@@ -18,6 +18,21 @@ Events are never updated. Where your database allows it, give the app's database
 
 On MySQL, long text fields that aren't indexed, such as the actor and target names, are `TEXT` columns.
 
+### MySQL: compare keys with case
+
+MySQL's default collation compares text ignoring case, so `org_a` and `ORG_A` count as one organization and two idempotency keys that differ only in case collide. Prisma can't set a column's collation, so add it to the migration yourself. `opentrail generate --adapter prisma --provider mysql` prints this SQL with your table name. Create the migration with `npx prisma migrate dev --create-only`, add this at the end of its `migration.sql`, then run `npx prisma migrate dev`:
+
+```sql title="prisma/migrations/…/migration.sql"
+ALTER TABLE `audit_event`
+  MODIFY `organization_id` VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+  MODIFY `trace_id` VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+  MODIFY `idempotency_key` VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL;
+```
+
+Use your table name if you passed `--table`. Prisma doesn't track column collations, so later migrations leave these as they are. The actor and target columns keep MySQL's collation, so search still ignores case there.
+
+Opentrail is safe without it too: every read is checked again in JavaScript, so a query for `org_a` never returns `ORG_A`'s events, and a `log()` whose key MySQL matches to a stored key with other letters throws a `VALIDATION` error instead of returning an event that wasn't stored. The collation makes those reads use the index and lets both keys be stored.
+
 ## Store events
 
 ```ts title="lib/audit.ts"

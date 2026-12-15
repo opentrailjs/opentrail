@@ -120,7 +120,9 @@ export function opentrailSchema(options: SchemaOptions): OpentrailSchema {
     tables[name] = def;
   };
 
-  const ids = new Set<string>();
+  // Sink ids by their lower case form: MySQL and SQL Server may compare the
+  // delivery table's keys ignoring case, and two such sinks would share one mark.
+  const ids = new Map<string, string>();
   let sinks = 0;
   for (const p of options.plugins ?? []) {
     const owner = `Plugin "${p.id}"`;
@@ -134,10 +136,17 @@ export function opentrailSchema(options: SchemaOptions): OpentrailSchema {
     }
     for (const [name, def] of Object.entries(p.tables ?? {})) addTable(owner, name, def);
     if (p.sink) {
-      if (ids.has(p.id)) {
+      const taken = ids.get(p.id.toLowerCase());
+      if (taken === p.id) {
         throw new OpentrailError("CONFIG", `Two sinks have the id "${p.id}". Pass a different id to one of them.`);
       }
-      ids.add(p.id);
+      if (taken !== undefined) {
+        throw new OpentrailError(
+          "CONFIG",
+          `Sink ids "${taken}" and "${p.id}" differ only in case. MySQL and SQL Server may read them as the same id, so the sinks would share one delivery mark. Rename one of them.`,
+        );
+      }
+      ids.set(p.id.toLowerCase(), p.id);
       sinks++;
     }
   }
