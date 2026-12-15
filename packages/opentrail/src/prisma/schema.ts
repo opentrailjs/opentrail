@@ -70,6 +70,11 @@ function fieldsWith(body: string, attribute: string): string[] {
   return out;
 }
 
+/** The names of the schema's models. */
+export function modelNames(schema: string): string[] {
+  return [...stripComments(schema).matchAll(/^\s*model\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/gm)].map((m) => m[1] as string);
+}
+
 /** Finds the identifying fields and table name of a model, or `undefined` if the model isn't in the schema. */
 export function readModelKeys(schema: string, model: string): ModelKeys | undefined {
   const source = stripComments(schema);

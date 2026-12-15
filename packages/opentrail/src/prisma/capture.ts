@@ -6,6 +6,7 @@ import type { GenerateProvider } from "./generate";
 import {
   backField,
   type KeyAction,
+  modelNames,
   type RelationField,
   readModelKeys,
   readRelationFields,
@@ -149,8 +150,9 @@ function describeModels(
   const runtimeModels: Record<string, { fields?: { name: string; kind: string }[]; dbName?: string | null }> =
     client?._runtimeDataModel?.models ?? {};
   const out = new Map<string, ModelInfo>();
+  const known = [...new Set([...Object.keys(runtimeModels), ...(schema ? modelNames(schema) : [])])];
   for (const [key, opts] of Object.entries(options.models)) {
-    const model = modelName(key);
+    const model = modelName(key, known.length > 0 ? known : undefined);
     const o: CaptureModelOptions = opts === true ? {} : opts;
     const fromSchema = schema ? readModelKeys(schema, model) : undefined;
     const runtime = runtimeModels[model];

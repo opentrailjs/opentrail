@@ -69,6 +69,12 @@ model Customer {
   @@map("customers")
 }
 
+/// Named as prisma db pull names a table: in lower case, without @@map.
+model ledger_entries {
+  id     String @id
+  amount Int
+}
+
 model Note {
   id   Int    @id @default(autoincrement())
   body String

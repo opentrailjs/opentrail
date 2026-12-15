@@ -12,9 +12,16 @@ export function delegateName(model: string): string {
   return model.charAt(0).toLowerCase() + model.slice(1);
 }
 
-/** `invoice` or `Invoice` -> `Invoice`, the name Prisma passes to extensions. */
-export function modelName(name: string): string {
-  return name.charAt(0).toUpperCase() + name.slice(1);
+/**
+ * The model a name means, as Prisma names it to extensions: the model itself
+ * (`Invoice`, or `ledger_entries` as `prisma db pull` names one), or the
+ * property on the client (`invoice`). `models` are the client's model names;
+ * without them, the name with its first letter in upper case.
+ */
+export function modelName(name: string, models?: readonly string[]): string {
+  if (!models) return name.charAt(0).toUpperCase() + name.slice(1);
+  if (models.includes(name)) return name;
+  return models.find((m) => delegateName(m) === name) ?? name;
 }
 
 const PROVIDERS: Record<string, GenerateProvider> = {

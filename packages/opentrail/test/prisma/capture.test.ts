@@ -49,6 +49,16 @@ for (const target of testDatabases) {
       ...over,
     });
 
+    it("records a model whose name starts with a lower case letter, as prisma db pull names them", async () => {
+      const pulled = extend(audit, { models: { ledger_entries: true } });
+      await pulled.ledger_entries.create({ data: { id: "le_1", amount: 5 } });
+      await pulled.ledger_entries.update({ where: { id: "le_1" }, data: { amount: 7 } });
+      const events = await all();
+      expect(events.map((e) => e.action)).toEqual(["ledger_entries.created", "ledger_entries.updated"]);
+      expect(events[1]?.target).toEqual({ type: "ledger_entries", id: "le_1" });
+      expect(events[1]?.changes).toEqual({ amount: { before: 5, after: 7 } });
+    });
+
     it("records a created row with its values, id and name", async () => {
       const created = await db.invoice.create({ data: newInvoice({ notes: { lines: [1, 2] }, price: "12.50" }) });
       const [event] = await all();
