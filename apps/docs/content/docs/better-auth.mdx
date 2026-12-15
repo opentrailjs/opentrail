@@ -37,14 +37,18 @@ export const auth = betterAuth({
 | `user.password_changed`            | The user changes their password                                  |
 | `user.password_reset`              | A password is reset with a reset link                            |
 | `user.email_verified`              | An email address is verified                                     |
+| `user.email_changed`               | The email changes, with the before and after address             |
+| `user.two_factor_enabled`          | Two-factor sign-in is turned on, with Better Auth's `twoFactor()` plugin |
+| `user.two_factor_disabled`         | Two-factor sign-in is turned off                                 |
+| `user.impersonation_started`       | An admin starts impersonating a user, with the `admin()` plugin  |
+| `user.impersonation_stopped`       | The admin stops impersonating                                    |
 | `user.deleted`                     | An account is deleted, by the user or an admin                   |
 | `organization.invitation_sent`     | Someone is invited, with the role                                |
 | `organization.member_added`        | An invitation is accepted, or a member is added on the server    |
 | `organization.member_removed`      | A member is removed or leaves                                    |
 | `organization.member_role_changed` | A role changes, with the before and after role                   |
 
-
-Each event has the actor (the signed-in user, or `system` for server calls), the user it happened to, the organization, IP and user agent. With impersonation, the actor is the admin and `onBehalfOf` is the user.
+Each event has the actor (the signed-in user, or `system` for server calls), the user it happened to, the organization, IP and user agent. With impersonation, the actor is the admin and `onBehalfOf` is the user. The IP is read from the request headers the default way, the last `x-forwarded-for` entry (see [Client IP](/docs/frameworks#client-ip)).
 
 Passwords and tokens are never recorded. A failed sign-in for an email with no account is stored without the email, so a typo doesn't put someone else's address in your log. Pass `logUnknownEmails: true` to keep it.
 

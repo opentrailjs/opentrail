@@ -311,6 +311,11 @@ export function LogExplorer({ client, showOrganization = false, className, ...op
           </tbody>
         </table>
       )}
+      {feed.status === "success" && feed.error && (
+        <p role="alert" className="text-sm text-destructive">
+          Couldn't load more events.
+        </p>
+      )}
       {feed.hasMore && feed.status === "success" && (
         <button type="button" className={outline} disabled={feed.loadingMore} onClick={() => void feed.loadMore()}>
           {feed.loadingMore ? "Loading..." : "Load more"}

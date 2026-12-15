@@ -23,8 +23,9 @@ export function opentrailHono<C extends HonoLikeContext>(
   return async (c, next) => {
     const actor = (await options.getActor?.(c)) ?? undefined;
     const organizationId = (await options.getOrganizationId?.(c)) ?? undefined;
-    await audit.withContext({ ...requestContext(c.req.raw), actor, organizationId, source: options.source }, () =>
-      next(),
+    await audit.withContext(
+      { ...requestContext(c.req.raw, options), actor, organizationId, source: options.source },
+      () => next(),
     );
   };
 }

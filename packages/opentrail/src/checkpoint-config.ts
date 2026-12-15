@@ -29,7 +29,10 @@ export interface CheckpointOptions {
   maxEvents?: number;
   /**
    * Only events older than this are covered, so an event whose transaction
-   * commits a little late isn't missed. Default `"1m"`.
+   * commits late, or that a server with a slow clock wrote, isn't missed.
+   * Keep it above your longest transaction plus clock skew: an event that
+   * commits into a range already covered makes `verify()` fail with
+   * `kind: "late"`. Default `"5m"`.
    */
   delay?: Duration;
 }
@@ -76,6 +79,6 @@ export function resolveCheckpointOptions(options: CheckpointOptions): Checkpoint
     secrets: [...secrets],
     tableName: options.tableName ?? DEFAULT_CHECKPOINT_TABLE,
     maxEvents,
-    delay: parseDuration(options.delay ?? "1m", "checkpoints.delay"),
+    delay: parseDuration(options.delay ?? "5m", "checkpoints.delay"),
   };
 }

@@ -52,7 +52,7 @@ export async function sendInvoice(id: string) {
 }
 ```
 
-A small helper keeps this to one line per action. The [invoices example](https://github.com/opentrailjs/opentrail/tree/main/examples/next-drizzle-better-auth/lib/session.ts) has one.
+A small helper keeps this to one line per action. The [invoices example](https://github.com/opentrailjs/opentrail/blob/main/examples/next-drizzle-better-auth/lib/session.ts) has one.
 
 ### The feed endpoint
 
@@ -142,6 +142,20 @@ export const protectedProcedure = t.procedure.use(isAuthed).use(audited);
 ```
 
 IP, user agent and request id come from `ctx.req` or `ctx.request`, whether it is a standard `Request` (the fetch adapter, Next.js) or a Node request (the standalone, Express and Fastify adapters). If your context keeps it elsewhere, pass `getRequest: (ctx) => ctx.httpRequest`.
+
+## Client IP
+
+Forwarded headers can be set by anyone, so only the entries your own proxies add can be trusted. By default the helpers read `x-forwarded-for` counting from the right, one hop, which is the address the proxy in front of your app saw. With no `x-forwarded-for`, they read `x-real-ip`. `cf-connecting-ip` is read only when you name it.
+
+Every helper takes `clientIp` to match your setup:
+
+```ts
+opentrailHono(audit, { getActor, clientIp: { hops: 2 } }); // behind two proxies you run
+opentrailHono(audit, { getActor, clientIp: { header: "cf-connecting-ip" } }); // behind Cloudflare
+opentrailHono(audit, { getActor, clientIp: (headers) => headers.get("fly-client-ip") }); // your own rule
+```
+
+Express, Fastify and NestJS use the framework's `req.ip`, which follows its trust proxy setting, unless you set `clientIp`. `requestContext(request, { clientIp })` and `headersContext(headers, { clientIp })` take it too.
 
 ## Anything else
 

@@ -16,6 +16,10 @@ You need Node 22 or later.
 
 <Install packages="opentrail drizzle-orm" />
 
+Drizzle users also need `drizzle-kit`, as a dev dependency, to create migrations:
+
+<Install packages="drizzle-kit" dev />
+
 One package holds everything. Drizzle, React and Better Auth are peer dependencies, so you use the versions your app already has.
 
 </Step>
@@ -38,7 +42,7 @@ Then create it the way you create your other tables, for example:
 
 <Run command="drizzle-kit migrate" />
 
-`npx opentrail generate --adapter drizzle --provider sqlite` writes the same table to a file instead, if you prefer to keep it separate.
+`opentrail generate --adapter drizzle --provider sqlite` writes the same table to a file instead, if you prefer to keep it separate.
 
 </Step>
 
@@ -141,7 +145,7 @@ Change an invoice and its history appears. For the whole team's activity, leave 
 
 If your app uses shadcn/ui, copy in the styled feed instead and change it as you like:
 
-<Run command="shadcn@latest add https://opentrailjs.github.io/opentrail/r/activity-feed.json" />
+<Run download command="shadcn@latest add https://opentrailjs.github.io/opentrail/r/activity-feed.json" />
 
 It lands in `components/activity-feed.tsx` and takes the same props as `ActivityFeed`.
 

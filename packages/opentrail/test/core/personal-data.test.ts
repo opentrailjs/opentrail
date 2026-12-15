@@ -246,6 +246,70 @@ describe("erase()", () => {
     await audit.holds.release(hold.id);
   });
 
+  it("keeps data a hold covers without naming the person: by organization, type or time", async () => {
+    const { audit } = setup({ retention: true });
+    await audit.log(aliceEvent);
+    await audit.log({ ...aliceEvent, actor: { type: "user", id: "user_bob" }, organizationId: "org_2" });
+    const byOrg = await audit.holds.place({ reason: "Org audit", organizationId: "org_1" });
+    await expect(audit.erase("user_alice")).rejects.toThrow(/Org audit/);
+    await audit.holds.release(byOrg.id);
+
+    // Bob's event in org_2 has Alice as its target, which a hold on Bob still covers.
+    const onBob = await audit.holds.place({ reason: "Bob case", actor: { id: "user_bob" } });
+    await expect(audit.erase("user_alice")).rejects.toMatchObject({ code: "LEGAL_HOLD" });
+    await audit.holds.release(onBob.id);
+
+    // Holds that cover none of Alice's events don't stop the erasure.
+    await audit.holds.place({ reason: "Other org", organizationId: "org_3" });
+    await audit.holds.place({ reason: "Invoices", target: { type: "invoice" } });
+    await audit.holds.place({ reason: "Old", to: new Date(Date.now() - 86_400_000) });
+    await audit.holds.place({
+      reason: "Someone else",
+      actor: { id: "user_bob" },
+      target: { type: "user", id: "user_carol" },
+    });
+    expect((await audit.erase("user_alice")).alreadyErased).toBe(false);
+  });
+
+  it("logs the erasure on a second call when the first failed to log it", async () => {
+    const { audit, database } = setup();
+    const insert = database.insert.bind(database);
+    database.insert = async (events, opts) => {
+      if (events.some((e) => e.action === "personal_data.erased")) throw new Error("database is down");
+      return insert(events, opts);
+    };
+    // With onError: "warn", the key is emptied and the failed log only warns.
+    expect((await audit.erase("user_alice", { reason: "GDPR" })).alreadyErased).toBe(false);
+    expect((await audit.query({ action: "personal_data.erased" })).events).toHaveLength(0);
+    database.insert = insert;
+    const again = await audit.erase("user_alice", { reason: "GDPR" });
+    expect(again.alreadyErased).toBe(true);
+    const logged = (await audit.query({ action: "personal_data.erased" })).events;
+    expect(logged).toHaveLength(1);
+    expect(logged[0]?.metadata).toEqual({ reason: "GDPR", erasedAt: again.erasedAt.toISOString() });
+    // Once it is logged, another call adds nothing.
+    await audit.erase("user_alice");
+    expect((await audit.query({ action: "personal_data.erased" })).events).toHaveLength(1);
+  });
+
+  it("keeps at most 10000 keys in memory", async () => {
+    const { audit, database } = setup();
+    let reads = 0;
+    const original = database.getRow;
+    if (!original) throw new Error("The memory adapter should have getRow.");
+    const getRow = original.bind(database);
+    database.getRow = async (...args) => {
+      reads++;
+      return getRow(...args);
+    };
+    await audit.log(aliceEvent);
+    for (let i = 0; i < 10_000; i++) await audit.erase(`user_${i}`);
+    reads = 0;
+    await audit.query({ action: "user.updated" });
+    // Alice's key was the least recently used, so it was dropped and is read again.
+    expect(reads).toBe(1);
+  });
+
   it("passes strictActions and refuses an empty id", async () => {
     const database = memoryAdapter();
     const audit = opentrail({

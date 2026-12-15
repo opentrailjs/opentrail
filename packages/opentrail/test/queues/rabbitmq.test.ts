@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
 import { opentrail } from "../../src/opentrail";
@@ -168,13 +169,14 @@ describe("rabbitPublisher and rabbitSource", () => {
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("Could not settle"), expect.any(Error));
   });
 
-  it("passes the handler's error on when no channel is given", async () => {
-    const { audit } = setup();
+  it("logs the handler's error instead of an unhandled rejection when no channel is given", async () => {
+    const { audit, logger } = setup();
     const boom = new Error("boom");
     const onMessage = rabbitSource(audit, async () => {
       throw boom;
     });
-    await expect(onMessage(bare())).rejects.toBe(boom);
+    await expect(onMessage(bare())).resolves.toBeUndefined();
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("failed in rabbitmq:jobs"), boom);
   });
 
   it("calls onCancel for the null message amqplib sends when the broker cancels the consumer", async () => {
@@ -187,20 +189,51 @@ describe("rabbitPublisher and rabbitSource", () => {
   });
 });
 
-/** A confirm channel that keeps what it was given; `refuse` makes the next confirm fail. */
+/**
+ * A confirm channel that keeps what it was given. `refuseNext` makes the next
+ * confirm fail, `noQueueFor` sends back mandatory messages with that routing
+ * key before confirming (as the broker does), and `hang` never confirms.
+ */
 function fakeConfirmChannel() {
-  const published: { exchange: string; routingKey: string; content: Uint8Array; options?: RabbitPublishOptions }[] = [];
+  type Published = { exchange: string; routingKey: string; content: Uint8Array; options?: RabbitPublishOptions };
+  const published: Published[] = [];
+  const events = new EventEmitter();
+  const noQueue = new Set<string>();
+  let unconfirmed: Published[] = [];
   let refuse = false;
+  let hang = false;
   return {
     published,
+    events,
     refuseNext() {
       refuse = true;
     },
+    noQueueFor(key: string | null) {
+      if (key === null) noQueue.clear();
+      else noQueue.add(key);
+    },
+    hang() {
+      hang = true;
+    },
+    on: events.on.bind(events),
+    off: events.off.bind(events),
     publish(exchange: string, routingKey: string, content: Uint8Array, options?: RabbitPublishOptions) {
-      published.push({ exchange, routingKey, content, options });
+      const message = { exchange, routingKey, content, options };
+      published.push(message);
+      unconfirmed.push(message);
       return true;
     },
     async waitForConfirms() {
+      if (hang) return new Promise(() => {});
+      for (const m of unconfirmed) {
+        if (m.options?.mandatory && noQueue.has(m.routingKey)) {
+          events.emit("return", {
+            fields: { routingKey: m.routingKey, replyText: "NO_ROUTE" },
+            properties: { messageId: m.options.messageId },
+          });
+        }
+      }
+      unconfirmed = [];
       if (refuse) {
         refuse = false;
         throw new Error("nacked by the broker");
@@ -247,6 +280,67 @@ describe("rabbitSink", () => {
     expect((await audit.deliver()).sinks[0]?.error).toBeInstanceOf(Error);
     expect((await audit.deliver({ force: true })).sinks[0]).toMatchObject({ sent: 1, caughtUp: true });
     expect(channel.published.map((m) => m.routingKey)).toEqual(["audit-events", "audit-events"]);
+  });
+
+  it("fails the batch when the default exchange has no queue for a message, and stops listening after", async () => {
+    const channel = fakeConfirmChannel();
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [rabbitSink({ channel, exchange: "", routingKey: "audit-events", retry: { base: 0 } })],
+      logger: { warn: () => {} },
+    });
+    await audit.log({ action: "invoice.created" });
+    channel.noQueueFor("audit-events");
+    const failed = (await audit.deliver()).sinks[0];
+    expect(String(failed?.error)).toContain("no queue");
+    expect(channel.published[0]?.options?.mandatory).toBe(true);
+    expect(channel.events.listenerCount("return")).toBe(0);
+
+    channel.noQueueFor(null);
+    expect((await audit.deliver({ force: true })).sinks[0]).toMatchObject({ sent: 1, caughtUp: true });
+  });
+
+  it("doesn't publish as mandatory on a named exchange unless asked", async () => {
+    const plain = fakeConfirmChannel();
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [rabbitSink({ channel: plain, exchange: "audit" })],
+      logger: { warn: () => {} },
+    });
+    await audit.log({ action: "invoice.created" });
+    plain.noQueueFor("invoice.created");
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 1 });
+    expect(plain.published[0]?.options?.mandatory).toBe(false);
+  });
+
+  it("gives up waiting for confirms after the timeout", async () => {
+    const channel = fakeConfirmChannel();
+    channel.hang();
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [rabbitSink({ channel, exchange: "audit", timeout: 50 })],
+      logger: { warn: () => {} },
+    });
+    await audit.log({ action: "invoice.created" });
+    expect(String((await audit.deliver()).sinks[0]?.error)).toContain("didn't confirm");
+  });
+
+  it("gets the channel from a function for each batch, so a new one can take over", async () => {
+    const first = fakeConfirmChannel();
+    const second = fakeConfirmChannel();
+    let current = first;
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [rabbitSink({ channel: async () => current, exchange: "audit", batchSize: 1 })],
+      logger: { warn: () => {} },
+    });
+    await audit.log({ action: "invoice.created" });
+    await audit.deliver();
+    current = second;
+    await audit.log({ action: "invoice.paid" });
+    await audit.deliver();
+    expect(first.published.map((m) => m.routingKey)).toEqual(["invoice.created"]);
+    expect(second.published.map((m) => m.routingKey)).toEqual(["invoice.paid"]);
   });
 
   it("needs a confirm channel", () => {

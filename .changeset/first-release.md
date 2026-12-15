@@ -2,8 +2,11 @@
 "opentrail": minor
 ---
 
-First release. Opentrail records who changed what, when and from where, stores it in your own database, and shows it back as an activity feed.
+First release. Opentrail records who did what, to what, when and from where, keeps it in your own database, and shows it back as an activity feed and a log explorer.
 
-- `opentrail`: `opentrail()`, typed actions with `defineActions`, `log`, `logMany`, `query` with cursor paging, `get`, request context, plugins, redaction that always runs, the memory adapter, and `audit.handler` for the feed, which refuses every read until `authorize` allows it.
-- Redaction now also hides `passwd`, `pwd`, `jwt`, `privateKey`, `cvv` and `cvc`, and keys written in one piece such as `newpassword`, `accesstoken` and `apikey`. `redact.hashKey` makes hashed values keyed (HMAC-SHA-256).
-- `authorize` returning `{ organizationId }` with an empty or missing id now answers 403 instead of allowing every organization.
+- Core: `opentrail()`, typed actions, `log`, `logMany`, `query` with cursor paging and filters, request context with a configurable `clientIp`, redaction that always runs, idempotency keys, traces, plugins and the memory adapter.
+- Databases: Drizzle, Prisma and Kysely adapters for Postgres, MySQL, SQLite and SQL Server, with `opentrail generate` and `opentrail migrate`.
+- Reading: `audit.handler` that refuses every read until `authorize` allows it, the React activity feed and the log explorer.
+- Integrations: Better Auth, Hono, Next.js, Express, Fastify, NestJS, tRPC and an AI agent and MCP helper.
+- Queues and delivery: signed context headers for Kafka and RabbitMQ, at-least-once delivery to webhook, Kafka, RabbitMQ, Datadog, Splunk and S3 sinks, OCSF and CloudEvents formats, and delivery health checks.
+- Integrity and compliance: signed checkpoints with `verify`, an append-only guard for Postgres, MySQL and SQLite, retention with signed prune records, legal holds, CSV and NDJSON export, and per-person erasure by crypto-shredding.

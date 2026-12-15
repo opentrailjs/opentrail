@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client/extension";
-import { type LogInput, type Opentrail, OpentrailError } from "../index";
+import { type Changes, type LogInput, type Opentrail, OpentrailError } from "../index";
+import { tableNameRedactor } from "../redact-table";
 import { type AnyPrisma, delegateName, modelName, readSchema } from "./client";
 import { readModelKeys } from "./schema";
 import { diff, filterShape, normalize, type Row } from "./values";
@@ -39,6 +40,8 @@ interface ModelInfo {
   ignore: Set<string>;
   label: CaptureModelOptions["name"];
   id: string[];
+  /** `redact.tables` rules listed under the table name, when the target type differs from it. */
+  redact: ((changes: Changes) => Promise<Changes>) | undefined;
 }
 
 interface Scope {
@@ -82,7 +85,11 @@ export function snakeTarget(model: string): string {
   return s;
 }
 
-function describeModels(client: AnyPrisma, options: OpentrailExtensionOptions): Map<string, ModelInfo> {
+function describeModels(
+  client: AnyPrisma,
+  audit: Opentrail<AnyPrisma>,
+  options: OpentrailExtensionOptions,
+): Map<string, ModelInfo> {
   const schema = readSchema(client);
   const runtimeModels: Record<string, { fields?: { name: string; kind: string }[]; dbName?: string | null }> =
     client?._runtimeDataModel?.models ?? {};
@@ -110,13 +117,15 @@ function describeModels(client: AnyPrisma, options: OpentrailExtensionOptions): 
         `Invalid target "${target}" for model "${model}". Use lower case letters, digits and _.`,
       );
     }
+    const table = fromSchema?.table ?? runtime?.dbName ?? model;
     out.set(model, {
       model,
-      table: fromSchema?.table ?? runtime?.dbName ?? model,
+      table,
       target,
       ignore: new Set(o.ignore ?? []),
       label: o.name,
       id,
+      redact: tableNameRedactor(audit.options.redact, table, target),
     });
   }
   return out;
@@ -130,8 +139,10 @@ function keyOf(info: ModelInfo, row: unknown): unknown[] | undefined {
   return key.some((v) => v === undefined || v === null) ? undefined : key;
 }
 
+/** The target id: the key itself, or a composite key's parts joined by `:`, with `:` and `\\` escaped by `\\`. */
 function keyString(key: unknown[]): string {
-  return key.map((v) => String(normalize(v))).join(":");
+  const parts = key.map((v) => String(normalize(v)));
+  return parts.length === 1 ? (parts[0] as string) : parts.map((p) => p.replace(/[\\:]/g, "\\$&")).join(":");
 }
 
 function keyWhere(info: ModelInfo, keys: unknown[][]): Row {
@@ -221,8 +232,11 @@ function summaryEvent(
   return { action: `${info.target}.${verb}`, metadata };
 }
 
-async function write(shared: Shared, scope: Scope, events: Event[]): Promise<void> {
+async function write(shared: Shared, scope: Scope, info: ModelInfo, events: Event[]): Promise<void> {
   if (events.length === 0) return;
+  if (info.redact) {
+    for (const event of events) if (event.changes) event.changes = await info.redact(event.changes);
+  }
   await shared.audit.logMany(events, scope.tx ? { tx: scope.tx } : undefined);
 }
 
@@ -236,11 +250,11 @@ async function captureCreate(shared: Shared, scope: Scope, info: ModelInfo, args
   const key = keyOf(info, result);
   strip(result, k.added);
   if (!key) {
-    await write(shared, scope, [summaryEvent(info, "created", 1, undefined, "inserted row not identified")]);
+    await write(shared, scope, info, [summaryEvent(info, "created", 1, undefined, "inserted row not identified")]);
     return result;
   }
   const row = (await rowsByKey(scope, info, [key])).get(keyString(key));
-  if (row) await write(shared, scope, [rowEvent(info, "created", row, null, row)]);
+  if (row) await write(shared, scope, info, [rowEvent(info, "created", row, null, row)]);
   return result;
 }
 
@@ -255,7 +269,7 @@ async function captureCreateMany(
   const data = (Array.isArray(args.data) ? args.data : args.data ? [args.data] : []) as Row[];
   if (data.length > shared.maxRows) {
     const result = await run(args);
-    await write(shared, scope, [
+    await write(shared, scope, info, [
       summaryEvent(info, "created", countOf(result) ?? data.length, undefined, `more than ${shared.maxRows} rows`),
     ]);
     return result;
@@ -275,7 +289,7 @@ async function captureCreateMany(
       `[opentrail] Couldn't tell which rows were created in "${info.model}", so only a summary event was recorded. ` +
         "Set the id in the data, or use createManyAndReturn where your database has it, to record each row.",
     );
-    await write(shared, scope, [
+    await write(shared, scope, info, [
       summaryEvent(info, "created", countOf(result) ?? data.length, undefined, "inserted rows not identified"),
     ]);
     return result;
@@ -290,7 +304,7 @@ async function captureCreateMany(
     const row = after.get(id);
     if (row) events.push(rowEvent(info, "created", row, null, row));
   }
-  await write(shared, scope, events);
+  await write(shared, scope, info, events);
   return result;
 }
 
@@ -311,7 +325,7 @@ async function captureUpdate(shared: Shared, scope: Scope, info: ModelInfo, args
   if (!after && resultKey) after = (await rowsByKey(scope, info, [resultKey])).get(keyString(resultKey));
   if (!after) return result;
   const event = rowEvent(info, "updated", after, before, after);
-  if (Object.keys(event.changes ?? {}).length > 0) await write(shared, scope, [event]);
+  if (Object.keys(event.changes ?? {}).length > 0) await write(shared, scope, info, [event]);
   return result;
 }
 
@@ -322,7 +336,7 @@ async function captureUpsert(shared: Shared, scope: Scope, info: ModelInfo, args
   const key = keyOf(info, result) ?? (before ? keyOf(info, before) : undefined);
   strip(result, k.added);
   if (!key) {
-    await write(shared, scope, [
+    await write(shared, scope, info, [
       summaryEvent(info, before ? "updated" : "created", 1, undefined, "upserted row not identified"),
     ]);
     return result;
@@ -330,10 +344,10 @@ async function captureUpsert(shared: Shared, scope: Scope, info: ModelInfo, args
   const after = (await rowsByKey(scope, info, [key])).get(keyString(key));
   if (!after) return result;
   if (!before) {
-    await write(shared, scope, [rowEvent(info, "created", after, null, after)]);
+    await write(shared, scope, info, [rowEvent(info, "created", after, null, after)]);
   } else {
     const event = rowEvent(info, "updated", after, before, after);
-    if (Object.keys(event.changes ?? {}).length > 0) await write(shared, scope, [event]);
+    if (Object.keys(event.changes ?? {}).length > 0) await write(shared, scope, info, [event]);
   }
   return result;
 }
@@ -341,7 +355,7 @@ async function captureUpsert(shared: Shared, scope: Scope, info: ModelInfo, args
 async function captureDelete(shared: Shared, scope: Scope, info: ModelInfo, args: Row, run: Run) {
   const before = await findUnique(scope, info, args.where);
   const result = await run(args);
-  if (before) await write(shared, scope, [rowEvent(info, "deleted", before, before, null)]);
+  if (before) await write(shared, scope, info, [rowEvent(info, "deleted", before, before, null)]);
   return result;
 }
 
@@ -361,7 +375,7 @@ async function captureMany(
   });
   if (before.length > shared.maxRows) {
     const result = await run(args);
-    await write(shared, scope, [
+    await write(shared, scope, info, [
       summaryEvent(info, verb, countOf(result), filterShape(args.where), `more than ${shared.maxRows} rows`),
     ]);
     return result;
@@ -392,7 +406,7 @@ async function captureMany(
   if (missing > 0) {
     events.push(summaryEvent(info, "updated", missing, filterShape(args.where), "id changed or row removed"));
   }
-  await write(shared, scope, events);
+  await write(shared, scope, info, events);
   return result;
 }
 
@@ -453,9 +467,9 @@ export function opentrailExtension(audit: Opentrail<AnyPrisma>, options: Opentra
     throw new OpentrailError("CONFIG", "opentrailExtension needs at least one model in `models`.");
   }
   return Prisma.defineExtension((client) => {
-    const shared: Shared = { client, audit, maxRows, models: describeModels(client, options) };
+    const shared: Shared = { client, audit, maxRows, models: describeModels(client, audit, options) };
     return client.$extends({
-      name: "../index",
+      name: "opentrail",
       query: {
         $allModels: {
           async $allOperations(params) {

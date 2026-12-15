@@ -51,6 +51,28 @@ describe("opentrail generate", () => {
     expect(readFileSync(join(cwd, "audit-schema.ts"), "utf8")).toContain("mysqlTable(");
   });
 
+  it("takes postgresql as pg, and gives long MySQL strings a text column", async () => {
+    const t = io(tmpdir());
+    expect(await run(["generate", "--adapter", "prisma", "--provider", "postgresql", "-o", "-"], t)).toBe(0);
+    expect(t.stdout.join("")).toContain("@db.Timestamptz(3)");
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const src = join(__dirname, "../../src");
+    writeFileSync(
+      join(cwd, "audit.mjs"),
+      `import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
+import { memoryAdapter } from ${JSON.stringify(join(src, "adapters/memory.ts"))};
+export const audit = opentrail({ database: memoryAdapter(), retention: { keep: "365d" } });
+`,
+    );
+    // A hold's reason can be long; only indexed strings are varchar(255).
+    for (const adapter of ["kysely", "drizzle", "prisma"]) {
+      const mysql = io(cwd);
+      const args = ["generate", "--adapter", adapter, "--provider", "mysql", "--config", "audit.mjs", "-o", "-"];
+      expect(await run(args, mysql)).toBe(0);
+      expect(mysql.stdout.join("")).toMatch(/`reason` text|reason: text\("reason"\)|reason\s+String\s+@db\.Text/);
+    }
+  });
+
   it("explains bad input", async () => {
     const t = io(tmpdir());
     expect(await run(["generate"], t)).toBe(1);
@@ -218,7 +240,7 @@ export const audit = opentrail({ database, retention: { keep: "365d", maxEvents:
     expect(await run(["export", "--config", "audit.mjs"], csv)).toBe(0);
     expect(csv.stdout.join("")).toBe("Wrote audit-export.csv.\n");
     const text = readFileSync(join(cwd, "audit-export.csv"), "utf8");
-    expect(text.split("\r\n")[0]).toMatch(/^id,occurred_at,action/);
+    expect(text.split("\r\n")[0]).toMatch(/^\ufeffid,occurred_at,action/);
     expect(await run(["export", "--config", "audit.mjs"], io(cwd))).toBe(1);
 
     const nd = io(cwd);
@@ -244,6 +266,23 @@ export const audit = opentrail({ database, retention: { keep: "365d", maxEvents:
     expect(err).toContain("needs retention turned on");
     expect(err).toContain("--format csv or --format ndjson");
     expect(err).toContain("--from must be an ISO date");
+  });
+
+  it("asks before pruning in a terminal", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const file = join(cwd, "audit.mjs");
+    writeFileSync(file, config);
+    const { database } = await import(file);
+    const { oldEvents } = await import("../core/old-events");
+    await database.insert(oldEvents(3, 400));
+    const questions: string[] = [];
+    const no = { ...io(cwd), confirm: async (q: string) => (questions.push(q), false) };
+    expect(await run(["prune", "--config", "audit.mjs"], no)).toBe(1);
+    expect(questions[0]).toContain("older than 365d");
+    expect(database.events).toHaveLength(3);
+    const yes = io(cwd);
+    expect(await run(["prune", "--config", "audit.mjs", "--yes"], { ...yes, confirm: no.confirm })).toBe(0);
+    expect(yes.stdout.join("")).toMatch(/^Removed 3 events/);
   });
 
   it("writes the guard with retention from --config", async () => {

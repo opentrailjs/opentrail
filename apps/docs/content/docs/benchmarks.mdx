@@ -30,14 +30,16 @@ Gzipped, with the shared code each import pulls in. Peers such as Drizzle, Prism
 
 | Import                  | Gzipped |
 | ----------------------- | ------- |
-| `opentrail`             | 20.2 kB |
-| `opentrail/drizzle`     | 29.1 kB |
-| `opentrail/prisma`      | 27.6 kB |
-| `opentrail/better-auth` | 23.4 kB |
-| `opentrail/react`       | 6.8 kB  |
-| `opentrail/webhook`     | 4.5 kB  |
+| `opentrail`             | 23.4 kB |
+| `opentrail/drizzle`     | 34.0 kB |
+| `opentrail/prisma`      | 32.1 kB |
+| `opentrail/kysely`      | 28.7 kB |
+| `opentrail/better-auth` | 27.3 kB |
+| `opentrail/react`       | 7.5 kB  |
+| `opentrail/explorer`    | 11.0 kB |
+| `opentrail/webhook`     | 4.0 kB  |
 
-The code that hashes and verifies checkpoints (4.4 kB) loads the first time you call `checkpoint()` or `verify()`, so apps that don't use them don't load it.
+The code that hashes and verifies checkpoints (7.4 kB) loads the first time you call `checkpoint()` or `verify()`, so apps that don't use them don't load it.
 
 ## Run them yourself
 

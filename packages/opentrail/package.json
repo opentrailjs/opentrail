@@ -3,7 +3,8 @@
   "version": "0.0.0",
   "description": "Audit logs and activity feeds for TypeScript apps, stored in your own database.",
   "license": "MIT",
-  "homepage": "https://github.com/opentrailjs/opentrail#readme",
+  "author": "RootMonk",
+  "homepage": "https://opentrailjs.github.io/opentrail",
   "bugs": "https://github.com/opentrailjs/opentrail/issues",
   "type": "module",
   "repository": {
@@ -42,7 +43,8 @@
   ],
   "sideEffects": false,
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.map"
   ],
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",

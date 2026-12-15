@@ -85,14 +85,14 @@ Events logged for the person after erasure are stored without their details too.
 
 ### Legal holds
 
-With [retention](/docs/retention) on, `erase()` refuses with the code `LEGAL_HOLD` while an active hold names the person as its actor or target, because the hold means their data must be kept. Release the hold first, or pass `{ ignoreHolds: true }` (`--ignore-holds` on the command line), which is recorded in the erasure event. Holds over a whole organization or a time range aren't checked.
+With [retention](/docs/retention) on, `erase()` refuses with the code `LEGAL_HOLD` while an active hold names the person, or covers any event with them as the actor or target, such as a hold over their whole organization or a time range. The hold means their data must be kept. Release the hold first, or pass `{ ignoreHolds: true }` (`--ignore-holds` on the command line), which is recorded in the erasure event. Events whose person `subjects` takes from somewhere else, such as `onBehalfOf`, aren't found this way.
 
 ## With checkpoints and the guard
 
 Checkpoints hash events as they are stored, encrypted. Erasing changes no event, so:
 
 - `opentrail verify` still checks every event, before and after erasure.
-- The guard stays as strict as it was. The key table isn't guarded, because erasing writes to it.
+- The guard stays as strict as it was. The key table isn't guarded, because erasing writes to it: the app's role needs `UPDATE` on it.
 - The key table isn't covered by checkpoints. Someone with database access could delete a key, which erases that person early, but they can't change what any event says.
 
 ## Things to know

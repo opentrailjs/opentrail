@@ -87,7 +87,7 @@ type InternalLog = (event: {
 interface CheckpointPrune {
   prune(req: {
     cutoff: string;
-    held(e: StoredEvent): boolean;
+    holds(): Promise<(e: StoredEvent) => boolean>;
     archive?(events: StoredEvent[]): Promise<void>;
     maxEvents: number;
   }): Promise<{ removed: number; held: number; done: boolean; waiting: boolean; problem?: VerifyProblem }>;
@@ -318,8 +318,11 @@ export function createRetention(deps: Deps) {
     const adapter = requireAdapter();
     const cutoffMs = now() - config.keep - pruneMargin(config.keep);
     const cutoff = minIdAt(cutoffMs);
-    const active = await list({ active: true });
-    const held = (e: StoredEvent) => active.some((h) => holdCovers(h, e));
+    // Read again before each batch is removed, so a hold placed during a long run is honoured.
+    const holds = async () => {
+      const active = await list({ active: true });
+      return (e: StoredEvent) => active.some((h) => holdCovers(h, e));
+    };
     const archive = config.archive
       ? async (events: StoredEvent[]) => {
           await config.archive?.(
@@ -331,7 +334,7 @@ export function createRetention(deps: Deps) {
     let result: Omit<PruneReport, "cutoff" | "ok">;
     if (deps.checkpoints) {
       const cp = await deps.checkpoints();
-      result = await cp.prune({ cutoff, held, maxEvents: config.maxEvents, ...(archive ? { archive } : {}) });
+      result = await cp.prune({ cutoff, holds, maxEvents: config.maxEvents, ...(archive ? { archive } : {}) });
     } else {
       let removed = 0;
       let heldCount = 0;
@@ -344,6 +347,7 @@ export function createRetention(deps: Deps) {
         }
         const page = await adapter.readAfter(after === undefined ? { limit: PAGE } : { after, limit: PAGE });
         const old = page.filter((e) => e.id < cutoff);
+        const held = old.length > 0 ? await holds() : () => false;
         const remove: StoredEvent[] = [];
         for (const e of old) {
           if (held(e)) heldCount++;

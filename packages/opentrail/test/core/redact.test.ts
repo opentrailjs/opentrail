@@ -42,6 +42,19 @@ describe("redaction", () => {
     "private_key",
     "cvv",
     "cvc",
+    // Added in the release review.
+    "credential",
+    "credentials",
+    "dbCredentials",
+    "passphrase",
+    "accessKey",
+    "access_key",
+    "AWS_ACCESS_KEY_ID",
+    "connectionString",
+    "connection_string",
+    "dsn",
+    "sentryDsn",
+    "ssn",
   ])("redacts %s by default", async (key) => {
     const out = await r.redactValue({ [key]: "s3cret" });
     expect(out[key]).toBe(REDACTED);
@@ -58,9 +71,26 @@ describe("redaction", () => {
     "description",
     "publicKey",
     "cardholder",
+    "access",
+    "accessLevel",
+    "keyboardAccess",
+    "connection",
+    "lesson",
+    "classes",
+    "business",
   ])("keeps %s", async (key) => {
     const out = await r.redactValue({ [key]: "visible" });
     expect(out[key]).toBe("visible");
+  });
+
+  it("keeps a __proto__ key as a plain key and still redacts inside it", async () => {
+    const input = JSON.parse('{"__proto__": {"password": "s3cret", "name": "a"}}');
+    const out = (await r.redactValue(input)) as Record<string, unknown>;
+    expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+    expect(Object.hasOwn(out, "__proto__")).toBe(true);
+    expect(JSON.stringify(out)).toBe('{"__proto__":{"password":"[REDACTED]","name":"a"}}');
+    const changes = await r.redactChanges(JSON.parse('{"__proto__": {"before": {"token": "t"}, "after": null}}'));
+    expect(JSON.stringify(changes)).toBe('{"__proto__":{"before":{"token":"[REDACTED]"},"after":null}}');
   });
 
   it("redacts at any depth, including inside arrays", async () => {

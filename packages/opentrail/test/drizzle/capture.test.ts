@@ -3,7 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { drizzleAdapter, withAudit } from "../../src/drizzle/index";
 import { auditTable } from "../../src/drizzle/schema";
 import { type AuditEvent, defineActions, opentrail } from "../../src/index";
-import { appSchema } from "./setup/app-schema";
+import { accountsWithoutUnique, appSchema } from "./setup/app-schema";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
 
 // biome-ignore lint/suspicious/noExplicitAny: the tests run the same code against every Drizzle dialect.
@@ -41,6 +41,7 @@ for (const target of testDatabases) {
           invoices: { ignore: ["updatedAt"], name: (row) => row.number as string },
           products: true,
           line_items: true,
+          accounts: true,
         },
       });
     });
@@ -197,6 +198,18 @@ for (const target of testDatabases) {
         expect(first?.changes?.name).toEqual({ before: null, after: "Pen" });
         expect(second?.metadata).toMatchObject({ summary: true, rows: 1, reason: "inserted rows not identified" });
         expect(warn).toHaveBeenCalledWith(expect.stringContaining(".returning()"));
+      } else if (provider === "mysql") {
+        // insertId names the first row only: the next ids depend on auto_increment_increment.
+        await db.insert(schema.products).values({ name: "Pen", price: 10 });
+        await db.insert(schema.products).values([
+          { name: "Ink", price: 5 },
+          { name: "Pad", price: 3 },
+        ]);
+        const [row] = await raw.select().from(schema.products).where(eq(schema.products.name, "Pen"));
+        const [first, second] = await all();
+        expect(first?.target?.id).toBe(String(row.id));
+        expect(first?.changes?.name).toEqual({ before: null, after: "Pen" });
+        expect(second?.metadata).toMatchObject({ summary: true, rows: 2, reason: "inserted rows not identified" });
       } else {
         await db.insert(schema.products).values([
           { name: "Pen", price: 10 },
@@ -207,6 +220,64 @@ for (const target of testDatabases) {
         expect(found.map((e) => e.target?.id).sort()).toEqual(rows.map((r: Any) => String(r.id)).sort());
         expect(found.map((e) => e.changes?.name?.after).sort()).toEqual(["Ink", "Pen"]);
       }
+    });
+
+    it("records an upsert that conflicts on another unique column as an update", async () => {
+      const upsert = (name: string, returning = false) => {
+        const q = db.insert(schema.accounts).values({ email: "a@x.et", name });
+        const r =
+          provider === "mysql"
+            ? q.onDuplicateKeyUpdate({ set: { name } })
+            : q.onConflictDoUpdate({ target: schema.accounts.email, set: { name } });
+        return returning && provider !== "mysql" ? r.returning({ key: schema.accounts.id }) : r;
+      };
+      await upsert("Abebe");
+      await upsert("Almaz");
+      await upsert("Almaz");
+      await upsert("Sara", true);
+      const [row] = await raw.select().from(schema.accounts);
+      const found = await all();
+      expect(found.map((e) => `${e.action} ${e.target?.id}`)).toEqual([
+        `account.created ${row.id}`,
+        `account.updated ${row.id}`,
+        `account.updated ${row.id}`,
+      ]);
+      expect(found[1]?.changes).toEqual({ name: { before: "Abebe", after: "Almaz" } });
+      expect(found[2]?.changes).toEqual({ name: { before: "Almaz", after: "Sara" } });
+    });
+
+    it("records a summary when an upsert conflicts on a unique index Opentrail can't see", async () => {
+      // The same table, described the way an app that declares the unique index only in SQL would.
+      const loose: Any = accountsWithoutUnique(provider);
+      const looseDb = withAudit(raw, audit, { tables: { accounts: true } });
+      const upsert = (name: string) => {
+        const q = looseDb.insert(loose).values({ email: "b@x.et", name });
+        return provider === "mysql"
+          ? q.onDuplicateKeyUpdate({ set: { name } })
+          : q.onConflictDoUpdate({ target: loose.email, set: { name } });
+      };
+      await upsert("Abebe");
+      await upsert("Almaz");
+      const found = await all();
+      expect(found.map((e) => e.action)).toEqual(["account.created", "account.updated"]);
+      expect(found[1]?.metadata).toMatchObject({ summary: true, rows: 1, reason: "upserted rows not identified" });
+    });
+
+    it("keeps composite ids apart when a part holds a colon", async () => {
+      await db.insert(schema.lineItems).values({ invoiceId: "inv:a", lineNo: 1, qty: 1 });
+      await db.insert(schema.lineItems).values({ invoiceId: "inv\\b", lineNo: 2, qty: 1 });
+      expect((await all()).map((e) => e.target?.id)).toEqual(["inv\\:a:1", "inv\\\\b:2"]);
+    });
+
+    it("applies redact.tables rules listed under the table name", async () => {
+      const strict = makeAudit({ redact: { tables: { invoices: ["customer", { key: "amount", mode: "hash" }] } } });
+      const strictDb = withAudit(raw, strict, { tables: { invoices: true } });
+      await strictDb.insert(schema.invoices).values(newInvoice());
+      const [event] = (await strict.query({ limit: 10 })).events;
+      expect(event?.target?.type).toBe("invoice");
+      expect(event?.changes?.customer).toEqual({ before: "[REDACTED]", after: "[REDACTED]" });
+      expect(event?.changes?.amount?.after).toMatch(/^sha256:/);
+      expect(event?.changes?.number?.after).toBe("INV-001");
     });
 
     it("records an upsert as a create or an update", async () => {
@@ -290,9 +361,16 @@ for (const target of testDatabases) {
     });
 
     it("warns instead of throwing when the event write fails outside a transaction", async () => {
-      const strict = makeAudit({ actions: defineActions({ "product.created": {} }), strictActions: true });
-      const strictDb = withAudit(raw, strict, { tables: { invoices: true } });
-      await strictDb.insert(schema.invoices).values(newInvoice());
+      const down = makeAudit({
+        database: {
+          ...drizzleAdapter(raw),
+          insert: async () => {
+            throw new Error("database down");
+          },
+        },
+      });
+      const downDb = withAudit(raw, down, { tables: { invoices: true } });
+      await downDb.insert(schema.invoices).values(newInvoice());
       expect(await raw.select().from(schema.invoices)).toHaveLength(1);
       expect(warn).toHaveBeenCalled();
     });

@@ -19,8 +19,6 @@ const code = await run(argv, {
       }
     : undefined,
 });
-process.exitCode = code;
-// checkpoint and verify load the app's opentrail() instance, whose database
+// A command with --config loads the app's opentrail() instance, whose database
 // pool would keep the process running. Exit once the output is written.
-if (["checkpoint", "verify", "prune", "export", "migrate"].some((c) => argv.includes(c)))
-  process.stdout.write("", () => process.exit(code));
+process.stdout.write("", () => process.exit(code));

@@ -1,4 +1,5 @@
-import { and, asc, desc, eq, gt, gte, inArray, lt, lte, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, lt, lte, or, type SQL, sql } from "drizzle-orm";
+import { checkMaxParameters, chunks } from "../adapter";
 import {
   type AdapterOptions,
   createAdapter,
@@ -31,6 +32,9 @@ function affectedRows(result: AnyDrizzle, fallback: number): number {
 
 const TABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+/** Most bound values in one statement, by database. Cloudflare D1 allows 100: pass `maxParameters: 100` there. */
+const MAX_PARAMETERS: Record<DrizzleProvider, number> = { pg: 65535, mysql: 65535, sqlite: 999 };
+
 /**
  * Stores Opentrail events with Drizzle, in Postgres, MySQL or SQLite.
  * Create the table first with `npx opentrail generate` and a drizzle-kit migration.
@@ -45,6 +49,7 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
   if (!TABLE_NAME_PATTERN.test(tableName)) {
     throw new OpentrailError("CONFIG", `Invalid table name "${tableName}". Use letters, digits and underscores.`);
   }
+  const maxParameters = checkMaxParameters(options.maxParameters, MAX_PARAMETERS[provider]);
   // One shape for all three tables: they share column keys, only the column types differ.
   type Table = ReturnType<typeof auditTable> & Record<string, AnyDrizzle>;
   let table = auditTable(provider, tableName) as Table;
@@ -64,16 +69,34 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
   return createAdapter({
     id: "drizzle",
     tableName,
+    maxParameters,
     async insert(rows, { tx }) {
-      const insert = (tx ?? db).insert(table).values(rows);
-      if (!rows.some((r) => r.idempotencyKey !== null && r.idempotencyKey !== undefined)) {
-        await insert;
-      } else if (provider === "mysql") {
+      const keyed = rows.some((r) => r.idempotencyKey !== null && r.idempotencyKey !== undefined);
+      const build = (executor: AnyDrizzle, part: typeof rows) => {
+        const insert = executor.insert(table).values(part);
+        if (!keyed) return insert;
         // A no-op update: MySQL keeps the stored row. Only the id and the idempotency key are unique.
-        await insert.onDuplicateKeyUpdate({ set: { id: sql`${table.id}` } });
-      } else {
+        if (provider === "mysql") return insert.onDuplicateKeyUpdate({ set: { id: sql`${table.id}` } });
         // DO NOTHING doesn't abort a Postgres transaction the way a unique violation would.
-        await insert.onConflictDoNothing({ target: table.idempotencyKey });
+        return insert.onConflictDoNothing({ target: table.idempotencyKey });
+      };
+      // Each row binds one value per column: split the rows to stay under the database's limit.
+      const parts = chunks(rows, Math.max(1, Math.floor(maxParameters / Object.keys(getTableColumns(table)).length)));
+      if (tx !== undefined || parts.length === 1) {
+        for (const part of parts) await build(tx ?? db, part);
+      } else if (typeof db.batch === "function") {
+        // D1 and libSQL run a batch atomically (D1 has no transactions).
+        await db.batch(parts.map((part) => build(db, part)));
+      } else if (db.resultKind === "sync") {
+        // better-sqlite3 runs transactions synchronously.
+        db.transaction((t: AnyDrizzle) => {
+          for (const part of parts) build(t, part).run();
+        });
+      } else {
+        // More than one statement: keep them in one transaction, so the call stays all or nothing.
+        await db.transaction(async (t: AnyDrizzle) => {
+          for (const part of parts) await build(t, part);
+        });
       }
     },
     async getByIdempotencyKeys(keys, { tx }) {

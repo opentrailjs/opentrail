@@ -13,7 +13,8 @@ import { OpentrailError } from "./errors";
 import { ERASE_ACTION, ERASED, type PersonalDataConfig } from "./personal-data-config";
 import type { Logger } from "./plugin";
 import { fromBase64Url, toBase64Url } from "./propagation";
-import type { AuditEvent, Changes, OpentrailAdapter } from "./types";
+import type { LegalHold } from "./retention";
+import type { AuditEvent, Changes, NormalizedQuery, OpentrailAdapter } from "./types";
 
 /** A part of an event that belongs to one person. */
 export type PersonalPart = "actor" | "target";
@@ -27,6 +28,8 @@ const WRAP_PREFIX = "v1.";
 const IV_BYTES = 12;
 /** Key ids are the first 16 bytes of a SHA-256, base64url. */
 const KEY_ID = /^[A-Za-z0-9_-]{22}$/;
+/** Keys kept in memory at most; the least recently used goes first. */
+const MAX_CACHED_KEYS = 10_000;
 /** A whole token: prefix, key id, then the IV and ciphertext (empty once erased at write). */
 const TOKEN = /^ote1\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]*$/;
 
@@ -37,9 +40,9 @@ export interface EraseOptions {
   /** Why, for the `personal_data.erased` event. */
   reason?: string;
   /**
-   * Erase even when an active legal hold names this person as the actor or
-   * target. Without it, `erase()` throws, because a hold means the data must
-   * be kept for a legal claim.
+   * Erase even when an active legal hold names this person, or covers an
+   * event with them as the actor or target. Without it, `erase()` throws,
+   * because a hold means the data must be kept for a legal claim.
    */
   ignoreHolds?: boolean;
 }
@@ -60,7 +63,7 @@ interface Deps {
   ensureInit(): Promise<void>;
   logger: Logger;
   /** Active legal holds, when retention is on. */
-  holds?: () => Promise<{ actor?: { id: string }; target?: { type: string; id?: string }; reason: string }[]>;
+  holds?: () => Promise<LegalHold[]>;
   /** Logs the `personal_data.erased` event. */
   log(event: {
     action: typeof ERASE_ACTION;
@@ -72,7 +75,12 @@ interface Deps {
 
 type KeyAdapter = OpentrailAdapter & Required<Pick<OpentrailAdapter, "getRow" | "insertRow" | "upsertRow">>;
 
-/** A key id for a subject: a hash, so the key table doesn't hold the subject id itself. */
+/**
+ * A key id for a subject: a hash, so the key table doesn't hold the subject
+ * id in plain text. It is unsalted, so anyone who can guess an id can hash it
+ * and see whether that person has a key, or was erased: it hides ids, not
+ * who is in the table. The personal data itself stays encrypted either way.
+ */
 export async function keyIdFor(subjectId: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(`opentrail.subject.v1\n${subjectId}`));
   return toBase64Url(new Uint8Array(digest).subarray(0, 16));
@@ -110,6 +118,7 @@ export function hasEncryptedParts(event: AuditEvent): boolean {
 export function createPersonalData(deps: Deps) {
   const { config, logger } = deps;
   const now = deps.now ?? Date.now;
+  // In insertion order, oldest first: a hit moves to the end, and the first entry goes when full.
   const cache = new Map<string, { state: KeyState; expires: number }>();
   const warned = new Set<string>();
 
@@ -195,13 +204,20 @@ export function createPersonalData(deps: Deps) {
   function cached(keyId: string): KeyState | undefined {
     const hit = cache.get(keyId);
     if (!hit) return undefined;
-    if (hit.expires > now()) return hit.state;
     cache.delete(keyId);
-    return undefined;
+    if (hit.expires <= now()) return undefined;
+    cache.set(keyId, hit);
+    return hit.state;
+  }
+
+  function cacheKey(keyId: string, state: KeyState, expires: number): void {
+    cache.delete(keyId);
+    cache.set(keyId, { state, expires });
+    if (cache.size > MAX_CACHED_KEYS) cache.delete(cache.keys().next().value as string);
   }
 
   function remember(keyId: string, state: KeyState): void {
-    if (config.cacheTtl > 0) cache.set(keyId, { state, expires: now() + config.cacheTtl });
+    if (config.cacheTtl > 0) cacheKey(keyId, state, now() + config.cacheTtl);
   }
 
   /**
@@ -437,11 +453,11 @@ export function createPersonalData(deps: Deps) {
     }
     const adapter = requireAdapter();
     if (deps.holds && !opts.ignoreHolds) {
-      const hold = (await deps.holds()).find((h) => h.actor?.id === subjectId || h.target?.id === subjectId);
+      const hold = await holdOn(subjectId, await deps.holds());
       if (hold) {
         throw new OpentrailError(
           "LEGAL_HOLD",
-          `A legal hold names ${subjectId} ("${hold.reason}"), so their data must be kept. Release the hold first, or pass { ignoreHolds: true }.`,
+          `A legal hold covers ${subjectId} or their events ("${hold.reason}"), so their data must be kept. Release the hold first, or pass { ignoreHolds: true }.`,
         );
       }
     }
@@ -450,7 +466,9 @@ export function createPersonalData(deps: Deps) {
     const previous = row?.erasedAt;
     if (previous !== null && previous !== undefined) {
       const erasedAt = previous instanceof Date ? previous : new Date(previous as string);
-      cache.set(keyId, { state: { status: "erased" }, expires: Number.POSITIVE_INFINITY });
+      cacheKey(keyId, { status: "erased" }, Number.POSITIVE_INFINITY);
+      // The first call emptied the key but failed to log the erasure: log it now.
+      if (!(await eraseLogged(subjectId))) await logErase(subjectId, opts, erasedAt);
       return { subjectId, erasedAt, alreadyErased: true };
     }
     const erasedAt = new Date(now());
@@ -461,16 +479,56 @@ export function createPersonalData(deps: Deps) {
       erasedAt,
     });
     // Erased is for good, in this process at once.
-    cache.set(keyId, { state: { status: "erased" }, expires: Number.POSITIVE_INFINITY });
-    await deps.log({
+    cacheKey(keyId, { status: "erased" }, Number.POSITIVE_INFINITY);
+    await logErase(subjectId, opts);
+    return { subjectId, erasedAt, alreadyErased: false };
+  }
+
+  /** Logs `personal_data.erased`. `late` is the erasure time when logging it after a failed first try. */
+  function logErase(subjectId: string, opts: EraseOptions, late?: Date) {
+    return deps.log({
       action: ERASE_ACTION,
       target: { type: "subject", id: subjectId },
       metadata: {
         ...(opts.reason ? { reason: opts.reason } : {}),
         ...(opts.ignoreHolds ? { ignoredHolds: true } : {}),
+        ...(late ? { erasedAt: late.toISOString() } : {}),
       },
     });
-    return { subjectId, erasedAt, alreadyErased: false };
+  }
+
+  /** Whether a `personal_data.erased` event for the subject is stored. */
+  async function eraseLogged(subjectId: string): Promise<boolean> {
+    const q = { actions: [ERASE_ACTION], targetType: "subject", targetId: subjectId, limit: 1 };
+    return (await deps.adapter.query(q)).events.length > 0;
+  }
+
+  /**
+   * The first active hold that names the subject, or covers an event with
+   * them as the actor or target. Each hold becomes a query with its own
+   * filters plus the subject's id, so the database does the matching and
+   * only one event per hold and part is read. Events whose subject
+   * `personalData.subjects` takes from elsewhere, such as `onBehalfOf`, aren't found this way.
+   */
+  async function holdOn(subjectId: string, holds: LegalHold[]): Promise<LegalHold | undefined> {
+    const named = holds.find((h) => h.actor?.id === subjectId || h.target?.id === subjectId);
+    if (named) return named;
+    for (const hold of holds) {
+      const q: NormalizedQuery = { limit: 1 };
+      if (hold.organizationId !== undefined) q.organizationId = hold.organizationId;
+      if (hold.target) q.targetType = hold.target.type;
+      if (hold.from) q.from = hold.from;
+      // A hold's `to` is inclusive; a query's is not.
+      if (hold.to) q.to = new Date(hold.to.getTime() + 1);
+      // A hold on another actor or target can still cover the subject in the other part.
+      const { actor, target } = hold;
+      const asActor = target?.id ? { ...q, targetId: target.id } : q;
+      if (!actor && (await deps.adapter.query({ ...asActor, actorId: subjectId })).events.length > 0) return hold;
+      const asTarget = actor ? { ...q, actorId: actor.id } : q;
+      if (!target?.id && (await deps.adapter.query({ ...asTarget, targetId: subjectId })).events.length > 0)
+        return hold;
+    }
+    return undefined;
   }
 
   /** Whether a person was erased, and when. */

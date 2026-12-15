@@ -90,6 +90,8 @@ test("the audit log searches, filters and opens one event", async ({ browser }) 
   await page.getByRole("button", { name: "Save" }).click();
   await expect(page.getByText("Saved")).toBeVisible();
   await page.getByRole("link", { name: "All invoices" }).click();
+  // The invoice page has its own Customer and Amount fields, so wait to leave it.
+  await expect(page).toHaveURL(/\/invoices$/);
   await createInvoice(page, "Abay Bank", 50);
 
   await page.getByRole("link", { name: "Audit log" }).click();

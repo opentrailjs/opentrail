@@ -40,19 +40,22 @@ Commands:
 
 Options:
   --adapter <name>     generate: drizzle, prisma or kysely. Default: drizzle
-  --provider <name>    generate, guard: pg, mysql or sqlite (also for Turso and
-                       Cloudflare D1), and mssql for generate --adapter kysely
-  --table <name>       Event table name. Default: audit_event
+  --provider <name>    generate, guard: pg (or postgresql), mysql or sqlite (also
+                       for Turso and Cloudflare D1), and mssql for generate
+                       --adapter kysely
+  --table <name>       Event table name. Default: the adapter's in --config,
+                       else audit_event
   --model <name>       Prisma model name. Default: from the table name (AuditEvent)
-  --config <path>      The file that exports your opentrail() instance. For
-                       generate and guard it adds the columns and tables your
-                       plugins and checkpoints need; checkpoint and verify run on it.
-  --output <path>      File to write, or "-" for the terminal. Default:
+  --config <path>      The file that exports your opentrail() instance. Needed by
+                       migrate, checkpoint, verify, prune, export, health and
+                       erase. For generate and guard it adds the columns and
+                       tables your plugins, checkpoints and retention need.
+  -o, --output <path>  File to write, or "-" for the terminal. Default:
                        ./audit-schema.ts (Drizzle), ./audit-model.prisma (Prisma),
                        ./audit-schema.sql (Kysely), ./audit-guard.sql (guard),
                        ./audit-export.csv (export). For migrate, writes the SQL
                        there instead of running it.
-  -y, --yes            migrate, erase: go ahead without asking
+  -y, --yes            migrate, prune, erase: go ahead without asking
   --format <name>      export: csv or ndjson. Default: csv
   --organization <id>  export: only this organization's events
   --from <date>        export: events at or after this ISO date
@@ -119,7 +122,8 @@ type Values = ReturnType<typeof parse>["values"];
 function readProvider(values: Values, io: Io): "pg" | "mysql" | "sqlite" | undefined;
 function readProvider(values: Values, io: Io, mssql: true): "pg" | "mysql" | "sqlite" | "mssql" | undefined;
 function readProvider(values: Values, io: Io, mssql = false): "pg" | "mysql" | "sqlite" | "mssql" | undefined {
-  const provider = values.provider;
+  // Prisma's schema says "postgresql", so take that spelling too.
+  const provider = values.provider === "postgresql" || values.provider === "postgres" ? "pg" : values.provider;
   if (mssql && provider === "mssql") return provider;
   if (provider !== "pg" && provider !== "mysql" && provider !== "sqlite") {
     io.err(
@@ -130,6 +134,18 @@ function readProvider(values: Values, io: Io, mssql = false): "pg" | "mysql" | "
     return undefined;
   }
   return provider;
+}
+
+/**
+ * The event table: --table, or the one the adapter in --config uses, so the
+ * schema and the guard match the table the app writes to.
+ */
+function eventTable(values: Values, configured: string | undefined, io: Io): string | undefined {
+  if (values.table !== undefined && configured !== undefined && values.table !== configured) {
+    io.err(`--table is "${values.table}", but the adapter in --config uses "${configured}". Leave out --table.\n`);
+    return undefined;
+  }
+  return values.table ?? configured ?? "audit_event";
 }
 
 const errorText = (error: unknown) => `${(error as Error).message.replace(/^\[opentrail\] /, "")}\n`;
@@ -164,17 +180,21 @@ async function generate(values: Values, io: Io): Promise<number> {
   const provider = adapter === "kysely" ? readProvider(values, io, true) : readProvider(values, io);
   if (!provider) return 1;
   let schema: OpentrailSchema | undefined;
+  let configured: string | undefined;
   if (values.config !== undefined) {
     try {
-      schema = opentrailSchema((await loadInstance(resolve(io.cwd, values.config))).options);
+      const options = (await loadInstance(resolve(io.cwd, values.config))).options;
+      schema = opentrailSchema(options);
+      configured = options.database?.tableName;
     } catch (error) {
       io.err(errorText(error));
       return 1;
     }
   }
+  const tableName = eventTable(values, configured, io);
+  if (!tableName) return 1;
   let source: string;
   try {
-    const tableName = values.table ?? "audit_event";
     source =
       adapter === "kysely"
         ? generateKyselySchema({ provider, tableName, schema })
@@ -275,11 +295,13 @@ async function guard(values: Values, io: Io): Promise<number> {
       return 1;
     }
   }
+  const tableName = eventTable(values, options?.database?.tableName, io);
+  if (!tableName) return 1;
   let source: string;
   try {
     source = appendOnlyGuard({
       provider,
-      tableName: values.table ?? "audit_event",
+      tableName,
       schema: options ? opentrailSchema(options) : undefined,
       checkpointTable: options?.checkpoints ? (options.checkpoints.tableName ?? DEFAULT_CHECKPOINT_TABLE) : undefined,
       retentionTable:
@@ -394,6 +416,14 @@ async function verify(values: Values, io: Io): Promise<number> {
 async function prune(values: Values, io: Io): Promise<number> {
   const audit = await requireInstance(values, io, "prune", "retention");
   if (!audit) return 1;
+  // Asks in a terminal; a cron job has none, so it runs as before.
+  if (!values.yes && io.confirm) {
+    const keep = audit.options.retention?.keep;
+    if (
+      !(await io.confirm(`Delete events older than ${String(keep)}, except those on legal hold? This can't be undone.`))
+    )
+      return 1;
+  }
   try {
     let removed = 0;
     let held = 0;
@@ -577,7 +607,7 @@ async function loadInstance(file: string): Promise<Opentrail> {
     mod = (await import(pathToFileURL(file).href)) as Record<string, unknown>;
   } catch (error) {
     const hint = /\.[cm]?tsx?$/.test(file)
-      ? "\nFor a TypeScript file, try: npx tsx node_modules/.bin/opentrail <command> ..."
+      ? "\nFor a TypeScript file, try: npx tsx node_modules/opentrail/dist/cli.mjs <command> ..."
       : "";
     throw new Error(`Couldn't load ${file}: ${(error as Error).message}${hint}`);
   }

@@ -13,6 +13,7 @@ export type {
   SinkReport,
   StartDeliveryOptions,
 } from "./delivery";
+export { isRejected, type RejectedError, rejected } from "./delivery-errors";
 export type { DeliveryHealth, DeliveryHealthOptions, SinkHealth, SinkHealthStatus } from "./delivery-health";
 export { parseDuration } from "./duration";
 export { OpentrailError, type OpentrailErrorCode } from "./errors";
@@ -69,7 +70,7 @@ export {
   parseTraceparent,
 } from "./propagation";
 export { createRedactor, DEFAULT_REDACT_KEYS, REDACTED, type RedactKey, type RedactOptions } from "./redact";
-export { headersContext, requestContext, truncateIp } from "./request";
+export { type ClientIp, headersContext, type RequestContextOptions, requestContext, truncateIp } from "./request";
 export type { Holds, LegalHold, LegalHoldInput, PruneReport } from "./retention";
 export {
   DEFAULT_HOLD_TABLE,

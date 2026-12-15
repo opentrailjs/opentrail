@@ -1,3 +1,4 @@
+import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import { CONTEXT_HEADER } from "../propagation";
@@ -28,9 +29,9 @@ export interface RabbitSourceOptions<M extends RabbitMessageLike = RabbitMessage
   source?: string | ((message: M) => string);
   /**
    * The channel the consumer is on. When given, a message is acked once the
-   * handler finishes and nacked if it throws, and the error is logged rather
-   * than left as an unhandled rejection. Without it, settling the message is
-   * up to you and errors are passed on.
+   * handler finishes and nacked if it throws. Without it, settling the
+   * message is up to you. Either way a handler's error is logged, not left as
+   * an unhandled rejection (amqplib doesn't wait for the callback).
    */
   channel?: RabbitAckChannel<M>;
   /**
@@ -77,7 +78,11 @@ export function rabbitSource<M extends RabbitMessageLike>(
       typeof options.source === "function" ? options.source(message) : (options.source ?? defaultSource(message));
     const { channel } = options;
     if (!channel) {
-      await audit.withHeaders(message.properties.headers, () => handler(message), { source });
+      try {
+        await audit.withHeaders(message.properties.headers, () => handler(message), { source });
+      } catch (error) {
+        warn(audit, `[opentrail] A RabbitMQ message failed in ${source}.`, error);
+      }
       return;
     }
     let failure: { error: unknown } | undefined;
@@ -174,24 +179,42 @@ export function rabbitPublisher<C extends Uint8Array>(
 /** The header on each sink message that holds the event id, for consumers that skip repeats. */
 export const EVENT_ID_HEADER = "opentrail-event-id";
 
+/** A message the broker sent back because no queue took it, as amqplib emits it. */
+export interface RabbitReturnedMessageLike {
+  fields: { routingKey: string; replyText?: string };
+  properties: { messageId?: unknown };
+}
+
 /** The parts of an amqplib confirm channel the sink uses. */
 export interface RabbitConfirmChannelLike {
   publish(exchange: string, routingKey: string, content: Uint8Array, options?: RabbitPublishOptions): boolean;
   /** Resolves once the broker has taken every message published so far, and rejects if it refused one. */
   waitForConfirms(): Promise<unknown>;
+  /** amqplib emits `return` for a `mandatory` message that no queue took. Needed with `mandatory`. */
+  on?(event: "return", listener: (message: RabbitReturnedMessageLike) => void): unknown;
+  off?(event: "return", listener: (message: RabbitReturnedMessageLike) => void): unknown;
 }
 
 export interface RabbitSinkOptions {
   /**
    * A confirm channel, from `connection.createConfirmChannel()`, so a batch
    * counts as sent only once the broker has taken it. Opentrail doesn't open
-   * or close it.
+   * or close it. Pass a function to get the channel for each batch, so a new
+   * one can take over after the connection drops.
    */
-  channel: RabbitConfirmChannelLike;
+  channel: RabbitConfirmChannelLike | (() => RabbitConfirmChannelLike | Promise<RabbitConfirmChannelLike>);
   /** The exchange to publish to. `""` is the default exchange, where the routing key is the queue name. */
   exchange: string;
   /** The routing key. Default the action, such as `invoice.updated`, which suits a topic exchange. */
   routingKey?: string | ((event: AuditEvent) => string);
+  /**
+   * Publishes each message as `mandatory`, so a message no queue takes comes
+   * back and the batch is sent again later instead of being dropped. Default
+   * `true` on the default exchange (`""`), where it means the queue is
+   * missing, and `false` on other exchanges, where queues bind only the
+   * routing keys they want.
+   */
+  mandatory?: boolean;
   /** The sink's id, which names its delivery mark. Default `"rabbitmq"`. Give each RabbitMQ sink its own id. */
   id?: string;
   /**
@@ -203,6 +226,8 @@ export interface RabbitSinkOptions {
   batchSize?: number;
   /** Where to start the first time: every stored event, or only new ones. Default `"beginning"`. */
   startFrom?: "beginning" | "now";
+  /** Gives up waiting for the broker to confirm a batch after this long and sends it again later. Default `"30s"`. */
+  timeout?: Duration;
   /** Waits between tries after a failure. Default 1s, doubling up to 5m. */
   retry?: { base?: Duration; max?: Duration };
 }
@@ -218,8 +243,9 @@ function bytes(text: string): Uint8Array {
  * Sends events to a RabbitMQ exchange after they commit, one persistent
  * message per event, with the event as JSON in the body and its id as the
  * message id and in the `opentrail-event-id` header. A batch counts as sent
- * once the broker confirms it. Messages can arrive more than once, so
- * consumers should skip ids they have seen.
+ * once the broker confirms it, and, with `mandatory`, only if a queue took
+ * every message. Messages can arrive more than once, so consumers should
+ * skip ids they have seen.
  *
  * ```ts
  * const channel = await connection.createConfirmChannel();
@@ -229,19 +255,50 @@ function bytes(text: string): Uint8Array {
  * ```
  */
 export function rabbitSink(options: RabbitSinkOptions): OpentrailPlugin {
-  const { channel, format } = options;
-  if (!channel || typeof channel.publish !== "function") {
-    throw new OpentrailError("CONFIG", "rabbitSink() needs a channel with a publish() method.");
-  }
-  if (typeof channel.waitForConfirms !== "function") {
-    throw new OpentrailError(
-      "CONFIG",
-      "rabbitSink() needs a confirm channel, so it knows the broker took each batch: connection.createConfirmChannel().",
-    );
-  }
+  const { format } = options;
   if (typeof options.exchange !== "string") throw new OpentrailError("CONFIG", "rabbitSink() needs an exchange.");
+  const mandatory = options.mandatory ?? options.exchange === "";
+  const timeout = parseDuration(options.timeout ?? "30s", "timeout");
   const routingKey = options.routingKey ?? ((event: AuditEvent) => event.action);
   const contentType = format?.contentType ?? "application/json";
+
+  function check(channel: RabbitConfirmChannelLike | undefined): RabbitConfirmChannelLike {
+    if (!channel || typeof channel.publish !== "function") {
+      throw new OpentrailError("CONFIG", "rabbitSink() needs a channel with a publish() method.");
+    }
+    if (typeof channel.waitForConfirms !== "function") {
+      throw new OpentrailError(
+        "CONFIG",
+        "rabbitSink() needs a confirm channel, so it knows the broker took each batch: connection.createConfirmChannel().",
+      );
+    }
+    if (mandatory && (typeof channel.on !== "function" || typeof channel.off !== "function")) {
+      throw new OpentrailError("CONFIG", "rabbitSink() with `mandatory` needs a channel that emits `return`.");
+    }
+    return channel;
+  }
+  const given = options.channel;
+  if (typeof given !== "function") check(given);
+
+  /** Waits for the broker's confirms, for at most `timeout`. */
+  async function confirmed(channel: RabbitConfirmChannelLike): Promise<void> {
+    const confirms = Promise.resolve(channel.waitForConfirms());
+    // After a timeout nobody awaits it, so its later failure must not go unhandled.
+    confirms.catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`RabbitMQ didn't confirm the batch within ${timeout}ms. It will be sent again.`)),
+        timeout,
+      );
+    });
+    try {
+      await Promise.race([confirms, late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   return {
     id: options.id ?? "rabbitmq",
     sink: {
@@ -249,19 +306,39 @@ export function rabbitSink(options: RabbitSinkOptions): OpentrailPlugin {
       startFrom: options.startFrom,
       retry: options.retry,
       async send(events) {
-        for (const event of events) {
-          const key = typeof routingKey === "function" ? routingKey(event) : routingKey;
-          // A false return only asks to slow down; the confirms below say whether the broker took it.
-          channel.publish(options.exchange, key, bytes(JSON.stringify(format ? format.format(event) : event)), {
-            persistent: true,
-            messageId: event.id,
-            contentType,
-            timestamp: Math.floor(event.occurredAt.getTime() / 1000),
-            type: event.action,
-            headers: { [EVENT_ID_HEADER]: event.id },
-          });
+        const channel = typeof given === "function" ? check(await given()) : given;
+        // Messages of this batch that no queue took, by routing key.
+        const ids = new Set(events.map((event) => event.id));
+        const unroutable: string[] = [];
+        const onReturn = (message: RabbitReturnedMessageLike) => {
+          if (ids.has(message.properties.messageId as string)) unroutable.push(message.fields.routingKey);
+        };
+        if (mandatory) channel.on?.("return", onReturn);
+        try {
+          for (const event of events) {
+            const key = typeof routingKey === "function" ? routingKey(event) : routingKey;
+            // A false return only asks to slow down; the confirms below say whether the broker took it.
+            channel.publish(options.exchange, key, bytes(JSON.stringify(format ? format.format(event) : event)), {
+              persistent: true,
+              mandatory,
+              messageId: event.id,
+              contentType,
+              timestamp: Math.floor(event.occurredAt.getTime() / 1000),
+              type: event.action,
+              headers: { [EVENT_ID_HEADER]: event.id },
+            });
+          }
+          // The broker sends a message back before it confirms it, so every return has arrived by now.
+          await confirmed(channel);
+        } finally {
+          if (mandatory) channel.off?.("return", onReturn);
         }
-        await channel.waitForConfirms();
+        if (unroutable.length > 0) {
+          const keys = [...new Set(unroutable)].join(", ");
+          throw new Error(
+            `RabbitMQ had no queue for ${unroutable.length} message(s) (routing key ${keys} on exchange "${options.exchange}"). Bind a queue; the batch will be sent again.`,
+          );
+        }
       },
     },
   };

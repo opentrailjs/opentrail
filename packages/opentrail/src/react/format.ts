@@ -139,6 +139,18 @@ const builtIn: Record<string, Builder> = {
       ? [actor, text(" reset their password")]
       : [actor, text(" reset the password of "), ...target],
   "user.email_verified": (_e, actor) => [actor, text(" verified their email")],
+  "user.email_changed": (e, actor, target) =>
+    isSelf(e) || !e.target ? [actor, text(" changed their email")] : [actor, text(" changed the email of "), ...target],
+  "user.two_factor_enabled": (e, actor, target) =>
+    isSelf(e) || !e.target
+      ? [actor, text(" turned on two-factor sign-in")]
+      : [actor, text(" turned on two-factor sign-in for "), ...target],
+  "user.two_factor_disabled": (e, actor, target) =>
+    isSelf(e) || !e.target
+      ? [actor, text(" turned off two-factor sign-in")]
+      : [actor, text(" turned off two-factor sign-in for "), ...target],
+  "user.impersonation_started": (_e, actor, target) => [actor, text(" started impersonating "), ...target],
+  "user.impersonation_stopped": (_e, actor, target) => [actor, text(" stopped impersonating "), ...target],
   "organization.member_added": (e, actor, target) =>
     isSelf(e)
       ? [actor, text(" joined the organization")]

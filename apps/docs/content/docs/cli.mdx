@@ -4,7 +4,7 @@ description: Write or create the audit table, write the append-only guard, make 
 icon: Terminal
 ---
 
-The `opentrail` package comes with a CLI.
+The `opentrail` package comes with a CLI. Run it from your project, where `opentrail` is installed.
 
 <Run command="opentrail generate --adapter drizzle --provider pg" />
 
@@ -17,11 +17,11 @@ For [Kysely](/docs/kysely) (`--adapter kysely`) it writes the SQL that creates t
 | Flag             | Default                                       | Meaning                              |
 | ---------------- | --------------------------------------------- | ------------------------------------ |
 | `--adapter`      | `drizzle`                                     | `drizzle`, `prisma` or `kysely`      |
-| `--provider`     |                                               | `pg`, `mysql` or `sqlite`, and `mssql` with Kysely. Required |
-| `--table`        | `audit_event`                                 | Table name                           |
+| `--provider`     |                                               | `pg` (`postgresql` works too), `mysql` or `sqlite`, and `mssql` with Kysely. Required |
+| `--table`        | the adapter's table in `--config`, else `audit_event` | Table name. With `--config`, it must match the adapter's `tableName` |
 | `--model`        | from the table name                           | Prisma model name                    |
 | `--config`       |                                               | File that exports your `audit`, for plugin columns and tables |
-| `--output`, `-o` | `./audit-schema.ts`, `./audit-model.prisma` or `./audit-schema.sql` | File to write, or `-` for stdout     |
+| `-o`, `--output` | `./audit-schema.ts`, `./audit-model.prisma` or `./audit-schema.sql` | File to write, or `-` for the terminal |
 | `--force`        |                                               | Overwrite an existing file           |
 
 ## Plugin columns and tables
@@ -33,7 +33,7 @@ Some plugins need columns or tables of their own, such as the `audit_delivery` t
 Node loads JavaScript files, and from Node 22.18 TypeScript files whose own imports name their files in full. For other TypeScript projects, run the CLI through [tsx](https://tsx.is):
 
 ```sh
-npx tsx node_modules/.bin/opentrail generate --provider pg --config lib/audit.ts
+npx tsx node_modules/opentrail/dist/cli.mjs generate --provider pg --config lib/audit.ts
 ```
 
 Run the command again after adding a plugin, then create a migration.
@@ -42,13 +42,15 @@ Run the command again after adding a plugin, then create a migration.
 
 | Command                | What it does                                                             |
 | ---------------------- | ------------------------------------------------------------------------ |
-| `opentrail migrate`    | Kysely only: creates the audit tables, or adds the tables and columns new plugins need. Shows the SQL and asks first. Takes `--yes` to skip the question and `--output` to write the SQL instead. Needs `--config` |
-| `opentrail guard`      | Writes `./audit-guard.sql`, triggers that make the audit tables append-only. Takes `--provider`, `--table`, `--config`, `--output` and `--force` |
-| `opentrail checkpoint` | Makes checkpoints over the events written since the last one. Needs `--config` |
-| `opentrail verify`     | Checks every checkpoint and the events they cover. Exits with 1 when something doesn't match. Needs `--config` |
-| `opentrail prune`      | Removes events older than `retention.keep`, except those on legal hold, until none are left. Needs `--config` |
-| `opentrail export`     | Writes events to `./audit-export.csv`. Takes `--format csv` or `ndjson`, `--organization`, `--from`, `--to`, `--output` and `--force`. Needs `--config` |
-| `opentrail health`     | Shows each sink's delivery lag, waiting events and failed tries, and exits with 1 when one is failing or behind. Takes `--behind-after` and `--json`. Needs `--config` |
-| `opentrail erase <id>` | Erases one person's details by deleting their key. Asks first. Takes `--reason`, `--ignore-holds` and `--yes`. Needs `--config` with `personalData` |
+| `opentrail migrate`    | Kysely only: creates the audit tables, or adds the tables and columns new plugins need. Shows the SQL and asks first. Takes `-y, --yes` to skip the question and `-o, --output` to write the SQL instead |
+| `opentrail guard`      | Writes `./audit-guard.sql`, triggers that make the audit tables append-only. Takes `--provider`, `--table`, `--config`, `-o, --output` and `--force` |
+| `opentrail checkpoint` | Makes checkpoints over the events written since the last one |
+| `opentrail verify`     | Checks every checkpoint and the events they cover. Exits with 1 when something doesn't match |
+| `opentrail prune`      | Removes events older than `retention.keep`, except those on legal hold, until none are left. In a terminal it asks first; `-y, --yes` skips the question |
+| `opentrail export`     | Writes events to `./audit-export.csv`. Takes `--format csv` or `ndjson`, `--organization`, `--from`, `--to`, `-o, --output` and `--force` |
+| `opentrail health`     | Shows each sink's delivery lag, waiting events and failed tries, and exits with 1 when one is failing or behind. Takes `--behind-after` and `--json` |
+| `opentrail erase <id>` | Erases one person's details by deleting their key. Asks first. Takes `--reason`, `--ignore-holds` and `-y, --yes`. Needs `personalData` in the config |
+
+`migrate`, `checkpoint`, `verify`, `prune`, `export`, `health` and `erase` need `--config`, the file that exports your `opentrail()` instance. Without a terminal to ask in, `migrate` and `erase` need `--yes`.
 
 `migrate` is explained on [Kysely](/docs/kysely). `guard`, `checkpoint` and `verify` are explained on [Tamper-proof log](/docs/tamper-proof), `prune` and `export` on [Retention and legal hold](/docs/retention), `health` on [Delivery](/docs/delivery#delivery-health), and `erase` on [Personal data and erasure](/docs/personal-data). With `retention` in the config, `guard` lets old events be deleted.

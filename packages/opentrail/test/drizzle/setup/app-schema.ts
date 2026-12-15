@@ -7,6 +7,8 @@ import type { DrizzleProvider } from "../../../src/drizzle/schema";
 let n = 0;
 /** A predictable id generator, like cuid or nanoid in an app. */
 export const nextId = () => `inv_${String(++n).padStart(4, "0")}`;
+/** A random id, like crypto.randomUUID() in an app: a repeated insert gets a new one. */
+export const nextAccountId = () => `acc_${crypto.randomUUID()}`;
 
 /** The app tables the capture tests write to, for each database. */
 export function appSchema(provider: DrizzleProvider) {
@@ -37,6 +39,11 @@ export function appSchema(provider: DrizzleProvider) {
         (t) => [pg.primaryKey({ columns: [t.invoiceId, t.lineNo] })],
       ),
       notes: pg.pgTable("notes", { id: pg.serial("id").primaryKey(), body: pg.text("body").notNull() }),
+      accounts: pg.pgTable("accounts", {
+        id: pg.text("id").primaryKey().$defaultFn(nextAccountId),
+        email: pg.text("email").notNull().unique(),
+        name: pg.text("name"),
+      }),
     };
   }
   if (provider === "mysql") {
@@ -66,6 +73,11 @@ export function appSchema(provider: DrizzleProvider) {
         (t) => [my.primaryKey({ columns: [t.invoiceId, t.lineNo] })],
       ),
       notes: my.mysqlTable("notes", { id: my.serial("id").primaryKey(), body: my.text("body").notNull() }),
+      accounts: my.mysqlTable("accounts", {
+        id: my.varchar("id", { length: 64 }).primaryKey().$defaultFn(nextAccountId),
+        email: my.varchar("email", { length: 255 }).notNull().unique(),
+        name: my.varchar("name", { length: 255 }),
+      }),
     };
   }
   return {
@@ -97,5 +109,33 @@ export function appSchema(provider: DrizzleProvider) {
       (t) => [lite.primaryKey({ columns: [t.invoiceId, t.lineNo] })],
     ),
     notes: lite.sqliteTable("notes", { id: lite.integer("id").primaryKey(), body: lite.text("body").notNull() }),
+    accounts: lite.sqliteTable("accounts", {
+      id: lite.text("id").primaryKey().$defaultFn(nextAccountId),
+      email: lite.text("email").notNull().unique(),
+      name: lite.text("name"),
+    }),
   };
+}
+
+/** The accounts table without its unique email, as Drizzle would see it if the index were made in SQL only. */
+export function accountsWithoutUnique(provider: DrizzleProvider) {
+  if (provider === "pg") {
+    return pg.pgTable("accounts", {
+      id: pg.text("id").primaryKey().$defaultFn(nextAccountId),
+      email: pg.text("email").notNull(),
+      name: pg.text("name"),
+    });
+  }
+  if (provider === "mysql") {
+    return my.mysqlTable("accounts", {
+      id: my.varchar("id", { length: 64 }).primaryKey().$defaultFn(nextAccountId),
+      email: my.varchar("email", { length: 255 }).notNull(),
+      name: my.varchar("name", { length: 255 }),
+    });
+  }
+  return lite.sqliteTable("accounts", {
+    id: lite.text("id").primaryKey().$defaultFn(nextAccountId),
+    email: lite.text("email").notNull(),
+    name: lite.text("name"),
+  });
 }

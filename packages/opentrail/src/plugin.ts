@@ -19,7 +19,8 @@ export interface Logger {
  * Sends stored events somewhere else: a webhook, Kafka, a security tool.
  * `send` is never called from `log()`. `audit.deliver()` reads events from
  * the table after they commit and calls it with batches, oldest first.
- * Throw to have the batch sent again later.
+ * Throw to have the batch sent again later, or throw `rejected(message)`
+ * when the receiver refused it for good (see `onRejected`).
  */
 export interface OpentrailSink {
   /**
@@ -34,8 +35,19 @@ export interface OpentrailSink {
    * events from about now on. Default `"beginning"`.
    */
   startFrom?: "beginning" | "now";
-  /** Waits between tries after a failure: doubles from `base` up to `max`. Default 1s and 5m. */
+  /**
+   * Waits between tries after a failure: doubles from `base` up to `max`.
+   * Default 1s and 5m. An error with a `retryAfter` (ms), for example from a
+   * Retry-After header, waits at least that long.
+   */
   retry?: { base?: Duration; max?: Duration };
+  /**
+   * What to do with an event the receiver refused for good (`send` threw an
+   * error made with `rejected()`). Delivery first sends the batch one event at
+   * a time to find it. `"stop"` keeps trying that event, and the sink waits
+   * on it; `"skip"` logs a warning and goes past it. Default `"stop"`.
+   */
+  onRejected?: "stop" | "skip";
 }
 
 /**

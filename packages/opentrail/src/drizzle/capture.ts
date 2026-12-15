@@ -16,6 +16,7 @@ import { getTableConfig as mysqlTableConfig } from "drizzle-orm/mysql-core";
 import { getTableConfig as pgTableConfig } from "drizzle-orm/pg-core";
 import { getTableConfig as sqliteTableConfig } from "drizzle-orm/sqlite-core";
 import { type Changes, type LogInput, type Opentrail, OpentrailError } from "../index";
+import { tableNameRedactor } from "../redact-table";
 import { type AnyDrizzle, detectProvider } from "./dialect";
 import type { DrizzleProvider } from "./schema";
 
@@ -52,6 +53,10 @@ interface TableInfo {
   label: CaptureTableOptions["name"];
   /** Primary key columns with their key in the table object. */
   pk: { key: string; column: Column }[];
+  /** Other unique column sets, which an upsert can conflict on. */
+  unique: { key: string; column: Column }[][];
+  /** `redact.tables` rules listed under the table name, when the target type differs from it. */
+  redact: ((changes: Changes) => Promise<Changes>) | undefined;
   /** A single auto-increment primary key (MySQL) or integer primary key (SQLite). */
   autoId: boolean;
 }
@@ -129,6 +134,20 @@ function describeTable(shared: Shared, table: Table): TableInfo | null {
   if (pk.length === 0 || pk.length !== pkNames.length) {
     throw new OpentrailError("CONFIG", `Table "${name}" has no primary key, so Opentrail can't tell its rows apart.`);
   }
+  // Unique columns, unique indexes and unique constraints, by column name. Expression indexes are left out.
+  const config = tableConfig(shared.provider, table) as AnyDrizzle;
+  const uniqueNames: string[][] = [
+    ...Object.values(columns)
+      .filter((c) => c.isUnique && !c.primary)
+      .map((c) => [c.name]),
+    ...(config.indexes ?? [])
+      .filter((i: AnyDrizzle) => i.config?.unique)
+      .map((i: AnyDrizzle) => i.config.columns.map((c: AnyDrizzle) => (is(c, SQL) ? "" : String(c.name)))),
+    ...(config.uniqueConstraints ?? []).map((u: AnyDrizzle) => u.columns.map((c: Column) => c.name)),
+  ];
+  const unique = uniqueNames
+    .map((names) => names.map((n) => byName.get(n)))
+    .filter((set): set is { key: string; column: Column }[] => set.every((c) => c !== undefined));
   const only = pk.length === 1 ? (pk[0]?.column as AnyDrizzle) : undefined;
   const autoId =
     only !== undefined &&
@@ -141,7 +160,9 @@ function describeTable(shared: Shared, table: Table): TableInfo | null {
     ignore: new Set(o.ignore ?? []),
     label: o.name,
     pk,
+    unique,
     autoId,
+    redact: tableNameRedactor(shared.audit.options.redact, name, target),
   };
   shared.tables.set(name, info);
   return info;
@@ -196,8 +217,10 @@ function pkValues(info: TableInfo, row: Row): unknown[] {
   return info.pk.map((p) => row[p.key]);
 }
 
+/** The target id: the key itself, or a composite key's parts joined by `:`, with `:` and `\\` escaped by `\\`. */
 function pkString(values: unknown[]): string {
-  return values.map((v) => String(normalize(v))).join(":");
+  const parts = values.map((v) => String(normalize(v)));
+  return parts.length === 1 ? (parts[0] as string) : parts.map((p) => p.replace(/[\\:]/g, "\\$&")).join(":");
 }
 
 // ---------- reading rows ----------
@@ -260,8 +283,16 @@ function summaryEvent(
   return { action: `${info.target}.${verb}`, metadata };
 }
 
-async function writeEvents(shared: Shared, scope: Scope, events: LogInput<AnyDrizzle, string>[]): Promise<void> {
+async function writeEvents(
+  shared: Shared,
+  scope: Scope,
+  info: TableInfo,
+  events: LogInput<AnyDrizzle, string>[],
+): Promise<void> {
   if (events.length === 0) return;
+  if (info.redact) {
+    for (const event of events) if (event.changes) event.changes = await info.redact(event.changes);
+  }
   await shared.audit.logMany(events, scope.inTx ? { tx: scope.raw } : undefined);
 }
 
@@ -306,7 +337,7 @@ async function captureChange(
   const where: SQL | undefined = cfg.where;
   if ((cfg.withList?.length ?? 0) > 0 || cfg.from || (cfg.joins?.length ?? 0) > 0) {
     const result = await run();
-    await writeEvents(shared, scope, [
+    await writeEvents(shared, scope, info, [
       summaryEvent(info, verb, affectedRows(result), filterText(builder, where), "uses a join or a WITH clause"),
     ]);
     return result;
@@ -315,7 +346,7 @@ async function captureChange(
   const before = await selectRows(shared, scope, info, where, { limit, orderBy: cfg.orderBy, lock: true });
   if (before.length > shared.maxRows) {
     const result = await run();
-    await writeEvents(shared, scope, [
+    await writeEvents(shared, scope, info, [
       summaryEvent(info, verb, affectedRows(result), filterText(builder, where), `more than ${shared.maxRows} rows`),
     ]);
     return result;
@@ -358,7 +389,7 @@ async function captureChange(
       );
     }
   }
-  await writeEvents(shared, scope, events);
+  await writeEvents(shared, scope, info, events);
   return result;
 }
 
@@ -372,17 +403,23 @@ function paramValue(value: unknown): { known: boolean; value?: unknown } {
   return { known: false };
 }
 
-/** Reads primary keys from the rows a `returning()` gave back, wherever the caller put them. */
-function keysFromReturning(info: TableInfo, cfg: AnyDrizzle, result: unknown): unknown[][] | undefined {
-  if (!Array.isArray(result) || !Array.isArray(cfg.returning)) return undefined;
+/** Where a `returning()` puts each primary key column, when it returns all of them. */
+function returningPaths(info: TableInfo, cfg: AnyDrizzle): string[][] | undefined {
+  if (!Array.isArray(cfg.returning)) return undefined;
   const paths = info.pk.map((p) => {
     const found = (cfg.returning as { path: string[]; field: unknown }[]).find((f) => f.field === p.column);
     return found?.path;
   });
-  if (paths.some((p) => p === undefined)) return undefined;
+  return paths.every((p) => p !== undefined) ? paths : undefined;
+}
+
+/** Reads primary keys from the rows a `returning()` gave back, wherever the caller put them. */
+function keysFromReturning(info: TableInfo, cfg: AnyDrizzle, result: unknown): unknown[][] | undefined {
+  const paths = returningPaths(info, cfg);
+  if (!Array.isArray(result) || !paths) return undefined;
   const keys: unknown[][] = [];
   for (const row of result) {
-    const key = (paths as string[][]).map((path) => path.reduce<AnyDrizzle>((o, k) => o?.[k], row));
+    const key = paths.map((path) => path.reduce<AnyDrizzle>((o, k) => o?.[k], row));
     if (key.some((v) => v === undefined || v === null)) return undefined;
     keys.push(key);
   }
@@ -394,9 +431,10 @@ function keysFromAutoId(shared: Shared, count: number, result: AnyDrizzle): unkn
   const header = Array.isArray(result) ? result[0] : result;
   if (!header || typeof header !== "object") return undefined;
   if (shared.provider === "mysql") {
+    // insertId is the first row's id; the next ones depend on auto_increment_increment, so trust it for one row only.
     const first = Number(header.insertId);
-    if (!Number.isSafeInteger(first) || first <= 0) return undefined;
-    return Array.from({ length: count }, (_, i) => [first + i]);
+    if (count !== 1 || !Number.isSafeInteger(first) || first <= 0) return undefined;
+    return [[first]];
   }
   if (shared.provider === "sqlite") {
     const last = Number(header.lastInsertRowid);
@@ -419,7 +457,9 @@ async function captureInsert(
   const values: Record<string, unknown>[] | undefined = Array.isArray(cfg.values) ? cfg.values : undefined;
   const summary = async (reason: string, count?: number) => {
     const result = await run();
-    await writeEvents(shared, scope, [summaryEvent(info, "created", count ?? affectedRows(result), undefined, reason)]);
+    await writeEvents(shared, scope, info, [
+      summaryEvent(info, "created", count ?? affectedRows(result), undefined, reason),
+    ]);
     return result;
   };
   if (!values || cfg.select || (cfg.withList?.length ?? 0) > 0) return summary("insert from a select or a WITH clause");
@@ -446,26 +486,50 @@ async function captureInsert(
         : Boolean(cfg.onConflict);
 
   if (upsert) {
-    if (!keys) return summary("upsert without the primary key in its values");
-    const before = await rowsByPk(shared, scope, info, keys, true);
+    const returned = returningPaths(info, cfg) !== undefined;
+    if (!keys && !returned) return summary("upsert without the primary key in its values");
+    // A conflict on another unique column updates a row with another key, so find those rows too.
+    const matches: SQL[] = keys ? [pkFilter(info, keys) as SQL] : [];
+    for (const row of values) {
+      for (const set of info.unique) {
+        const given = set.map((c) => ({ column: c.column, ...paramValue(row[c.key]) }));
+        if (given.every((g) => g.known)) matches.push(and(...given.map((g) => eq(g.column, g.value))) as SQL);
+      }
+    }
+    const beforeRows = matches.length > 0 ? await selectRows(shared, scope, info, or(...matches), { lock: true }) : [];
+    const before = new Map(beforeRows.map((r) => [pkString(pkValues(info, r)), r]));
     const result = await run();
-    const after = await rowsByPk(shared, scope, info, keys);
+    // RETURNING names the rows the upsert wrote; without it, look at the new keys and the rows found before.
+    const returnedKeys = keysFromReturning(info, cfg, result);
+    const touched = returnedKeys ?? [...(keys ?? []), ...beforeRows.map((r) => pkValues(info, r))];
+    const after = await rowsByPk(shared, scope, info, touched);
+    const fresh = new Set((keys ?? []).map(pkString));
     const events: LogInput<AnyDrizzle, string>[] = [];
     const seen = new Set<string>();
-    for (const key of keys) {
+    let created = 0;
+    let unknown = 0;
+    for (const key of touched) {
       const id = pkString(key);
       if (seen.has(id)) continue;
       seen.add(id);
       const b = before.get(id);
       const a = after.get(id);
       if (!a) continue;
-      if (!b) events.push(rowEvent(info, "created", a, diff(info, null, a)));
-      else {
+      if (b) {
         const changes = diff(info, b, a);
         if (Object.keys(changes).length > 0) events.push(rowEvent(info, "updated", a, changes));
-      }
+      } else if (!keys || fresh.has(id)) {
+        created++;
+        events.push(rowEvent(info, "created", a, diff(info, null, a)));
+      } else unknown++;
     }
-    await writeEvents(shared, scope, events);
+    // Rows that were neither created nor found before conflicted on something Opentrail can't see,
+    // such as a unique index the Drizzle schema doesn't declare.
+    if (!returnedKeys) unknown = Math.max(0, values.length - created - beforeRows.length);
+    if (unknown > 0 && (affectedRows(result) ?? 1) > 0) {
+      events.push(summaryEvent(info, "updated", unknown, undefined, "upserted rows not identified"));
+    }
+    await writeEvents(shared, scope, info, events);
     return result;
   }
 
@@ -480,7 +544,7 @@ async function captureInsert(
       `[opentrail] Couldn't tell which rows were inserted into "${info.name}", so only a summary event was recorded. ` +
         "Add .returning() or set the primary key in the values to record each row.",
     );
-    await writeEvents(shared, scope, [
+    await writeEvents(shared, scope, info, [
       summaryEvent(info, "created", affectedRows(result) ?? values.length, undefined, "inserted rows not identified"),
     ]);
     return result;
@@ -491,7 +555,7 @@ async function captureInsert(
     const row = after.get(pkString(key));
     if (row) events.push(rowEvent(info, "created", row, diff(info, null, row)));
   }
-  await writeEvents(shared, scope, events);
+  await writeEvents(shared, scope, info, events);
   return result;
 }
 

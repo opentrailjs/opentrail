@@ -8,22 +8,22 @@ import { gzipSync } from "node:zlib";
 
 const dist = join(dirname(fileURLToPath(import.meta.url)), "../packages/opentrail/dist");
 
-/** Budgets in kB, gzipped, for the entry and every chunk it imports. About 10% above the size on Dec 13, 2026. */
+/** Budgets in kB, gzipped, for the entry and every chunk it imports. About 10% above the size on Dec 14, 2026, after the pre-release security fixes. */
 const BUDGETS: Record<string, number> = {
-  index: 22,
-  drizzle: 32,
-  prisma: 30,
-  "better-auth": 26,
+  index: 26,
+  drizzle: 37,
+  prisma: 35,
+  "better-auth": 30,
   react: 8,
   explorer: 12,
   webhook: 5,
   kafka: 5,
-  rabbitmq: 5,
+  rabbitmq: 6,
   formats: 3,
-  s3: 5,
-  datadog: 3,
+  s3: 6,
+  datadog: 5,
   metrics: 2,
-  splunk: 4,
+  splunk: 6,
   kysely: 30,
   express: 5,
   fastify: 5,

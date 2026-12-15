@@ -35,7 +35,7 @@ server.registerTool("send_invoice", { inputSchema: { id: z.string() } }, async (
 
 It works with version 1 of the SDK (`@modelcontextprotocol/sdk`) and version 2 (`@modelcontextprotocol/server`). A result with `isError: true` and a tool that throws are both logged as failures, with the error text.
 
-Without `agent`, the agent is the access token's client id when the server checks tokens, then the name the client gave when it connected, such as `claude-desktop`. To name the user from the token:
+Without `agent`, the agent is the access token's client id when the server checks tokens, then the name the client gave when it connected. Any client can give any name, so a client without a token is recorded as `unverified:<name>`, such as `unverified:claude-desktop`, and can't pass for a real agent id. To name the user from the token:
 
 ```ts
 opentrailMcp(audit, server, {
@@ -76,7 +76,7 @@ const sendInvoice = auditTool(audit, "send_invoice", (args: { id: string }) => s
 
 | Option | Default | |
 | --- | --- | --- |
-| `agent` | the token's client id, then the client's name (MCP) | `{ id, name? }`, or a function of the call. Required for `opentrailTools` and `auditTool`. |
+| `agent` | the token's client id, then `unverified:<client name>` (MCP) | `{ id, name? }`, or a function of the call. Required for `opentrailTools` and `auditTool`. |
 | `onBehalfOf` | the user in the context | The user the agent acts for. |
 | `organizationId` | the organization in the context | The tenant. |
 | `action` | `"tool.called"` | One action, a map such as `{ send_invoice: "invoice.sent" }`, or a function of the call. |

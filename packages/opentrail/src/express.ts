@@ -20,7 +20,9 @@ export function opentrailExpress(audit: ContextRunner, options: OpentrailExpress
     const run = async () => {
       const actor = (await options.getActor?.(req)) ?? undefined;
       const organizationId = (await options.getOrganizationId?.(req)) ?? undefined;
-      audit.withContext({ ...nodeRequestContext(req), actor, organizationId, source: options.source }, () => next());
+      audit.withContext({ ...nodeRequestContext(req, options), actor, organizationId, source: options.source }, () =>
+        next(),
+      );
     };
     run().catch(next);
   };

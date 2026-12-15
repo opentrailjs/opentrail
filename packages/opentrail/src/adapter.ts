@@ -1,3 +1,4 @@
+import { OpentrailError } from "./errors";
 import type {
   FieldDef,
   FieldValue,
@@ -24,12 +25,21 @@ export type AdapterRow = Omit<StoredEvent, "occurredAt" | "changes" | "context" 
 export interface AdapterOptions {
   /** Table name. Default `audit_event`. */
   tableName?: string;
+  /**
+   * Most bound values the database takes in one statement. Large inserts and
+   * id lists are split to stay under it. The default depends on the database:
+   * 65535 for Postgres and MySQL, 999 for SQLite and 2100 for SQL Server. Set
+   * 100 for Cloudflare D1.
+   */
+  maxParameters?: number;
 }
 
 export interface CreateAdapterConfig {
   id: string;
   /** Table name. Default `audit_event`. */
   tableName?: string;
+  /** Most bound values in one statement. `deleteEvents` and `getByIdempotencyKeys` get at most this many ids at a time. */
+  maxParameters?: number;
   /** Set to `false` when the database has no JSON type (SQLite). JSON is then stored as text. */
   supportsJSON?: boolean;
   /** Set to `false` when the database has no date type. Dates are then stored as ISO text. */
@@ -58,8 +68,24 @@ export interface CreateAdapterConfig {
   deleteEvents?(ids: string[], opts: { tableName: string }): Promise<number>;
 }
 
-/** Most ids in one DELETE, so the statement stays well under every database's parameter limit. */
-const DELETE_BATCH = 500;
+/** Most ids in one DELETE or lookup, so the statement stays well under every database's parameter limit. */
+const ID_BATCH = 500;
+
+/** `maxParameters`, checked: a whole number of at least 1. */
+export function checkMaxParameters(value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isInteger(value) || value < 1) {
+    throw new OpentrailError("CONFIG", "maxParameters must be a whole number of at least 1.");
+  }
+  return value;
+}
+
+/** Splits `items` into runs of at most `size`. */
+export function chunks<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
 
 function parseJson(value: JsonObject | string | null): JsonObject | null {
   if (value === null || value === undefined) return null;
@@ -83,7 +109,17 @@ function decodeValue(def: FieldDef, value: unknown, json: boolean): FieldValue {
   if (value === null || value === undefined) return null;
   switch (def.type) {
     case "json":
-      return (!json && typeof value === "string" ? JSON.parse(value) : value) as FieldValue;
+      if (typeof value !== "string") return value as FieldValue;
+      if (!json) return JSON.parse(value) as FieldValue;
+      // Some drivers hand JSON back as text even where the database has a JSON type (MariaDB through mysql2).
+      if (/^\s*[[{]/.test(value)) {
+        try {
+          return JSON.parse(value) as FieldValue;
+        } catch {
+          return value;
+        }
+      }
+      return value;
     case "date":
       return parseDate(value as Date | string | number);
     case "number":
@@ -160,6 +196,7 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
 
   const adapter: OpentrailAdapter = {
     id: config.id,
+    tableName,
     async insert(events, opts) {
       if (events.length === 0) return;
       await config.insert(events.map(toRow), { tx: opts?.tx, tableName });
@@ -182,19 +219,20 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
   };
   if (config.schema) adapter.schema = config.schema;
   const { readAfter, getRow, upsertRow, readRows, insertRow, getByIdempotencyKeys, deleteEvents } = config;
+  const idBatch = Math.min(ID_BATCH, checkMaxParameters(config.maxParameters, ID_BATCH));
   if (deleteEvents) {
     adapter.deleteEvents = async (ids) => {
       let deleted = 0;
-      for (let i = 0; i < ids.length; i += DELETE_BATCH) {
-        deleted += await deleteEvents(ids.slice(i, i + DELETE_BATCH), { tableName });
-      }
+      for (const part of chunks(ids, idBatch)) deleted += await deleteEvents(part, { tableName });
       return deleted;
     };
   }
   if (getByIdempotencyKeys) {
     adapter.getByIdempotencyKeys = async (keys, opts) => {
-      if (keys.length === 0) return [];
-      const rows = await getByIdempotencyKeys(keys, { tx: opts?.tx, tableName });
+      const rows: AdapterRow[] = [];
+      for (const part of chunks(keys, idBatch)) {
+        rows.push(...(await getByIdempotencyKeys(part, { tx: opts?.tx, tableName })));
+      }
       return rows.map(fromRow);
     };
   }

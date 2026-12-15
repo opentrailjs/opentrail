@@ -23,7 +23,7 @@ Each sink keeps a mark, a row in the `audit_delivery` table that says how far it
 
 <Run command="opentrail generate --provider pg --config lib/audit.ts" />
 
-The file now has the `audit_delivery` table next to `audit_event`. Run your migration as usual. If Node can't load your TypeScript file, see [CLI](/docs/cli#plugin-columns-and-tables).
+The file now has the `audit_delivery` table next to `audit_event`. Run your migration as usual. The app's database role needs `UPDATE` on `audit_delivery`, because each run moves the mark. If Node can't load your TypeScript file, see [CLI](/docs/cli#plugin-columns-and-tables).
 
 ## Run delivery
 
@@ -60,6 +60,10 @@ When a sink fails, its mark stays where it was and the run moves on to the next 
 ```ts
 webhookSink({ url, retry: { base: "2s", max: "10m" } });
 ```
+
+When a receiver asks for a longer wait, for example with a `Retry-After` header on a 429 or 503, the sink waits at least that long.
+
+The built-in HTTP sinks (webhook, Datadog, Splunk and S3) never follow redirects: a redirect is a failure that tells you to update the url. A 4xx answer that refuses the events themselves, such as 400, 413 or 422, refuses them for good. 401, 403, 404, 405, 407, 408, 409, 410, 425 and 429 mean the setup is wrong or to try later, so they are retried and nothing is lost once you fix it.
 
 ## Delivery health
 
@@ -121,6 +125,8 @@ When you run delivery in more than one process, each one sends what it finds, so
 
 `webhookSink` POSTs each batch as JSON, `{ "events": [...] }`, oldest first. Any answer other than 2xx is a failure.
 
+With `format: cloudEvents()` from `opentrail/formats`, the body is a CloudEvents batch instead: a bare JSON array sent as `application/cloudevents-batch+json`, as Azure Event Grid and Knative take it. `verifyWebhook` reads both shapes and returns `{ events }`.
+
 | Option      | Default       | Meaning                                                         |
 | ----------- | ------------- | --------------------------------------------------------------- |
 | `url`       |               | Where to send. Required                                         |
@@ -130,6 +136,8 @@ When you run delivery in more than one process, each one sends what it finds, so
 | `batchSize` | `100`         | Events per request                                              |
 | `timeout`   | `"10s"`       | Gives up on a request after this long                           |
 | `startFrom` | `"beginning"` | `"now"` skips the events stored before the sink was added       |
+| `format`    |               | `ocsf()` or `cloudEvents()` from `opentrail/formats`            |
+| `retry`     | `1s` to `5m`  | Waits between tries: `{ base, max }`                            |
 
 Check the signature in the receiver with `verifyWebhook`. Pass the body as text, before parsing it:
 
@@ -173,20 +181,26 @@ The message key is the organization id, or the event id when there is none, so e
 
 ## Your own sink
 
-A sink is a plugin with a `sink`. `send` gets a batch of events, oldest first, with secrets already redacted. Throw to fail the batch:
+A sink is a plugin with a `sink`. `send` gets a batch of events, oldest first, with secrets already redacted. Throw to fail the batch and have it sent again later:
 
 ```ts
-import { definePlugin } from "opentrail";
+import { definePlugin, rejected } from "opentrail";
 
 export const warehouseSink = definePlugin({
   id: "warehouse",
   sink: {
     batchSize: 500,
+    onRejected: "skip",
     async send(events, { attempt }) {
-      await warehouse.insert("audit_events", events);
+      const result = await warehouse.insert("audit_events", events);
+      if (result.status === 422) throw rejected("The warehouse refused the batch.");
     },
   },
 });
 ```
 
-Every adapter that ships with Opentrail can deliver: memory, Drizzle and Prisma. A custom adapter needs `readAfter`, `getRow` and `upsertRow`. See [Adapters](/docs/adapters).
+- Throw `rejected(message)` when the receiver refused the events for good, so sending them again won't help. Delivery then sends the batch one event at a time to find the refused one.
+- `onRejected` says what happens to that event. `"stop"`, the default, keeps trying it and the sink waits on it. `"skip"` logs a warning, goes past it and counts it in the report's `skipped`.
+- Set `retryAfter` (milliseconds) on any other error you throw to wait at least that long before the next try.
+
+Every adapter that ships with Opentrail can deliver: memory, Drizzle, Prisma and Kysely. A custom adapter needs `readAfter`, `getRow` and `upsertRow`. See [Adapters](/docs/adapters).

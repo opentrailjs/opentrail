@@ -84,7 +84,7 @@ ocsf({
 
 `data` holds the whole event. `source` defaults to `"/opentrail"` and can be a function of the event. `typePrefix` defaults to `"opentrail."`.
 
-The Kafka and RabbitMQ sinks set each message's content type to the format's own (`application/cloudevents+json` for CloudEvents). A webhook body stays `{ "events": [...] }`, with each event in the format.
+The Kafka and RabbitMQ sinks set each message's content type to the format's own (`application/cloudevents+json` for CloudEvents). The webhook sink sends a CloudEvents batch: a bare JSON array as `application/cloudevents-batch+json`. With any other format, a webhook body stays `{ "events": [...] }`, with each event in the format.
 
 ## Datadog
 
@@ -319,6 +319,12 @@ opentrail({ database, plugins: [rabbitSink({ channel, exchange: "audit" })] });
 The routing key is the action, such as `invoice.updated`, so a topic exchange can route by it: bind a queue to `invoice.*` to get only invoice events. Pass `routingKey` as a string or a function to change it. To send straight to one queue, use the default exchange, `exchange: ""`, with the queue's name as the routing key.
 
 Each message has the event id as its `messageId` and in the `opentrail-event-id` header, the action as its `type`, and the event as JSON in the body. Messages can arrive more than once, so consumers should skip ids they have already seen.
+
+| Option      | Default                                  | Meaning                                                        |
+| ----------- | ---------------------------------------- | -------------------------------------------------------------- |
+| `channel`   |                                          | A confirm channel, or a function that returns one for each batch, so a new channel can take over after the connection drops |
+| `mandatory` | `true` on the default exchange, else `false` | Publishes each message as mandatory: a message no queue takes comes back, and the batch is sent again later instead of being lost |
+| `timeout`   | `"30s"`                                  | Gives up waiting for the broker to confirm a batch, and sends it again later |
 
 ## Tested
 

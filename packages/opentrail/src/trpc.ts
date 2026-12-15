@@ -1,6 +1,6 @@
 import type { ContextRunner, HelperOptions, MaybePromise } from "./integrations";
 import { type NodeLikeRequest, nodeRequestContext } from "./node-request";
-import { headersContext, requestContext } from "./request";
+import { headersContext, type RequestContextOptions, requestContext } from "./request";
 import type { RequestContext } from "./types";
 
 export interface OpentrailTrpcOptions<Ctx> extends HelperOptions<Ctx> {
@@ -12,12 +12,15 @@ export interface OpentrailTrpcOptions<Ctx> extends HelperOptions<Ctx> {
   getRequest?: (ctx: Ctx) => MaybePromise<Request | NodeLikeRequest | undefined | null>;
 }
 
-function fromRequest(request: Request | NodeLikeRequest | undefined | null): RequestContext {
+function fromRequest(
+  request: Request | NodeLikeRequest | undefined | null,
+  opts: RequestContextOptions,
+): RequestContext {
   if (!request) return {};
-  if (typeof Request !== "undefined" && request instanceof Request) return requestContext(request);
+  if (typeof Request !== "undefined" && request instanceof Request) return requestContext(request, opts);
   const headers = (request as { headers?: unknown }).headers;
-  if (typeof Headers !== "undefined" && headers instanceof Headers) return headersContext(headers);
-  if (headers && typeof headers === "object") return nodeRequestContext(request as NodeLikeRequest);
+  if (typeof Headers !== "undefined" && headers instanceof Headers) return headersContext(headers, opts);
+  if (headers && typeof headers === "object") return nodeRequestContext(request as NodeLikeRequest, opts);
   return {};
 }
 
@@ -48,6 +51,8 @@ export function opentrailTrpc<Ctx>(
     const request = options.getRequest ? await options.getRequest(ctx) : defaultRequest(ctx);
     const actor = (await options.getActor?.(ctx)) ?? undefined;
     const organizationId = (await options.getOrganizationId?.(ctx)) ?? undefined;
-    return audit.withContext({ ...fromRequest(request), actor, organizationId, source: options.source }, () => next());
+    return audit.withContext({ ...fromRequest(request, options), actor, organizationId, source: options.source }, () =>
+      next(),
+    );
   };
 }

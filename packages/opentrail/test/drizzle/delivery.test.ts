@@ -2,8 +2,10 @@ import { afterAll, describe, expect, it } from "vitest";
 import { pluginTable } from "../../src/drizzle/fields";
 import { drizzleAdapter } from "../../src/drizzle/index";
 import { auditTable } from "../../src/drizzle/schema";
-import { definePlugin, opentrail, opentrailSchema } from "../../src/index";
+import { definePlugin, opentrail, opentrailSchema, rejected } from "../../src/index";
+import { toStoredEvent } from "../../src/stored";
 import type { AuditEvent } from "../../src/types";
+import { idAt } from "../core/old-events";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
 
 const open: TestDatabase[] = [];
@@ -108,6 +110,45 @@ for (const target of testDatabases) {
       expect(received).toHaveLength(8);
       expect((await audit.deliver()).sinks[0]?.sent).toBe(0);
       expect((await audit.deliveryHealth()).sinks[0]).toMatchObject({ status: "ok", pending: 0, lag: 0, failures: 0 });
+    });
+
+    it("sends each event once with more than 2000 in the window, and skips a refused one", async () => {
+      const { db } = await ready();
+      const received = new Map<string, number>();
+      const plugin = definePlugin({
+        id: "webhook-test",
+        sink: {
+          batchSize: 500,
+          onRejected: "skip",
+          async send(batch) {
+            if (batch.some((e) => e.action === "bad.event")) throw rejected("413 Payload Too Large");
+            for (const e of batch) received.set(e.id, (received.get(e.id) ?? 0) + 1);
+          },
+        },
+      });
+      const database = drizzleAdapter(db, { tableName: TABLE });
+      const audit = opentrail({
+        database,
+        plugins: [region, plugin],
+        delivery: { tableName: MARKS },
+        logger: { warn: () => {} },
+      });
+      const first = toStoredEvent((await audit.log({ action: "invoice.updated" })) as AuditEvent);
+      const now = Date.now();
+      await database.insert(
+        Array.from({ length: 2200 }, (_, i) => ({ ...first, id: idAt(now - 10_000 + i), idempotencyKey: null })),
+      );
+      await audit.log({ action: "bad.event" });
+      expect((await audit.deliver({ maxBatches: 50 })).sinks[0]).toMatchObject({
+        sent: 2201,
+        skipped: 1,
+        caughtUp: true,
+      });
+      expect((await audit.deliver({ maxBatches: 50 })).sinks[0]).toMatchObject({ sent: 0, caughtUp: true });
+      await audit.log({ action: "invoice.paid" });
+      expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 1, caughtUp: true });
+      expect(received.size).toBe(2202);
+      expect([...received.values()].every((n) => n === 1)).toBe(true);
     });
 
     it("never sends an event whose transaction rolled back, and sends one once it commits", async (t) => {

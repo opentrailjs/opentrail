@@ -151,6 +151,23 @@ for (const target of kyselyDatabases) {
       expect(events.every((e) => ids.has(e.id))).toBe(true);
     });
 
+    it("splits a large insert to stay under maxParameters, all or nothing", async () => {
+      const { db } = await connect();
+      await db.deleteFrom("team_audit").execute();
+      // 18 columns: 2 rows per statement.
+      const adapter = kyselyAdapter(db, { tableName: "team_audit", maxParameters: 40 });
+      expect(adapter.tableName).toBe("team_audit");
+      const events = Array.from({ length: 7 }, (_, i) => makeEvent({ idempotencyKey: i === 6 ? "dup" : `k${i}` }));
+      await adapter.insert([...events, makeEvent({ idempotencyKey: "dup" })]);
+      expect((await adapter.query({ limit: 20 })).events).toHaveLength(7);
+      expect(await adapter.deleteEvents?.(events.map((e) => e.id))).toBe(7);
+      // The last statement fails on a repeated id: the earlier ones roll back with it.
+      const batch = Array.from({ length: 5 }, () => makeEvent());
+      await expect(adapter.insert([...batch, batch[0] as (typeof batch)[0]])).rejects.toThrow();
+      expect((await adapter.query({ limit: 20 })).events).toEqual([]);
+      expect(() => kyselyAdapter(db, { maxParameters: 1.5 })).toThrow(/maxParameters/);
+    });
+
     it("uses a custom table name", async () => {
       const { db } = await connect();
       const adapter = kyselyAdapter(db, { tableName: "team_audit" });

@@ -21,8 +21,9 @@ export function withOpentrail<Args extends unknown[], R>(
   return async (request, ...args) => {
     const actor = (await options.getActor?.(request)) ?? undefined;
     const organizationId = (await options.getOrganizationId?.(request)) ?? undefined;
-    return audit.withContext({ ...requestContext(request), actor, organizationId, source: options.source }, async () =>
-      handler(request, ...args),
+    return audit.withContext(
+      { ...requestContext(request, options), actor, organizationId, source: options.source },
+      async () => handler(request, ...args),
     );
   };
 }

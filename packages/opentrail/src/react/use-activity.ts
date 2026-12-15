@@ -18,6 +18,7 @@ export interface UseActivityResult<A extends string = string> {
   events: AuditEvent<A>[];
   /** Wording for the actions loaded so far, from `defineActions`. */
   actions: ActionMap;
+  /** The last failure: of the first page (status `"error"`), or of "Load more" or a refresh, which keep what is on screen. */
   error: OpentrailClientError | null;
   hasMore: boolean;
   /** True while the next page loads. */
@@ -74,6 +75,8 @@ export function useActivity<A extends string = string>(options: UseActivityOptio
   eventsRef.current = events;
   const controller = useRef<AbortController | null>(null);
   const generation = useRef(0);
+  // The refresh under way, so polls never overlap.
+  const polling = useRef<{ gen: number; done: Promise<void> } | null>(null);
 
   // First page, again whenever the filters change.
   useEffect(() => {
@@ -121,6 +124,7 @@ export function useActivity<A extends string = string>(options: UseActivityOptio
       });
       setActions((prev) => ({ ...prev, ...page.actions }));
       setCursor(page.nextCursor);
+      setError(null);
     } catch (err) {
       if (gen === generation.current && !isAbort(err)) setError(toError(err));
     } finally {
@@ -131,26 +135,41 @@ export function useActivity<A extends string = string>(options: UseActivityOptio
   const refresh = useCallback(async () => {
     if (!enabled) return;
     const gen = generation.current;
-    try {
-      const page = await clientRef.current.feed(query, controller.current ? { signal: controller.current.signal } : {});
-      if (gen !== generation.current) return;
-      if (eventsRef.current.length === 0) {
-        setEvents(page.events);
-        setCursor(page.nextCursor);
-      } else {
-        setEvents((prev) => {
-          const seen = new Set(prev.map((e) => e.id));
-          const fresh = page.events.filter((e) => !seen.has(e.id));
-          return fresh.length ? [...fresh, ...prev] : prev;
-        });
+    if (polling.current?.gen === gen) return polling.current.done;
+    const run = async () => {
+      try {
+        const page = await clientRef.current.feed(
+          query,
+          controller.current ? { signal: controller.current.signal } : {},
+        );
+        if (gen !== generation.current) return;
+        const prev = eventsRef.current;
+        const seen = new Set(prev.map((e) => e.id));
+        const fresh = page.events.filter((e) => !seen.has(e.id));
+        if (prev.length === 0 || (page.nextCursor && fresh.length === page.events.length)) {
+          // Nothing yet, or more new events than one page: start again from this
+          // page, so no gap is left between it and the old list.
+          setEvents(page.events);
+          setCursor(page.nextCursor);
+        } else if (fresh.length > 0) {
+          setEvents((current) => {
+            const shown = new Set(current.map((e) => e.id));
+            return [...page.events.filter((e) => !shown.has(e.id)), ...current];
+          });
+        }
+        setActions((p) => ({ ...p, ...page.actions }));
+        setError(null);
+        setStatus("success");
+      } catch (err) {
+        // A failed poll keeps what is on screen.
+        if (gen === generation.current && !isAbort(err)) setError(toError(err));
       }
-      setActions((prev) => ({ ...prev, ...page.actions }));
-      setError(null);
-      setStatus("success");
-    } catch (err) {
-      // A failed poll keeps what is on screen.
-      if (gen === generation.current && !isAbort(err)) setError(toError(err));
-    }
+    };
+    const done = run().finally(() => {
+      if (polling.current?.done === done) polling.current = null;
+    });
+    polling.current = { gen, done };
+    return done;
   }, [enabled, query]);
 
   useEffect(() => {

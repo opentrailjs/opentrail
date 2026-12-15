@@ -21,6 +21,11 @@ export const authActions = defineActions({
   "user.password_changed": { target: "user" },
   "user.password_reset": { target: "user" },
   "user.email_verified": { target: "user" },
+  "user.email_changed": { target: "user" },
+  "user.two_factor_enabled": { target: "user" },
+  "user.two_factor_disabled": { target: "user" },
+  "user.impersonation_started": { target: "user" },
+  "user.impersonation_stopped": { target: "user" },
   "organization.member_added": { target: "user" },
   "organization.member_removed": { target: "user" },
   "organization.member_role_changed": { target: "user" },
@@ -60,6 +65,7 @@ interface UserLike {
   name?: string | null;
   email?: string | null;
   emailVerified?: boolean | null;
+  twoFactorEnabled?: boolean | null;
 }
 
 interface SessionLike {
@@ -143,6 +149,21 @@ function userTarget(user: UserLike): { type: "user"; id: string; name?: string }
   return target;
 }
 
+/**
+ * A JWT's claims, read without checking the signature. Only used for a token
+ * Better Auth has checked and acted on in the same request.
+ */
+function jwtClaims(token: unknown): Record<string, unknown> | undefined {
+  if (typeof token !== "string") return undefined;
+  try {
+    const part = (token.split(".")[1] ?? "").replace(/-/g, "+").replace(/_/g, "/");
+    const claims: unknown = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(part), (c) => c.charCodeAt(0))));
+    return typeof claims === "object" && claims !== null ? (claims as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function defined<T extends Record<string, unknown>>(obj: T): T | undefined {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) if (v !== undefined) out[k] = v;
@@ -151,8 +172,10 @@ function defined<T extends Record<string, unknown>>(obj: T): T | undefined {
 
 /**
  * A Better Auth plugin that records sign-ups, sign-ins, sign-outs, password
- * and email changes, account deletion and organization membership changes,
- * with no other code.
+ * changes and resets, email verification and changes, account deletion and
+ * organization membership changes, with no other code. With Better Auth's
+ * `twoFactor()` plugin it also records two-factor being turned on and off,
+ * and with `admin()`, when an admin starts and stops impersonating someone.
  *
  * ```ts
  * export const auth = betterAuth({
@@ -168,7 +191,10 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
   const source = options.source ?? "better-auth";
   const enabled = (action: AuthAction) => options.events?.[action] !== false;
   // Values read in a before hook for the matching after hook, per request.
-  const pending = new WeakMap<object, { userId?: string; member?: MemberLike }>();
+  const pending = new WeakMap<
+    object,
+    { userId?: string; member?: MemberLike; email?: { userId: string; before: string }; impersonated?: UserLike }
+  >();
 
   async function record(
     ctx: Ctx,
@@ -187,12 +213,13 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
     let context: Record<string, string | undefined> = { source };
     if (headers instanceof Headers) {
       const fromHeaders = headersContext(headers);
+      const rawId = headers.get("x-request-id");
       context = {
         ...context,
         ip: fromHeaders.ip,
         userAgent: fromHeaders.userAgent,
-        // Only a real request id; otherwise one set by the app's own middleware stays.
-        requestId: headers.get("x-request-id") ?? undefined,
+        // Only a real, valid request id (checked by the core); otherwise one set by the app's own middleware stays.
+        requestId: rawId && rawId === fromHeaders.requestId ? rawId : undefined,
         // Likewise only a real trace id, from a W3C traceparent header.
         traceId: parseTraceparent(headers.get("traceparent")),
       };
@@ -285,7 +312,28 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
               },
               update: {
                 async after(user: UserLike, ctx: Ctx | null) {
-                  if (!ctx || !VERIFY_EMAIL_PATHS.has(ctx.path) || user.emailVerified !== true) return;
+                  if (!ctx) return;
+                  // A new email, from /change-email or the link that confirms it.
+                  const from = pending.get(ctx.context)?.email;
+                  if (from && from.userId === user.id && user.email && user.email !== from.before) {
+                    const session = currentSession(ctx);
+                    await record(ctx, "user.email_changed", {
+                      actor: session ? sessionActor(session) : userActor(user),
+                      target: userTarget(user),
+                      changes: { email: { before: from.before, after: user.email } },
+                    });
+                    return;
+                  }
+                  // The twoFactor() plugin changes the user only to turn two-factor on or off.
+                  if (String(ctx.path).startsWith("/two-factor/") && typeof user.twoFactorEnabled === "boolean") {
+                    const session = await resolveSession(ctx);
+                    await record(ctx, user.twoFactorEnabled ? "user.two_factor_enabled" : "user.two_factor_disabled", {
+                      actor: session ? sessionActor(session) : userActor(user),
+                      target: userTarget(user),
+                    });
+                    return;
+                  }
+                  if (!VERIFY_EMAIL_PATHS.has(ctx.path) || user.emailVerified !== true) return;
                   await record(ctx, "user.email_verified", { actor: userActor(user), target: userTarget(user) });
                 },
               },
@@ -328,6 +376,41 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
               .findVerificationValue(`reset-password:${token}`)
               .catch(() => null);
             if (found?.value) pending.set(ctx.context, { userId: found.value });
+          }),
+        },
+        {
+          // Keep the old email: the user is changed before the after hook runs.
+          matcher: (ctx: Ctx) => ctx?.path === "/change-email",
+          handler: createAuthMiddleware(async (ctx) => {
+            if (!enabled("user.email_changed")) return;
+            const session = (await getSessionFromCtx(ctx, { disableRefresh: true }).catch(
+              () => null,
+            )) as SessionLike | null;
+            if (session?.user.email) {
+              pending.set(ctx.context, { email: { userId: session.user.id, before: session.user.email } });
+            }
+          }),
+        },
+        {
+          // The link that confirms a new email carries the old one.
+          matcher: (ctx: Ctx) => ctx?.path === "/verify-email",
+          handler: createAuthMiddleware(async (ctx) => {
+            const claims = jwtClaims(ctx.query?.token);
+            if (!enabled("user.email_changed") || typeof claims?.updateTo !== "string") return;
+            if (typeof claims.userId === "string" && typeof claims.email === "string") {
+              pending.set(ctx.context, { email: { userId: claims.userId, before: claims.email } });
+            }
+          }),
+        },
+        {
+          // The impersonation session is gone once stopping finishes, so read whom it was for first.
+          matcher: (ctx: Ctx) => ctx?.path === "/admin/stop-impersonating",
+          handler: createAuthMiddleware(async (ctx) => {
+            if (!enabled("user.impersonation_stopped")) return;
+            const session = (await getSessionFromCtx(ctx, { disableRefresh: true }).catch(
+              () => null,
+            )) as SessionLike | null;
+            if (session?.session.impersonatedBy) pending.set(ctx.context, { impersonated: session.user });
           }),
         },
         {
@@ -401,6 +484,28 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
             if (!succeeded(ctx) || !userId) return;
             const user = (await findUser(ctx, userId)) ?? { id: userId };
             await record(ctx, "user.password_reset", { actor: userActor(user), target: userTarget(user) });
+          }),
+        },
+        {
+          matcher: (ctx: Ctx) => ctx?.path === "/admin/impersonate-user",
+          handler: createAuthMiddleware(async (ctx) => {
+            const out = ctx.context.returned as { session?: { impersonatedBy?: unknown }; user?: UserLike } | undefined;
+            const adminId = out?.session?.impersonatedBy;
+            if (!succeeded(ctx) || typeof adminId !== "string" || !out?.user?.id) return;
+            const admin = (await findUser(ctx, adminId)) ?? { id: adminId };
+            await record(ctx, "user.impersonation_started", { actor: userActor(admin), target: userTarget(out.user) });
+          }),
+        },
+        {
+          matcher: (ctx: Ctx) => ctx?.path === "/admin/stop-impersonating",
+          handler: createAuthMiddleware(async (ctx) => {
+            const impersonated = pending.get(ctx.context)?.impersonated;
+            const admin = (ctx.context.returned as { user?: UserLike } | undefined)?.user;
+            if (!succeeded(ctx) || !impersonated || !admin?.id) return;
+            await record(ctx, "user.impersonation_stopped", {
+              actor: userActor(admin),
+              target: userTarget(impersonated),
+            });
           }),
         },
         {

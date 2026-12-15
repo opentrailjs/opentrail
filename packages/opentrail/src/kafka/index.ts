@@ -1,3 +1,4 @@
+import { rejected } from "../delivery-errors";
 import { OpentrailError } from "../errors";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import { CONTEXT_HEADER } from "../propagation";
@@ -144,11 +145,27 @@ export interface KafkaSinkOptions {
   format?: EventFormat;
 }
 
+/** Broker errors that refuse the messages themselves. Confluent's client names them with an `ERR_` prefix. */
+const REFUSALS = new Set(["MESSAGE_TOO_LARGE", "MSG_SIZE_TOO_LARGE", "RECORD_LIST_TOO_LARGE", "INVALID_RECORD"]);
+
+/** The refusal behind a producer error, looking through wrappers: KafkaJS puts the broker's error in `cause`. */
+function refusal(error: unknown): string | undefined {
+  let e = error;
+  for (let depth = 0; depth < 5 && typeof e === "object" && e !== null; depth++) {
+    const type = String((e as { type?: unknown }).type ?? "").replace(/^ERR_/, "");
+    if (REFUSALS.has(type)) return type;
+    e = (e as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
 /**
  * Sends events to a Kafka topic after they commit, one message per event,
  * with the event as JSON in the value and its id in the `opentrail-event-id`
  * header. Bring your own producer: KafkaJS or Confluent's client.
  * Messages can arrive more than once, so consumers should skip ids they have seen.
+ * A message too large or invalid for the broker is refused for good; any
+ * other error sends the batch again later.
  *
  * ```ts
  * const producer = kafka.producer({ idempotent: true });
@@ -175,14 +192,20 @@ export function kafkaSink(options: KafkaSinkOptions): OpentrailPlugin {
       startFrom: options.startFrom,
       retry: options.retry,
       async send(events) {
-        await options.producer.send({
-          topic: options.topic,
-          messages: events.map((event) => ({
-            key: key(event) ?? null,
-            value: JSON.stringify(format ? format.format(event) : event),
-            headers: headers(event),
-          })),
-        });
+        try {
+          await options.producer.send({
+            topic: options.topic,
+            messages: events.map((event) => ({
+              key: key(event) ?? null,
+              value: JSON.stringify(format ? format.format(event) : event),
+              headers: headers(event),
+            })),
+          });
+        } catch (error) {
+          const type = refusal(error);
+          if (type) throw rejected(`Kafka refused the batch for good (${type}).`, { cause: error });
+          throw error;
+        }
       },
     },
   };

@@ -22,6 +22,8 @@ export interface AgentAuditor {
   log(event: LogInput<OpentrailOptions, string>): Promise<unknown>;
   withContext<T>(ctx: RequestContext, fn: () => T): T;
   context(): RequestContext | undefined;
+  /** Where a failure to record a call is reported. Default `console`. */
+  readonly options?: OpentrailOptions;
 }
 
 /** Who the agent is. Stored as an actor of type `"agent"`. */
@@ -60,13 +62,16 @@ export interface ToolCallResult<Extra = unknown> extends ToolCall<Extra> {
   result?: unknown;
   /** What the tool threw. */
   error?: unknown;
+  /** `true` when the caller stopped reading a streaming tool before it ended. */
+  stoppedEarly?: boolean;
   durationMs: number;
 }
 
 export interface AgentToolOptions<Extra = unknown> {
   /**
    * The agent. A function can pick it per call, e.g. from the token's client
-   * id. `opentrailMcp` falls back to the client id, then to the client's name.
+   * id. `opentrailMcp` falls back to the client id, then to the name the
+   * client gave, as `unverified:<name>`.
    */
   agent?: AgentIdentity | ((call: ToolCall<Extra>) => MaybePromise<AgentIdentity | undefined | null>);
   /**
@@ -158,7 +163,10 @@ interface RunHooks<Extra> {
   defaultSource: string;
 }
 
-type Finish<Extra> = (done: Pick<ToolCallResult<Extra>, "outcome" | "result" | "error">) => Promise<void>;
+/** Records the call. Never throws: a failure to record is warned about, so it can't replace the tool's own result or error. */
+type Finish<Extra> = (
+  done: Pick<ToolCallResult<Extra>, "outcome" | "result" | "error" | "stoppedEarly">,
+) => Promise<void>;
 
 /**
  * Starts a tool call: the context it runs in, with the agent as the actor,
@@ -184,33 +192,38 @@ async function begin<Extra>(
   const started = Date.now();
 
   const finish: Finish<Extra> = async (done) => {
-    const finished: ToolCallResult<Extra> = { ...call, ...done, durationMs: Date.now() - started };
-    const metadata: Record<string, unknown> = { tool: call.tool };
-    if (call.callId !== undefined) metadata.callId = call.callId;
-    if (options.arguments !== false) {
-      const args = argumentsFor(call.arguments);
-      if (args !== undefined) metadata.arguments = args;
+    try {
+      const finished: ToolCallResult<Extra> = { ...call, ...done, durationMs: Date.now() - started };
+      const metadata: Record<string, unknown> = { tool: call.tool };
+      if (call.callId !== undefined) metadata.callId = call.callId;
+      if (options.arguments !== false) {
+        const args = argumentsFor(call.arguments);
+        if (args !== undefined) metadata.arguments = args;
+      }
+      metadata.durationMs = finished.durationMs;
+      if (done.stoppedEarly) metadata.stoppedEarly = true;
+      if (finished.outcome === "failure") {
+        const failure = done.error !== undefined ? errorText(done.error) : hooks.failureOf?.(done.result);
+        if (failure) metadata.error = failure;
+      }
+      const extra = options.metadata?.(finished);
+      const target = options.target?.(finished) ?? undefined;
+      await audit.withContext(ctx, () =>
+        audit.log({
+          action: actionFor(call, options.action),
+          outcome: finished.outcome,
+          ...(target ? { target } : {}),
+          metadata: { ...extra, ...metadata },
+        }),
+      );
+    } catch (error) {
+      (audit.options?.logger ?? console).warn(`[opentrail] Could not record the "${call.tool}" tool call.`, error);
     }
-    metadata.durationMs = finished.durationMs;
-    if (finished.outcome === "failure") {
-      const failure = done.error !== undefined ? errorText(done.error) : hooks.failureOf?.(done.result);
-      if (failure) metadata.error = failure;
-    }
-    const extra = options.metadata?.(finished);
-    const target = options.target?.(finished) ?? undefined;
-    await audit.withContext(ctx, () =>
-      audit.log({
-        action: actionFor(call, options.action),
-        outcome: finished.outcome,
-        ...(target ? { target } : {}),
-        metadata: { ...extra, ...metadata },
-      }),
-    );
   };
   return { ctx, finish };
 }
 
-/** Runs a tool that returns one result, then logs the call. Rethrows what the tool threw. */
+/** Runs a tool that returns one result, then logs the call. Returns its result or rethrows what it threw, whether or not the log worked. */
 async function runToolCall<Extra, R>(
   audit: AgentAuditor,
   call: ToolCall<Extra>,
@@ -234,7 +247,8 @@ async function runToolCall<Extra, R>(
 /**
  * Runs a tool that streams its results (an AI SDK tool written as
  * `async function*`), then logs the call when the stream ends. The last value
- * is the result.
+ * is the result. When the caller stops reading early, the tool's stream is
+ * closed and the call is logged with `stoppedEarly`.
  */
 async function* streamToolCall<Extra>(
   audit: AgentAuditor,
@@ -244,20 +258,42 @@ async function* streamToolCall<Extra>(
   fn: () => AsyncIterable<unknown>,
 ): AsyncGenerator<unknown, void, undefined> {
   const { ctx, finish } = await begin(audit, call, options, hooks);
+  let it: AsyncIterator<unknown> | undefined;
+  // The tool's stream is open while the caller holds a value: it must be closed if the caller stops there.
+  let open = false;
   let last: unknown;
+  let done: Parameters<Finish<Extra>>[0] | undefined;
   try {
-    const it = audit.withContext(ctx, fn)[Symbol.asyncIterator]();
+    const stream = audit.withContext(ctx, fn)[Symbol.asyncIterator]();
+    it = stream;
     while (true) {
-      const next = await audit.withContext(ctx, () => it.next());
+      open = false;
+      const next = await audit.withContext(ctx, () => stream.next());
       if (next.done) break;
+      open = true;
       last = next.value;
       yield next.value;
     }
+    done = { outcome: "success", result: last };
   } catch (error) {
-    await finish({ outcome: "failure", error });
+    done = { outcome: "failure", error };
     throw error;
+  } finally {
+    let closeError: { error: unknown } | undefined;
+    if (open) {
+      try {
+        await audit.withContext(ctx, async () => it?.return?.());
+      } catch (error) {
+        closeError = { error };
+      }
+    }
+    await finish(
+      done ??
+        (closeError ? { outcome: "failure", ...closeError } : { outcome: "success", result: last, stoppedEarly: true }),
+    );
+    // biome-ignore lint/correctness/noUnsafeFinally: the tool's own error when closing its stream is passed on.
+    if (closeError && !done) throw closeError.error;
   }
-  await finish({ outcome: "success", result: last });
 }
 
 function isAsyncGeneratorFunction(fn: unknown): boolean {
@@ -397,7 +433,8 @@ function mcpFailure(result: unknown): string | undefined {
  * ```
  *
  * Without `agent`, the agent is the access token's client id, then the name
- * the client gave when it connected.
+ * the client gave when it connected, as `unverified:<name>`: without a token
+ * any client can claim any name.
  */
 export function opentrailMcp<S extends McpServerLike>(
   audit: AgentAuditor,
@@ -410,8 +447,9 @@ export function opentrailMcp<S extends McpServerLike>(
 
   const fallbackAgent = (call: ToolCall<McpToolContext>): AgentIdentity | undefined => {
     if (call.auth?.clientId) return { id: call.auth.clientId };
+    // Any client can give any name, so it is marked as unchecked and can't pass for a real agent id.
     const client = server.server?.getClientVersion?.();
-    return client?.name ? { id: client.name } : undefined;
+    return client?.name ? { id: `unverified:${client.name}`, name: client.name } : undefined;
   };
 
   const wrap =

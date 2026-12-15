@@ -60,6 +60,12 @@ describe("nodeRequestContext", () => {
     expect(ctx.ip).toBe("203.0.113.7");
     expect(nodeRequestContext({ headers: {}, socket: { remoteAddress: "::1" } }).ip).toBe("::1");
     expect(nodeRequestContext({ headers: { "x-real-ip": "9.9.9.9" } }).ip).toBeUndefined();
+    expect(nodeRequestContext({ headers: {}, ip: "::ffff:127.0.0.1" }).ip).toBe("::ffff:127.0.0.1");
+  });
+
+  it("reads the headers instead of req.ip when clientIp is set", () => {
+    const req = { headers: { "cf-connecting-ip": "198.51.100.1" }, ip: "10.0.0.1" };
+    expect(nodeRequestContext(req, { clientIp: { header: "cf-connecting-ip" } }).ip).toBe("198.51.100.1");
   });
 
   it("keeps repeated headers and skips ones Headers rejects", () => {

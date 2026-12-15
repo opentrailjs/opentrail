@@ -67,10 +67,10 @@ It accepts a `Headers` object or a plain object of header values, as strings or 
 | ---------------------------------------- | --------------------------- | ----------------------- |
 | Signed with a listed secret, not too old | The original actor          | `"verified"`            |
 | Changed, malformed or signed elsewhere   | `{ type: "system", id: "system" }` | `"invalid"`      |
-| Older than `contextMaxAge` (default 7 days) | `{ type: "system", id: "system" }` | `"expired"`      |
+| Older than `contextMaxAge` (default `"7d"`) | `{ type: "system", id: "system" }` | `"expired"`      |
 | Missing                                  | The worker's own context    | not set                 |
 
-A refused header also logs a warning. Set `contextMaxAge` in seconds if jobs can wait longer than a week.
+A refused header also logs a warning. Set `contextMaxAge` to a duration such as `"14d"` if jobs can wait longer than a week, or `"5m"` for a shorter window. A plain number is milliseconds.
 
 ## Trace ids
 
@@ -104,6 +104,6 @@ rabbitSource(
 ),
 ```
 
-If one message logs several events, add the action or a step name to each key. A key that comes back with no stored event is logged as usual, and an adapter without `getByIdempotencyKeys` throws a `CONFIG` error when a key is passed.
+If one message logs several events, add the action or a step name to each key. Reusing a key for different work (another organization, action, actor or target) throws a `VALIDATION` error. A key that comes back with no stored event is logged as usual, and an adapter without `getByIdempotencyKeys` throws a `CONFIG` error when a key is passed.
 
 The [queue example](https://github.com/opentrailjs/opentrail/tree/main/examples/queue-memory) runs the whole flow in memory, including a forged message, and the [broker example](https://github.com/opentrailjs/opentrail/tree/main/examples/queue-brokers) runs it through real Kafka and RabbitMQ.

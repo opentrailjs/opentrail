@@ -3,11 +3,13 @@ import type { AdapterRow } from "../../src/adapter";
 import { memoryAdapter } from "../../src/adapters/memory";
 import { canonicalJson, checkpointTable, DEFAULT_CHECKPOINT_TABLE, hashEvent } from "../../src/checkpoint";
 import { OpentrailError } from "../../src/errors";
-import { minIdAt } from "../../src/id";
+import { idTimestamp, minIdAt } from "../../src/id";
 import { opentrail } from "../../src/opentrail";
 import { definePlugin } from "../../src/plugin";
 import { opentrailSchema } from "../../src/schema";
+import { toStoredEvent } from "../../src/stored";
 import type { StoredEvent } from "../../src/types";
+import { idAt } from "./old-events";
 
 const SECRET = "a-checkpoint-secret-of-at-least-32-chars";
 const OTHER = "another-checkpoint-secret-32-chars-long!";
@@ -162,10 +164,56 @@ describe("checkpoints", () => {
     const { audit, rows } = setup();
     await logEvents(audit, 3);
     await audit.checkpoint();
-    const first = rows()[0] as AdapterRow;
-    const forged = { ...structuredClone(first), id: `${first.id.slice(0, -1)}${first.id.endsWith("f") ? "e" : "f"}` };
-    rows().push(forged);
+    // An id from long before the checkpoint can't be a late commit.
+    const forged = { ...structuredClone(rows()[0] as AdapterRow), id: idAt(Date.now() - 2 * 3_600_000) };
+    rows().unshift(forged);
     expect((await audit.verify()).problem).toMatchObject({ kind: "added", checkpoint: 1, eventId: forged.id });
+  });
+
+  it("names an event that committed after its checkpoint as late, and still fails", async () => {
+    const { audit, rows } = setup();
+    await logEvents(audit, 3);
+    await audit.checkpoint();
+    const first = rows()[0] as AdapterRow;
+    // A transaction that began before the checkpoint commits now, with an id inside its range.
+    const late = { ...structuredClone(first), id: minIdAt(idTimestamp(first.id)), targetId: "inv_late" };
+    rows().push(late);
+    rows().sort((a, b) => (a.id < b.id ? -1 : 1));
+    const report = await audit.verify();
+    expect(report.ok).toBe(false);
+    expect(report.problem).toMatchObject({ kind: "late", checkpoint: 1, eventId: late.id });
+    expect(report.problem?.message).toMatch(/checkpoints\.delay/);
+    // A late event next to a change is still reported as the change.
+    (rows().find((r) => r.id !== late.id) as AdapterRow).action = "invoice.deleted";
+    expect((await audit.verify()).problem?.kind).not.toBe("late");
+  });
+
+  it("waits five minutes by default before covering events", async () => {
+    const database = memoryAdapter();
+    const audit = opentrail({ database, checkpoints: { secret: SECRET } });
+    await database.insert([
+      {
+        ...toStoredEvent({
+          id: idAt(Date.now() - 4 * 60_000),
+          occurredAt: new Date(),
+          action: "a.b",
+          outcome: "success",
+          actor: { type: "user", id: "u" },
+          schemaVersion: 1,
+        }),
+      },
+      {
+        ...toStoredEvent({
+          id: idAt(Date.now() - 6 * 60_000),
+          occurredAt: new Date(),
+          action: "a.b",
+          outcome: "success",
+          actor: { type: "user", id: "u" },
+          schemaVersion: 1,
+        }),
+      },
+    ]);
+    expect((await audit.checkpoint()).created.map((c) => c.count)).toEqual([1]);
   });
 
   it("notices a checkpoint that was changed, removed or not signed with the secret", async () => {

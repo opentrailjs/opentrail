@@ -10,7 +10,7 @@ import {
   type TableDef,
 } from "../index";
 import { type AnyPrisma, delegateName, readProvider } from "./client";
-import { generatePrismaModel, modelNameFor } from "./generate";
+import { type GenerateProvider, generatePrismaModel, modelNameFor } from "./generate";
 
 export interface PrismaAdapterOptions extends AdapterOptions {
   /**
@@ -18,6 +18,11 @@ export interface PrismaAdapterOptions extends AdapterOptions {
    * table name in PascalCase when you set `tableName` (`team_audit` becomes `TeamAudit`).
    */
   model?: string;
+  /**
+   * `"pg"`, `"mysql"` or `"sqlite"`. Read from the Prisma client when left
+   * out; pass it when Opentrail can't tell (it says so at startup).
+   */
+  provider?: GenerateProvider;
 }
 
 const JSON_FIELDS = ["changes", "context", "metadata"] as const;
@@ -27,6 +32,25 @@ const hasKey = (row: Record<string, unknown>) => row.idempotencyKey !== null && 
 /** Prisma's error for a unique constraint. */
 const isUniqueViolation = (error: unknown) => (error as { code?: unknown } | null)?.code === "P2002";
 const MODEL_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/;
+
+/** The database the client was generated for: given, or read from the client. */
+function prismaProvider(prisma: AnyPrisma, given: GenerateProvider | undefined): GenerateProvider {
+  const found = readProvider(prisma);
+  if (given !== undefined && given !== "pg" && given !== "mysql" && given !== "sqlite") {
+    throw new OpentrailError("CONFIG", `Unknown provider "${String(given)}". Use "pg", "mysql" or "sqlite".`);
+  }
+  if (given && found && given !== found) {
+    throw new OpentrailError("CONFIG", `provider is "${given}", but the Prisma client is for ${found}.`);
+  }
+  const provider = given ?? found;
+  if (!provider) {
+    throw new OpentrailError(
+      "CONFIG",
+      'Couldn\'t tell which database the Prisma client uses. Pass it: prismaAdapter(prisma, { provider: "pg" }) (or "mysql", "sqlite").',
+    );
+  }
+  return provider;
+}
 
 /**
  * Stores Opentrail events with Prisma, in Postgres, MySQL or SQLite.
@@ -55,6 +79,7 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
   };
   // Fail at startup, not on the first event.
   delegate(prisma);
+  const provider = prismaProvider(prisma, options.provider);
 
   let schema: OpentrailSchema = { fields: {}, tables: {} };
   let jsonFields: string[] = [...JSON_FIELDS];
@@ -76,6 +101,7 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
   return createAdapter({
     id: "prisma",
     tableName: options.tableName ?? "audit_event",
+    ...(options.maxParameters !== undefined ? { maxParameters: options.maxParameters } : {}),
     async insert(rows, { tx }) {
       const data = rows.map((row) => {
         const out: Record<string, unknown> = { ...row };
@@ -88,7 +114,6 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
         await d.createMany({ data });
         return;
       }
-      const provider = readProvider(prisma);
       if (provider === "pg" || provider === "mysql") {
         // ON CONFLICT DO NOTHING / INSERT IGNORE under the hood: a repeat never aborts the caller's transaction.
         await d.createMany({ data, skipDuplicates: true });
@@ -130,10 +155,11 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       if (q.organizationId !== undefined) and.push({ organizationId: q.organizationId });
       if (q.traceId !== undefined) and.push({ traceId: q.traceId });
       if (q.outcome !== undefined) and.push({ outcome: q.outcome });
+      // Prisma passes % and _ to LIKE as they are. Postgres and MySQL treat a backslash before them
+      // as "this character itself"; SQLite has no such default, so there they match any text and
+      // the rows are checked again below.
+      const recheck = provider === "sqlite" && q.search !== undefined && /[%_]/.test(q.search);
       if (q.search !== undefined) {
-        // Prisma passes % and _ to LIKE as they are. Postgres and MySQL treat a backslash before them
-        // as "this character itself"; SQLite has no such default, so there they still match any text.
-        const provider = readProvider(prisma);
         const text = provider === "sqlite" ? q.search : q.search.replace(/[\\%_]/g, "\\$&");
         // Postgres compares case by case unless told otherwise; MySQL's and SQLite's LIKE already ignore case.
         const contains = provider === "pg" ? { contains: text, mode: "insensitive" } : { contains: text };
@@ -141,16 +167,32 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       }
       if (q.from !== undefined) and.push({ occurredAt: { gte: q.from } });
       if (q.to !== undefined) and.push({ occurredAt: { lt: q.to } });
-      if (q.cursor !== undefined) {
-        // The id holds the event time, so this lets the database use the time indexes.
-        and.push({ occurredAt: { lte: new Date(idTimestamp(q.cursor)) } });
-        and.push({ id: { lt: q.cursor } });
+      const page = (before: string | undefined, take: number) => {
+        const where = [...and];
+        if (before !== undefined) {
+          // The id holds the event time, so this lets the database use the time indexes.
+          where.push({ occurredAt: { lte: new Date(idTimestamp(before)) } }, { id: { lt: before } });
+        }
+        return delegate(prisma).findMany({
+          where: where.length > 0 ? { AND: where } : {},
+          orderBy: [{ occurredAt: "desc" }, { id: "desc" }],
+          take,
+        }) as Promise<AdapterRow[]>;
+      };
+      if (!recheck) return page(q.cursor, q.limit);
+      const search = (q.search as string).toLowerCase();
+      const matches = (row: AdapterRow) =>
+        SEARCH_FIELDS.some((f) => typeof row[f] === "string" && (row[f] as string).toLowerCase().includes(search));
+      const take = Math.max(q.limit, 100);
+      const found: AdapterRow[] = [];
+      let before = q.cursor;
+      for (;;) {
+        const rows = await page(before, take);
+        found.push(...rows.filter(matches));
+        const last = rows[rows.length - 1];
+        if (found.length >= q.limit || rows.length < take || !last) return found.slice(0, q.limit);
+        before = String(last.id);
       }
-      return (await delegate(prisma).findMany({
-        where: and.length > 0 ? { AND: and } : {},
-        orderBy: [{ occurredAt: "desc" }, { id: "desc" }],
-        take: q.limit,
-      })) as AdapterRow[];
     },
     async get(id) {
       return ((await delegate(prisma).findUnique({ where: { id } })) as AdapterRow | null) ?? null;
@@ -197,7 +239,6 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       for (const [field, f] of Object.entries(def.fields)) {
         if (f.type === "json" && (data[field] === null || data[field] === undefined)) delete data[field];
       }
-      const provider = readProvider(prisma);
       if (provider === "pg" || provider === "mysql") {
         await d.createMany({ data: [data], skipDuplicates: true });
         return;
@@ -219,11 +260,8 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       await d.upsert({ where: { [def.primaryKey]: row[def.primaryKey] }, create: data, update });
     },
     schema: {
-      generate: ({ tableName }) => {
-        const provider = readProvider(prisma);
-        if (!provider) throw new OpentrailError("CONFIG", "Couldn't tell which database the Prisma client uses.");
-        return generatePrismaModel({ provider, tableName, modelName: model, schema });
-      },
+      generate: ({ tableName }) => generatePrismaModel({ provider, tableName, modelName: model, schema }),
+      model,
     },
   });
 }

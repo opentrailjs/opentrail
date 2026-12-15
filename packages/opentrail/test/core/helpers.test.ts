@@ -12,7 +12,7 @@ function request(headers: Record<string, string> = {}) {
 describe("requestContext", () => {
   it("reads IP, user agent and request id", () => {
     const ctx = requestContext(
-      request({ "x-forwarded-for": "203.0.113.7, 10.0.0.1", "user-agent": "test", "x-request-id": "r1" }),
+      request({ "x-forwarded-for": "198.51.100.9, 203.0.113.7", "user-agent": "test", "x-request-id": "r1" }),
     );
     expect(ctx).toEqual({ ip: "203.0.113.7", userAgent: "test", requestId: "r1", traceId: expect.any(String) });
   });
@@ -23,10 +23,42 @@ describe("requestContext", () => {
     expect(requestContext(request({ traceparent: "broken" })).traceId).toMatch(/^[0-9a-f]{32}$/);
   });
 
-  it("prefers cf-connecting-ip and makes a request id when none is sent", () => {
-    const ctx = requestContext(request({ "cf-connecting-ip": "198.51.100.1", "x-forwarded-for": "1.1.1.1" }));
-    expect(ctx.ip).toBe("198.51.100.1");
+  it("takes the forwarded entry the app's own proxy added, not the one the client sent", () => {
+    // The client claims 1.1.1.1; the proxy appends the address it saw.
+    const spoofed = request({ "x-forwarded-for": "1.1.1.1, 203.0.113.7", "cf-connecting-ip": "1.1.1.1" });
+    expect(requestContext(spoofed).ip).toBe("203.0.113.7");
+    const twoProxies = request({ "x-forwarded-for": "1.1.1.1, 203.0.113.7, 10.0.0.2" });
+    expect(requestContext(twoProxies, { clientIp: { hops: 2 } }).ip).toBe("203.0.113.7");
+    expect(requestContext(request({ "x-forwarded-for": "10.0.0.2" }), { clientIp: { hops: 2 } }).ip).toBeUndefined();
+    expect(requestContext(request({ "x-real-ip": "203.0.113.7" })).ip).toBe("203.0.113.7");
+  });
+
+  it("reads a named header or a function only when asked", () => {
+    const cf = request({ "cf-connecting-ip": "198.51.100.1", "x-forwarded-for": "1.1.1.1", "x-real-ip": "1.1.1.1" });
+    expect(requestContext(cf, { clientIp: { header: "cf-connecting-ip" } }).ip).toBe("198.51.100.1");
+    expect(requestContext(request({ "x-real-ip": "1.1.1.1" }), { clientIp: { header: "cf-connecting-ip" } }).ip).toBe(
+      undefined,
+    );
+    expect(requestContext(cf, { clientIp: (h) => h.get("cf-connecting-ip") }).ip).toBe("198.51.100.1");
+    expect(() => requestContext(cf, { clientIp: { hops: 0 } })).toThrow(/hops/);
+  });
+
+  it("keeps only something that is an IP address, without port or brackets", () => {
+    const ip = (value: string) => requestContext(request({ "x-forwarded-for": value })).ip;
+    expect(ip("203.0.113.7:5678")).toBe("203.0.113.7");
+    expect(ip("[2001:db8::1]:443")).toBe("2001:db8::1");
+    expect(ip("::ffff:203.0.113.7")).toBe("::ffff:203.0.113.7");
+    for (const bad of ["unknown", "<script>", "999.1.1.1", "1.2.3", "2001:db8::1::2", "12345::1", "", "1.2.3.4, "]) {
+      expect(ip(bad), bad).toBeUndefined();
+    }
+  });
+
+  it("caps the request id and user agent, and makes a request id when none is usable", () => {
+    const ctx = requestContext(request({ "x-request-id": "r".repeat(129), "user-agent": "u".repeat(600) }));
     expect(ctx.requestId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(ctx.userAgent).toHaveLength(512);
+    expect(requestContext(request({ "x-request-id": "has space" })).requestId).not.toBe("has space");
+    expect(requestContext(request({ "x-request-id": "r".repeat(128) })).requestId).toBe("r".repeat(128));
   });
 });
 
@@ -37,8 +69,14 @@ describe("truncateIp", () => {
     ["2001:db8:85a3:8d3:1319:8a2e:370:7348", "2001:db8:85a3::"],
     ["2001:db8::1", "2001:db8:0::"],
     ["fe80::1%eth0", "fe80:0:0::"],
+    ["203.0.113.7:5678", "203.0.113.0"],
+    ["[2001:db8::1]:443", "2001:db8:0::"],
   ])("%s becomes %s", (input, output) => {
     expect(truncateIp(input)).toBe(output);
+  });
+
+  it("gives nothing for a value that is not an IP address", () => {
+    for (const bad of ["unknown", "203.0.113", "a.b.c.d", "1:2:3"]) expect(truncateIp(bad), bad).toBeUndefined();
   });
 });
 

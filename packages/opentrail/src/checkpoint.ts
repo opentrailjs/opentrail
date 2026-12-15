@@ -20,6 +20,13 @@ const KEY_WIDTH = 12;
 const DEFAULT_MAX_CHECKPOINTS = 100;
 const READ_PAGE = 500;
 const ROW_PAGE = 100;
+/** Ids passed to one deleteEvents call, below SQL Server's 2100 and old SQLite's 999 parameters. */
+const DELETE_PAGE = 500;
+/**
+ * How long before a checkpoint's cutoff an added event's id may be made and
+ * still count as committed late rather than added (see `kind: "late"`).
+ */
+const LATE_BOUND = 60 * 60 * 1000;
 
 /** One checkpoint: a signed hash of a run of events, linked to the checkpoint before it. */
 export interface Checkpoint {
@@ -66,6 +73,19 @@ export type VerifyProblem =
   | {
       /** An event appeared inside a range a checkpoint already covers. */
       kind: "added";
+      checkpoint: number;
+      eventId: string;
+      message: string;
+    }
+  | {
+      /**
+       * An event appeared inside a covered range, and everything else in the
+       * range matches. Its id is from shortly before the checkpoint, so it was
+       * most likely a transaction that committed after the checkpoint was
+       * made, or a server with a slow clock: raise `checkpoints.delay`. It
+       * can still be an event someone added, so it fails like `added`.
+       */
+      kind: "late";
       checkpoint: number;
       eventId: string;
       message: string;
@@ -460,8 +480,12 @@ function recordRow(r: RetentionRecord): Record<string, unknown> {
 export interface PruneRequest {
   /** Only checkpoints whose last event is below this id are touched. */
   cutoff: string;
-  /** Events on legal hold, which stay. */
-  held(event: StoredEvent): boolean;
+  /**
+   * Reads the active legal holds and returns a test for the events they
+   * cover, which stay. Called again before each checkpoint's events are
+   * removed, so a hold placed during a long run is honoured.
+   */
+  holds(): Promise<(event: StoredEvent) => boolean>;
   /** Called with each batch just before it is removed. */
   archive?(events: StoredEvent[]): Promise<void>;
   /** Stop once this many events were removed. */
@@ -703,6 +727,45 @@ export function createCheckpoints(deps: Deps) {
     };
   }
 
+  /**
+   * Whether an event missing from a checkpoint may have committed late: its
+   * id, made by the writer's clock, is at most LATE_BOUND older than the
+   * checkpoint's cutoff. A long transaction or a slow clock gives such an id.
+   * Someone who can write to the database can make one too, so this only
+   * picks the message: the event fails `verify()` either way.
+   */
+  const mayBeLate = (cp: Checkpoint, e: StoredEvent) =>
+    idTimestamp(e.id) >= cp.createdAt.getTime() - delay - LATE_BOUND;
+
+  const lateProblem = (cp: Checkpoint, id: string): VerifyProblem => ({
+    kind: "late",
+    checkpoint: cp.seq,
+    eventId: id,
+    message:
+      `Event ${id} is inside the range of checkpoint ${cp.seq} but wasn't there when the checkpoint was made. ` +
+      "Most likely its transaction committed after the checkpoint, or the server that wrote it has a slow clock: " +
+      "set checkpoints.delay above your longest transaction plus clock skew. Otherwise someone added it.",
+  });
+
+  /**
+   * When the only difference is events added to the range, each of which may
+   * have committed late, names the first. The other events must still give
+   * the checkpoint's root exactly, so nothing changed or deleted hides here.
+   */
+  async function onlyLate(
+    cp: Checkpoint,
+    digests: string[],
+    range: StoredEvent[],
+    hashed: Hashed,
+  ): Promise<VerifyProblem | null> {
+    const known = new Set(digests);
+    const added = range.filter((_, i) => !known.has(hashed.digests[i] as string));
+    if (added.length === 0 || !added.every((e) => mayBeLate(cp, e))) return null;
+    const rest = range.filter((_, i) => known.has(hashed.digests[i] as string));
+    if (rest.length !== cp.count || (await hashEvents(rest)).root !== cp.root) return null;
+    return lateProblem(cp, (added[0] as StoredEvent).id);
+  }
+
   interface Matched {
     event: StoredEvent;
     /** Its place in the checkpoint's range. */
@@ -725,6 +788,8 @@ export function createCheckpoints(deps: Deps) {
     const hashed = await hashEvents(range);
     if (!record) {
       if (hashed.root !== cp.root || range.length !== cp.count) {
+        const late = await onlyLate(cp, digests, range, hashed);
+        if (late) return { problem: late };
         const now = range.map((e, i) => ({ id: e.id, digest: hashed.digests[i] as string }));
         return {
           problem: locate(cp.seq, now, digests) ?? {
@@ -737,9 +802,16 @@ export function createCheckpoints(deps: Deps) {
       return { matched: range.map((event, i) => ({ event, i, hash: hashed.hashes[i] as string })) };
     }
     const matched: Matched[] = [];
+    const known = new Set(digests);
+    // An event the checkpoint never had that may have committed late. The rest are still checked.
+    let late: StoredEvent | undefined;
     let i = 0;
     for (let j = 0; j < range.length; j++) {
       const event = range[j] as StoredEvent;
+      if (!known.has(hashed.digests[j] as string) && mayBeLate(cp, event)) {
+        late ??= event;
+        continue;
+      }
       while (i < digests.length && digests[i] !== hashed.digests[j]) i++;
       if (i >= digests.length) {
         return {
@@ -781,6 +853,7 @@ export function createCheckpoints(deps: Deps) {
         };
       }
     }
+    if (late) return { problem: lateProblem(cp, late.id) };
     return { matched };
   }
 
@@ -819,6 +892,12 @@ export function createCheckpoints(deps: Deps) {
     return report();
   }
 
+  /** Whether any event is still in the checkpoint's range. */
+  async function anyLeft(adapter: CheckpointAdapter, cp: Checkpoint): Promise<boolean> {
+    const [first] = await adapter.readAfter(cp.afterId === null ? { limit: 1 } : { after: cp.afterId, limit: 1 });
+    return first !== undefined && first.id <= cp.toId;
+  }
+
   /**
    * Removes the events of whole checkpoints older than the cutoff, except
    * those on legal hold. Each range is checked first, so retention never
@@ -854,14 +933,16 @@ export function createCheckpoints(deps: Deps) {
       const found = await recordFor(cp);
       if ("problem" in found) return result({ problem: found.problem });
       const { record } = found;
-      if (record && record.kept.length === 0) continue;
+      // Retention removed every event of this range before, unless that delete failed half way.
+      if (record && record.kept.length === 0 && !(await anyLeft(adapter, cp))) continue;
       if (removed >= req.maxEvents) return result({ done: false });
       const range = await readRange(adapter, cp.afterId, cp.toId);
       const checkedRange = await checkRange(cp, digests, record, range);
       if ("problem" in checkedRange) return result({ problem: checkedRange.problem });
+      const isHeld = await req.holds();
       const keep: Matched[] = [];
       const remove: Matched[] = [];
-      for (const m of checkedRange.matched) (req.held(m.event) ? keep : remove).push(m);
+      for (const m of checkedRange.matched) (isHeld(m.event) ? keep : remove).push(m);
       held += keep.length;
       if (remove.length === 0) continue;
       await req.archive?.(remove.map((m) => m.event));
@@ -887,7 +968,11 @@ export function createCheckpoints(deps: Deps) {
       if (!back) throw new OpentrailError("WRITE_FAILED", `The retention record ${rec.key} wasn't stored in ${table}.`);
       // Another prune wrote this record first, and removes these events itself.
       if (back.hash !== rec.hash) continue;
-      removed += await adapter.deleteEvents(remove.map((m) => m.event.id));
+      // If a delete fails, the record already says these events go: the next run sees them left and removes them.
+      const ids = remove.map((m) => m.event.id);
+      for (let k = 0; k < ids.length; k += DELETE_PAGE) {
+        removed += await adapter.deleteEvents(ids.slice(k, k + DELETE_PAGE));
+      }
     }
     // Every checkpoint is old enough. Old events after the newest one wait for the next checkpoint.
     const [next] = await adapter.readAfter(prev ? { after: prev.toId, limit: 1 } : { limit: 1 });

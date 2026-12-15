@@ -22,7 +22,7 @@ export const audit = opentrail({
 });
 ```
 
-Checkpoints are stored in an `audit_checkpoint` table. Create it with the CLI, then run your migration as usual:
+Checkpoints are stored in an `audit_checkpoint` table. With [retention](/docs/retention) on too, each removal of old events is recorded and signed in an `audit_retention` table, so `verify` can tell events retention removed from events someone deleted. Create the tables with the CLI, then run your migration as usual:
 
 <Run command="opentrail generate --provider pg --config lib/audit.ts" />
 
@@ -47,7 +47,7 @@ Or from a terminal or a cron job, with the CLI:
 | `secret`             |                    | Signs each checkpoint. Required. A list rotates: the first one signs, all of them verify |
 | `tableName`          | `audit_checkpoint` | The checkpoint table                                                    |
 | `maxEvents`          | `1000`             | Most events in one checkpoint, up to 10000                              |
-| `delay`              | `"1m"`             | Only events older than this are covered, so a transaction that commits a little late isn't missed |
+| `delay`              | `"5m"`             | Only events older than this are covered, so a transaction that commits late, or a server with a slow clock, isn't missed. Keep it above your longest transaction plus clock skew |
 
 Two processes can run `checkpoint()` at the same time. Only one of them stores each checkpoint, and the other carries on from it.
 
@@ -75,6 +75,7 @@ Everything before it checked out: 16 checkpoints and 15,904 events.
 | -------------- | --------------------------------------------------------------------- |
 | `changed`      | An event's values differ from when it was covered                     |
 | `added`        | An event appeared inside a range a checkpoint already covers          |
+| `late`         | Like `added`, but the event's id is from shortly before the checkpoint, so most likely its transaction committed late or its server's clock is slow. Raise `delay`. It still fails, because someone could have added it |
 | `deleted`      | An event a checkpoint covers is gone. `after` and `before` name its neighbours |
 | `checkpoint`   | A checkpoint is missing, was changed, or wasn't signed with your secret |
 | `retention`    | A record of events [retention](/docs/retention) removed was changed or wasn't signed with your secret |
@@ -101,7 +102,7 @@ The guard is a small SQL migration of triggers. Write it with the CLI:
 
 <Run command="opentrail guard --provider pg --config lib/audit.ts" />
 
-It writes `./audit-guard.sql`. Add it as a migration of its own, for example with `npx drizzle-kit generate --custom` or `npx prisma migrate dev --create-only`, and paste the SQL in. With `--config`, it also covers the checkpoint table, and on MySQL it knows your plugin columns.
+It writes `./audit-guard.sql`. Add it as a migration of its own, for example with `npx drizzle-kit generate --custom` or `npx prisma migrate dev --create-only`, and paste the SQL in. With `--config`, it also covers the checkpoint table and the retention record table, and on MySQL it knows your plugin columns.
 
 After that, every `UPDATE`, `DELETE` and, on Postgres, `TRUNCATE` on the audit tables fails with an error. New events, a repeated `idempotencyKey` and new checkpoints still go through.
 
@@ -117,10 +118,10 @@ On MySQL, run the migration as a user with the `TRIGGER` privilege. With binary 
 
 A user who owns the table can drop the trigger. So:
 
-- Give the app's database user only `INSERT` and `SELECT` on the audit tables, and keep the owner for migrations.
+- Give the app's database role only `INSERT` and `SELECT` on the event table, not `UPDATE`, and keep the owner for migrations. Only the role that runs `prune()` needs `DELETE` on it. The delivery, legal-hold and subject-key tables, if you use those features, also need `UPDATE`.
 - Keep checkpoints on. They catch changes made by anyone who got past the guard.
 - Delete old events with [retention](/docs/retention), which works with the guard and checkpoints. Without it, the guard also blocks your own cleanup jobs.
 
 ## Your own adapter
 
-Checkpoints need four methods on the adapter: `readAfter`, `getRow`, `readRows` and `insertRow`. The memory, Drizzle and Prisma adapters have them. See [Adapters](/docs/adapters).
+Checkpoints need four methods on the adapter: `readAfter`, `getRow`, `readRows` and `insertRow`. The memory, Drizzle, Prisma and Kysely adapters have them. See [Adapters](/docs/adapters).

@@ -171,6 +171,9 @@ describe("GET /feed", () => {
     ["limit=ten", "limit"],
     ["limit=0", "limit"],
     ["from=yesterday", "from"],
+    ["from=1", "from"],
+    ["to=2026-12-01T09:00:00", "to"],
+    [Array.from({ length: 51 }, (_, i) => `action=a.b${i}`).join("&"), "50 actions"],
     ["actorType=robot&actorId=x", "actorType"],
     ["actorType=user", "actorType needs actorId"],
     ["cursor=not-a-cursor", "cursor"],
@@ -180,6 +183,26 @@ describe("GET /feed", () => {
     expect(res.status).toBe(400);
     const body = (await res.json()) as { error: { message: string } };
     expect(body.error.message).toContain(message);
+  });
+
+  it("accepts ISO 8601 dates with a time zone", async () => {
+    const { audit } = setup({ authorize: () => true });
+    await seed(audit);
+    for (const qs of ["from=2020-01-01", "from=2020-01-01T00:00:00Z", "from=2020-01-01T03:00:00.5%2B03:00"]) {
+      const res = await audit.handler(get(`/api/audit/feed?${qs}`));
+      expect(res.status, qs).toBe(200);
+      expect(((await res.json()) as FeedResponse).events, qs).toHaveLength(4);
+    }
+  });
+
+  it("refuses a caller authorize turns away before telling it what is wrong with the query", async () => {
+    const authorize = vi.fn<Authorize>(() => false);
+    const { audit } = setup({ authorize });
+    for (const path of ["/api/audit/feed?limit=ten", "/api/audit/export?format=xml", "/api/audit/actions?from=x"]) {
+      expect((await audit.handler(get(path))).status, path).toBe(403);
+    }
+    // authorize saw only the endpoint, as the query didn't parse.
+    expect(authorize).toHaveBeenCalledWith(expect.any(Request), { endpoint: "feed", params: {} });
   });
 
   it("caps the page at 100 events", async () => {
@@ -339,6 +362,38 @@ describe("per-user limit", () => {
     expect((await audit.handler(get(`/api/audit/events/${event?.id}`))).status).toBe(403);
   });
 
+  it.each([
+    ["a session object", Object.assign(Object.create({ user: {} }), { organizationId: "org_a" })],
+    ["a Response", new Response("ok")],
+    ["an array", []],
+    ["a Date", new Date()],
+    ["a string", "yes"],
+    ["a number", 1],
+  ])("refuses %s instead of reading every organization", async (_name, result) => {
+    const { audit } = setup({ authorize: () => result as never });
+    await seed(audit);
+    expect((await audit.handler(get("/api/audit/feed"))).status).toBe(403);
+  });
+
+  it("answers 500 for a scope with an unknown key, so a typo never widens a read", async () => {
+    const { audit, logger } = setup({ authorize: () => ({ orgId: "org_a" }) as never });
+    await seed(audit);
+    expect((await audit.handler(get("/api/audit/feed"))).status).toBe(500);
+    expect(String(logger.warn.mock.calls[0]?.[1])).toMatch(/unknown keys: orgId/);
+  });
+
+  it("reads numeric ids as text", async () => {
+    const { audit } = setup({ authorize: () => ({ organizationId: 7, actorId: 12n }) as never });
+    await audit.log({
+      action: "report.generated",
+      actor: { type: "user", id: 12 as never },
+      organizationId: 7 as never,
+    });
+    await audit.log({ action: "report.generated", actor: { type: "user", id: "13" }, organizationId: "7" });
+    const body = (await (await audit.handler(get("/api/audit/feed"))).json()) as FeedResponse;
+    expect(body.events.map((e) => [e.actor.id, e.organizationId])).toEqual([["12", "7"]]);
+  });
+
   it("answers 500 for an actorType without an actorId, or one that isn't known", async () => {
     for (const result of [{ actorType: "user" as const }, { actorId: "u_alice", actorType: "robot" as "user" }]) {
       const { audit, logger } = setup({ authorize: () => result });
@@ -422,6 +477,21 @@ describe("explorer filters", () => {
     const lines = (await res.text()).trim().split("\n");
     expect(lines).toHaveLength(1);
     expect(JSON.parse(lines[0] as string).actor.id).toBe("u_bob");
+  });
+
+  it("names limit when the export limit is 0", async () => {
+    const { audit } = setup({ authorize: () => true });
+    const res = await audit.handler(get("/api/audit/export?limit=0"));
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: { message: string } }).error.message).toMatch(/^limit/);
+  });
+
+  it("starts a CSV with a byte order mark, so spreadsheets read UTF-8 text such as Amharic", async () => {
+    const { audit } = setup({ authorize: () => true });
+    await audit.log({ action: "report.generated", actor: { type: "user", id: "u1", name: "አበበ" } });
+    const bytes = new Uint8Array(await (await audit.handler(get("/api/audit/export"))).arrayBuffer());
+    expect([...bytes.slice(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+    expect(new TextDecoder().decode(bytes)).toContain("አበበ");
   });
 });
 

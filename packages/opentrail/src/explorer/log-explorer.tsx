@@ -361,6 +361,12 @@ export function LogExplorer({
         </div>
       )}
       {body}
+      {feed.status === "success" && feed.error && (
+        // "Load more" or a refresh failed; the events on screen stay.
+        <p data-opentrail="explorer-state" data-state="error" role="alert">
+          Couldn't load more events.
+        </p>
+      )}
       {feed.hasMore && feed.status === "success" && (
         <button
           type="button"

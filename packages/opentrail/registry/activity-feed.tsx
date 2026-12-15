@@ -130,6 +130,11 @@ export function ActivityFeed({ client, showTarget, refreshInterval, className, .
           );
         })}
       </ol>
+      {feed.error && (
+        <p role="alert" className="mt-4 text-sm text-destructive">
+          Couldn't load more activity.
+        </p>
+      )}
       {feed.hasMore && (
         <button
           type="button"

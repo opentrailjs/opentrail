@@ -145,6 +145,8 @@ export interface AdapterQueryResult {
 export interface OpentrailAdapter {
   /** "drizzle", "prisma", "memory", ... */
   id: string;
+  /** The event table's name, when the adapter has one. The CLI's `generate` and `guard` default to it. */
+  tableName?: string;
   /**
    * Stores events. An event whose `idempotencyKey` is already stored, or comes
    * twice in `events`, is skipped without an error, inside a transaction too.
@@ -161,6 +163,8 @@ export interface OpentrailAdapter {
   /** Used by the CLI to generate the table, and by `opentrail migrate` when the adapter can change the database. */
   schema?: {
     generate(opts: { tableName: string }): string;
+    /** Prisma only: the model that holds the events, for `opentrail generate --adapter prisma`. */
+    model?: string;
     /** What the database is missing (tables, columns), as SQL, and a way to apply it. */
     migrate?(): Promise<{ statements: string[]; notes: string[]; run(): Promise<void> }>;
   };

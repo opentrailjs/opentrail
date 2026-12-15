@@ -4,7 +4,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport as InMemoryTransportV2, McpServer as McpServerV2 } from "@modelcontextprotocol/server";
 import { generateText, jsonSchema, streamText, tool } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { defineActions } from "../../src/actions";
 import { memoryAdapter } from "../../src/adapters/memory";
@@ -84,6 +84,31 @@ describe("auditTool", () => {
     expect(call).toMatchObject({ outcome: "failure", actor: { type: "agent", id: "billing-bot" } });
     expect(call?.metadata?.error).toBe("Card declined");
     expect(call?.actor.onBehalfOf).toBeUndefined();
+  });
+
+  it("never lets a failed log replace the tool's result or error", async () => {
+    const logger = { warn: vi.fn() };
+    // strictActions refuses tool.called, so every log of the call fails.
+    const audit = opentrail({
+      database: memoryAdapter(),
+      onError: "throw",
+      strictActions: true,
+      actions: defineActions({ "invoice.sent": {} }),
+      logger,
+    });
+    const ok = auditTool(audit, "ok", () => "done", { agent: bot });
+    const bad = auditTool(
+      audit,
+      "bad",
+      () => {
+        throw new Error("Card declined");
+      },
+      { agent: bot },
+    );
+    await expect(ok({})).resolves.toBe("done");
+    await expect(bad({})).rejects.toThrow("Card declined");
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('the "bad" tool call'), expect.any(Error));
   });
 
   it("names actions per tool, adds a target and metadata, and can leave out arguments", async () => {
@@ -263,6 +288,36 @@ describe("opentrailTools (AI SDK)", () => {
   });
 });
 
+describe("streaming tools stopped early", () => {
+  it("closes the tool's stream and logs the call when the caller stops reading", async () => {
+    const audit = make();
+    let closed = false;
+    const tools = opentrailTools(
+      audit,
+      {
+        report: {
+          async *execute() {
+            try {
+              yield 1;
+              yield 2;
+              yield 3;
+            } finally {
+              closed = true;
+            }
+          },
+        },
+      },
+      { agent: bot },
+    );
+    for await (const value of (tools.report.execute as () => AsyncIterable<unknown>)()) {
+      if (value === 2) break;
+    }
+    expect(closed).toBe(true);
+    const [call] = await events(audit);
+    expect(call).toMatchObject({ outcome: "success", metadata: { tool: "report", stoppedEarly: true } });
+  });
+});
+
 async function connectV1(server: McpServer, clientName = "claude-desktop") {
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: clientName, version: "1.0.0" });
@@ -297,11 +352,14 @@ describe("opentrailMcp (MCP SDK version 1)", () => {
     expect(result.content).toEqual([{ type: "text", text: "Sent inv_1" }]);
 
     const [inner, call] = await events(audit);
-    expect(inner).toMatchObject({ action: "invoice.sent", actor: { type: "agent", id: "claude-desktop" } });
+    expect(inner).toMatchObject({
+      action: "invoice.sent",
+      actor: { type: "agent", id: "unverified:claude-desktop", name: "claude-desktop" },
+    });
     expect(call).toMatchObject({
       action: "tool.called",
       outcome: "success",
-      actor: { type: "agent", id: "claude-desktop" },
+      actor: { type: "agent", id: "unverified:claude-desktop", name: "claude-desktop" },
       context: { source: "mcp" },
       metadata: { tool: "send_invoice", arguments: { id: "inv_1", token: "[REDACTED]" } },
     });

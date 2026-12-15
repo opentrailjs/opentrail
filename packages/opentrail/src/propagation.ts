@@ -7,8 +7,8 @@ export const CONTEXT_HEADER = "opentrail-context";
 /** Shortest secret accepted, in characters. 32 random characters is about 190 bits. */
 export const MIN_SECRET_LENGTH = 32;
 
-/** Default `contextMaxAge`: 7 days, because a job can wait in a queue for a while. */
-export const DEFAULT_CONTEXT_MAX_AGE = 7 * 24 * 60 * 60;
+/** Default `contextMaxAge`, because a job can wait in a queue for a while. */
+export const DEFAULT_CONTEXT_MAX_AGE = "7d";
 
 /** A header older than this many seconds in the future is refused, to allow for small clock differences. */
 const CLOCK_SKEW = 60;
@@ -16,7 +16,10 @@ const CLOCK_SKEW = 60;
 const VERSION = "v1";
 const ACTOR_TYPES: readonly ActorType[] = ["user", "system", "api_key", "agent"];
 
-/** What the header carries. Short keys keep it small. */
+/**
+ * What the header carries. Short keys keep it small. It is signed, not
+ * encrypted: anyone who sees the message can read the actor, organization and IP.
+ */
 interface Payload {
   /** Issued at, seconds since the epoch. */
   iat: number;
@@ -115,10 +118,9 @@ export function normalizeSecrets(
  * secret is accepted when checking, so a secret can be rotated without
  * rejecting messages already in a queue.
  */
-export function createContextSigner(secrets: readonly string[], maxAge: number): ContextSigner {
-  if (!Number.isFinite(maxAge) || maxAge <= 0) {
-    throw new OpentrailError("CONFIG", "contextMaxAge must be a positive number of seconds.");
-  }
+export function createContextSigner(secrets: readonly string[], maxAgeMs: number): ContextSigner {
+  if (!(maxAgeMs >= 1000)) throw new OpentrailError("CONFIG", "contextMaxAge must be at least 1s.");
+  const maxAge = maxAgeMs / 1000;
   let keys: Promise<CryptoKey[]> | undefined;
   const getKeys = () => {
     keys ??= Promise.all(

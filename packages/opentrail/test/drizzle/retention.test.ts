@@ -97,6 +97,37 @@ for (const target of testDatabases) {
       expect((await audit.verify()).problem).toMatchObject({ kind: "deleted", checkpoint: 2 });
     });
 
+    it("removes a checkpoint larger than the database's parameter limit, after a failed delete", async () => {
+      if (!tdb) {
+        tdb = await openDatabase(target);
+        open.push(tdb);
+      }
+      await tdb.createTables(tables);
+      const database = drizzleAdapter(tdb.db, { tableName: TABLE });
+      const deleteEvents = database.deleteEvents?.bind(database) as (ids: string[]) => Promise<number>;
+      let fail = true;
+      const audit = opentrail({
+        database: {
+          ...database,
+          deleteEvents: async (ids) => {
+            if (fail) {
+              fail = false;
+              throw new Error("timeout");
+            }
+            return deleteEvents(ids);
+          },
+        },
+        retention: { keep: "365d", tableName: RECORDS, holdTableName: HOLDS, maxEvents: 5000 },
+        checkpoints: { secret: SECRET, tableName: CHECKPOINTS, delay: 0, maxEvents: 2200 },
+      });
+      // More ids than SQL Server (2100) or older SQLite (999) take in one statement.
+      await database.insert(oldEvents(2200, 400));
+      expect((await audit.checkpoint()).created.map((c) => c.count)).toEqual([2200]);
+      await expect(audit.prune()).rejects.toThrow("timeout");
+      expect(await audit.prune()).toMatchObject({ ok: true, removed: 2200, done: true });
+      expect(await audit.verify()).toMatchObject({ ok: true, removed: 2200 });
+    });
+
     it("prunes and exports without checkpoints", async () => {
       const { audit } = await setup({ guard: true, checkpoints: false });
       const before = await new Response(await audit.export({ format: "csv", organizationId: "org_1" })).text();

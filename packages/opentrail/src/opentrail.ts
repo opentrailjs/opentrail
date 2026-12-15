@@ -19,10 +19,10 @@ import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
 import type { ExportFormat } from "./export";
 import type { Authorize } from "./handler";
-import { generateId, isEventId } from "./id";
+import { generateId, idTimestamp, isEventId } from "./id";
 import type { EraseOptions, EraseResult } from "./personal-data";
 import { ERASE_ACTION, type PersonalDataOptions, resolvePersonalDataOptions } from "./personal-data-config";
-import type { Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
+import type { Duration, Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
 import {
   CONTEXT_HEADER,
   createContextSigner,
@@ -65,7 +65,10 @@ export interface OpentrailOptions {
   redact?: RedactOptions;
   /** How to keep IP addresses: as given, with the last part dropped, or not at all. Default `"full"`. */
   ip?: "full" | "truncate" | "off";
-  /** What a failed write does outside a transaction. Default `"warn"`. */
+  /**
+   * What a failed write does outside a transaction. Default `"warn"`. An event
+   * that is not valid (a bug in the calling code) always throws.
+   */
   onError?: "warn" | "throw";
   plugins?: readonly OpentrailPlugin[];
   /** Where warnings go. Default `console`. */
@@ -84,8 +87,8 @@ export interface OpentrailOptions {
    * Pass a list to rotate: the first one signs, all of them are accepted.
    */
   contextSecret?: string | readonly string[];
-  /** How long a context header stays valid, in seconds. Default 7 days. */
-  contextMaxAge?: number;
+  /** How long a context header stays valid, e.g. `"14d"`. Default `"7d"`. */
+  contextMaxAge?: Duration;
   /** How `audit.deliver()` sends events to sink plugins. */
   delivery?: DeliveryOptions;
   /**
@@ -157,6 +160,8 @@ export type LogInput<O, A extends string> = {
    * is delivered twice. A second `log()` with the same key stores nothing and
    * returns the event already stored. Keys are unique across the whole table,
    * so build one from what names the work: `\`${message.id}:invoice.charged\``.
+   * A key already used for another event (another organization, action, actor
+   * or target) throws.
    */
   idempotencyKey?: string;
 } & TargetFor<O, A>;
@@ -230,9 +235,10 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
   contextHeaders(): Promise<Record<typeof CONTEXT_HEADER, string>>;
   /**
    * Checks the context header in `headers` and runs `fn` with that context,
-   * so events in a worker get the person who started the work. A header that
-   * is missing a valid signature or too old is not trusted: events record the
-   * system actor and `context.contextHeader` says why.
+   * so events in a worker get the person who started the work. The header's
+   * context replaces the current one. A header that is missing a valid
+   * signature or too old is not trusted: events record the system actor and
+   * `context.contextHeader` says why. With no header, the current context stays.
    */
   withHeaders<T>(headers: HeaderSource | null | undefined, fn: () => T, opts?: WithHeadersOptions): Promise<Awaited<T>>;
   /**
@@ -347,7 +353,7 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
 const SYSTEM_ACTOR: Actor = { type: "system", id: "system" };
 const ACTOR_TYPES: readonly ActorType[] = ["user", "system", "api_key", "agent"];
 const MAX_LIMIT = 100;
-/** Trace ids and idempotency keys are stored in columns of this many characters. */
+/** Ids, actions, trace ids and idempotency keys are stored in columns of this many characters. */
 const MAX_KEY_LENGTH = 255;
 const DEFAULT_LIMIT = 50;
 
@@ -388,6 +394,19 @@ function validate(event: AuditEvent, options: OpentrailOptions): void {
   if (event.organizationId !== undefined && !isNonEmptyString(event.organizationId)) {
     fail("organizationId must be a non-empty string.");
   }
+  // These are stored in columns of 255 characters.
+  for (const [name, value] of [
+    ["action", event.action],
+    ["actor.id", event.actor.id],
+    ["actor.onBehalfOf", event.actor.onBehalfOf],
+    ["target.type", event.target?.type],
+    ["target.id", event.target?.id],
+    ["organizationId", event.organizationId],
+  ] as const) {
+    if (typeof value === "string" && value.length > MAX_KEY_LENGTH) {
+      fail(`${name} must be at most ${MAX_KEY_LENGTH} characters.`);
+    }
+  }
   const traceId = event.context?.traceId;
   if (traceId !== undefined && (!isNonEmptyString(traceId) || traceId.length > MAX_KEY_LENGTH)) {
     fail(`context.traceId must be a non-empty string of at most ${MAX_KEY_LENGTH} characters.`);
@@ -398,6 +417,27 @@ function validate(event: AuditEvent, options: OpentrailOptions): void {
   ) {
     fail(`idempotencyKey must be a non-empty string of at most ${MAX_KEY_LENGTH} characters.`);
   }
+}
+
+/** Numeric ids, such as a serial or bigint primary key, are stored as text. */
+function asId<T>(value: T): T {
+  return (typeof value === "number" || typeof value === "bigint" ? String(value) : value) as T;
+}
+
+const keyReused = () =>
+  new OpentrailError(
+    "VALIDATION",
+    "idempotencyKey already used for a different event (another organization, action, actor or target).",
+  );
+
+/** Whether a stored event with the same idempotency key is the same piece of work. */
+function sameWork(a: StoredEvent, b: StoredEvent): boolean {
+  return (
+    a.organizationId === b.organizationId &&
+    a.action === b.action &&
+    a.actorId === b.actorId &&
+    a.targetId === b.targetId
+  );
 }
 
 function withoutUndefined<T extends object>(obj: T): T | undefined {
@@ -423,7 +463,9 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   const redactor = createRedactor(options.redact);
   const ipMode = options.ip ?? "full";
   const secrets = normalizeSecrets(options.contextSecret);
-  const signer = secrets ? createContextSigner(secrets, options.contextMaxAge ?? DEFAULT_CONTEXT_MAX_AGE) : undefined;
+  const signer = secrets
+    ? createContextSigner(secrets, parseDuration(options.contextMaxAge ?? DEFAULT_CONTEXT_MAX_AGE, "contextMaxAge"))
+    : undefined;
   function requireSigner(method: string) {
     if (!signer) {
       throw new OpentrailError(
@@ -473,11 +515,13 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       actor: { ...(input.actor ?? ctx?.actor ?? SYSTEM_ACTOR) },
       schemaVersion: 1,
     };
-    if (input.target) event.target = { ...input.target };
+    event.actor.id = asId(event.actor.id);
+    if (event.actor.onBehalfOf !== undefined) event.actor.onBehalfOf = asId(event.actor.onBehalfOf);
+    if (input.target) event.target = { ...input.target, id: asId(input.target.id) };
     if (input.changes) event.changes = input.changes;
     if (context) event.context = context;
     const organizationId = input.organizationId ?? ctx?.organizationId;
-    if (organizationId !== undefined) event.organizationId = organizationId;
+    if (organizationId !== undefined) event.organizationId = asId(organizationId);
     if (input.metadata) event.metadata = input.metadata;
     if (input.fields) event.fields = { ...input.fields };
     if (input.idempotencyKey !== undefined) event.idempotencyKey = input.idempotencyKey;
@@ -494,11 +538,27 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       } catch (cause) {
         throw new OpentrailError("PLUGIN", `Plugin "${p.id}" failed in its before hook.`, { cause });
       }
+      // Delivery and checkpoints read events in id order, so the time must be the one in the id.
+      if (event && !(event.occurredAt instanceof Date && event.occurredAt.getTime() === idTimestamp(event.id))) {
+        throw new OpentrailError(
+          "VALIDATION",
+          `Plugin "${p.id}" changed occurredAt or id: occurredAt must be the time in the id.`,
+        );
+      }
     }
     if (event === null) return null;
     const table = event.target?.type;
     if (event.changes) event.changes = await redactor.redactChanges(event.changes, table);
     if (event.metadata) event.metadata = await redactor.redactValue(event.metadata, table);
+    if (event.fields) {
+      const fields = { ...event.fields };
+      for (const [name, value] of Object.entries(fields)) {
+        if (schema.fields[name]?.type === "json" && Object.hasOwn(schema.fields, name)) {
+          fields[name] = await redactor.redactValue(value, table);
+        }
+      }
+      event.fields = fields;
+    }
     validate(event, options);
     const fieldError = checkFieldValues(event.fields, schema.fields);
     if (fieldError) throw new OpentrailError("VALIDATION", fieldError);
@@ -522,7 +582,10 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       error instanceof OpentrailError
         ? error
         : new OpentrailError("WRITE_FAILED", "Failed to write audit event.", { cause: error });
-    if (opts?.tx !== undefined || options.onError === "throw") throw err;
+    // An invalid event or a missing option is a bug to fix, not an outage to ride out.
+    if (opts?.tx !== undefined || options.onError === "throw" || err.code === "VALIDATION" || err.code === "CONFIG") {
+      throw err;
+    }
     logger.warn(err.message, err.cause ?? "");
   }
 
@@ -551,6 +614,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       if (s.idempotencyKey !== null) {
         const first = firstByKey.get(s.idempotencyKey);
         if (first) {
+          if (!sameWork(first, s)) throw keyReused();
           results.push(first);
           continue;
         }
@@ -562,11 +626,12 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     if (firstByKey.size > 0 && !adapter.getByIdempotencyKeys) {
       throw new OpentrailError(
         "CONFIG",
-        `The "${adapter.id}" adapter doesn't support idempotencyKey. Use the memory, Drizzle or Prisma adapter, or add getByIdempotencyKeys to yours.`,
+        `The "${adapter.id}" adapter doesn't support idempotencyKey. Use the memory, Drizzle, Prisma or Kysely adapter, or add getByIdempotencyKeys to yours.`,
       );
     }
     const txOpts = opts?.tx !== undefined ? { tx: opts.tx } : undefined;
     let inserted = fresh;
+    let reused = false;
     try {
       await adapter.insert(fresh, txOpts);
       if (firstByKey.size > 0 && adapter.getByIdempotencyKeys) {
@@ -576,17 +641,21 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         const replaced = new Map<StoredEvent, StoredEvent>();
         for (const [key, mine] of firstByKey) {
           const existing = byKey.get(key);
-          if (existing && existing.id !== mine.id) replaced.set(mine, existing);
+          if (existing && existing.id !== mine.id) {
+            // Never hand back another tenant's or another action's event.
+            if (sameWork(existing, mine)) replaced.set(mine, existing);
+            else reused = true;
+          }
         }
-        if (replaced.size > 0) {
-          inserted = fresh.filter((e) => !replaced.has(e));
-          results = results.map((e) => replaced.get(e) ?? e);
-        }
+        // Only events whose key holds their own id were stored.
+        inserted = fresh.filter((e) => e.idempotencyKey === null || byKey.get(e.idempotencyKey)?.id === e.id);
+        results = results.map((e) => replaced.get(e) ?? e);
       }
     } catch (cause) {
       throw new OpentrailError("WRITE_FAILED", "Failed to write audit event.", { cause });
     }
     await runAfter(inserted);
+    if (reused) throw keyReused();
     const events = results.map((e) => fromStoredEvent(e));
     // Read back as stored: a part of someone already erased comes back erased.
     return pd ? pd.decrypt(events, opts?.tx) : events;
@@ -800,21 +869,24 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       opts?: WithHeadersOptions,
     ): Promise<Awaited<T>> {
       const s = requireSigner("withHeaders()");
+      const outer = store.get();
       const value = readContextHeader(headers);
-      let restored: RequestContext = {};
+      // A header replaces the outer context: nothing outside may fill in what it left out.
+      let restored: RequestContext | undefined;
       if (value !== undefined) {
         const result = await s.verify(value);
         if (result.status === "verified") {
           restored = { ...result.context, contextHeader: "verified" };
+          restored.actor ??= { ...SYSTEM_ACTOR };
         } else {
-          // Never trust what an unchecked header claims, and don't let an outer actor stand in for it.
           restored = { actor: { ...SYSTEM_ACTOR }, contextHeader: result.status };
           logger.warn(`[opentrail] Ignored a context header that is ${result.status}; events use the system actor.`);
         }
       }
-      if (!restored.traceId && !store.get()?.traceId) restored.traceId = generateTraceId();
-      if (opts?.source !== undefined) restored.source = opts.source;
-      return await store.run(restored, fn);
+      const extra: RequestContext = { traceId: restored?.traceId ?? outer?.traceId ?? generateTraceId() };
+      const source = opts?.source ?? outer?.source;
+      if (source !== undefined) extra.source = source;
+      return await (restored ? store.replace({ ...restored, ...extra }, fn) : store.run(extra, fn));
     },
     handler: async (request) => (await loadHandler())(request),
     deliver: (opts) => delivery.deliver(opts),

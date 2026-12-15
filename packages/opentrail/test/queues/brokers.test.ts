@@ -230,6 +230,55 @@ describe.skipIf(!KAFKA_BROKERS)("Kafka", () => {
   });
 });
 
+describe.skipIf(!KAFKA_BROKERS)("Kafka refusals", () => {
+  const brokers = KAFKA_BROKERS ?? [];
+
+  /** One stored event bigger than the topic takes. */
+  async function bigEvent() {
+    const audit = setup();
+    await audit.log({ action: "report.created", metadata: { body: "x".repeat(5000) } });
+    return (await audit.query()).events;
+  }
+
+  it("KafkaJS: a message too large for the topic is refused for good", async () => {
+    const { Kafka, logLevel } = await import("kafkajs");
+    const kafka = new Kafka({ clientId: "opentrail-test", brokers, logLevel: logLevel.NOTHING });
+    const topic = `opentrail-too-large-kafkajs-${randomUUID()}`;
+    const admin = kafka.admin();
+    await admin.connect();
+    cleanups.push(() => admin.disconnect());
+    await admin.createTopics({
+      topics: [{ topic, numPartitions: 1, configEntries: [{ name: "max.message.bytes", value: "1024" }] }],
+      waitForLeaders: true,
+    });
+    const producer = kafka.producer();
+    await producer.connect();
+    cleanups.push(() => producer.disconnect());
+    const send = kafkaSink({ producer, topic }).sink?.send(await bigEvent(), { attempt: 1 });
+    await expect(send).rejects.toMatchObject({
+      permanent: true,
+      message: expect.stringContaining("MESSAGE_TOO_LARGE"),
+    });
+  });
+
+  it("Confluent's client: a message too large for the topic is refused for good", async () => {
+    const { KafkaJS } = await import("@confluentinc/kafka-javascript");
+    const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers, logLevel: KafkaJS.logLevel.NOTHING } });
+    const topic = `opentrail-too-large-confluent-${randomUUID()}`;
+    const admin = kafka.admin();
+    await admin.connect();
+    cleanups.push(() => admin.disconnect());
+    await admin.createTopics({
+      topics: [{ topic, numPartitions: 1, configEntries: [{ name: "max.message.bytes", value: "1024" }] }],
+    });
+    const producer = kafka.producer();
+    await producer.connect();
+    cleanups.push(() => producer.disconnect());
+    const send = kafkaSink({ producer, topic }).sink?.send(await bigEvent(), { attempt: 1 });
+    await expect(send).rejects.toMatchObject({ permanent: true });
+  });
+});
+
 describe.skipIf(!AMQP_URL)("RabbitMQ", () => {
   it("amqplib: the worker logs the API's actor and trace, and failed jobs are nacked", async () => {
     const amqp = await import("amqplib");
@@ -300,6 +349,22 @@ describe.skipIf(!AMQP_URL)("RabbitMQ", () => {
     expect(await confirmed).toBeFalsy();
     const got = await channel.get(queue, { noAck: true });
     expect(got && typeof got.properties.headers?.[CONTEXT_HEADER]).toBe("string");
+  });
+
+  it("amqplib: rabbitSink fails the batch when the default exchange has no such queue", async () => {
+    const amqp = await import("amqplib");
+    const connection = await amqp.connect(AMQP_URL as string);
+    cleanups.push(() => connection.close());
+    const channel = await connection.createConfirmChannel();
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [rabbitSink({ channel, exchange: "", routingKey: `opentrail-missing-${randomUUID()}` })],
+      logger: { warn: () => {} },
+    });
+    await audit.log({ action: "invoice.created" });
+    const report = (await audit.deliver()).sinks[0];
+    expect(String(report?.error)).toContain("no queue");
+    expect(report?.sent).toBe(0);
   });
 
   it("amqplib: rabbitSink delivers committed events through a topic exchange, confirmed by the broker", async () => {

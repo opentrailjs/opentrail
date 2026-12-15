@@ -3,7 +3,10 @@ import type { RequestContext } from "./types";
 
 export interface ContextStore {
   get(): RequestContext | undefined;
+  /** Runs `fn` with `ctx` merged into the current context. */
   run<T>(ctx: RequestContext, fn: () => T): T;
+  /** Runs `fn` with `ctx` alone, ignoring the current context. */
+  replace<T>(ctx: RequestContext, fn: () => T): T;
 }
 
 function defined<T extends object>(obj: T): Partial<T> {
@@ -29,5 +32,6 @@ export function createContextStore(): ContextStore {
   return {
     get: () => als.getStore(),
     run: (ctx, fn) => als.run(mergeContext(als.getStore(), ctx), fn),
+    replace: (ctx, fn) => als.run(ctx, fn),
   };
 }

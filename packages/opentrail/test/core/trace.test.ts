@@ -153,6 +153,38 @@ describe("idempotency key", () => {
     expect(send.mock.calls[0]?.[0]).toHaveLength(1);
   });
 
+  it("never returns another tenant's event for a reused key", async () => {
+    const db = memoryAdapter();
+    const audit = opentrail({ database: db, logger: { warn: vi.fn() } });
+    const mine = await audit.log({ action: "invoice.charged", organizationId: "org_a", idempotencyKey: "job_1" });
+    for (const other of [
+      { action: "invoice.charged", organizationId: "org_b", idempotencyKey: "job_1" },
+      { action: "invoice.refunded", organizationId: "org_a", idempotencyKey: "job_1" },
+      {
+        action: "invoice.charged",
+        organizationId: "org_a",
+        actor: { type: "user" as const, id: "u2" },
+        idempotencyKey: "job_1",
+      },
+      {
+        action: "invoice.charged",
+        organizationId: "org_a",
+        target: { type: "invoice", id: "i2" },
+        idempotencyKey: "job_1",
+      },
+    ]) {
+      await expect(audit.log(other)).rejects.toThrow(/idempotencyKey already used for a different event/);
+    }
+    // Inside one batch too, before anything is written.
+    await expect(
+      audit.logMany([
+        { action: "invoice.sent", organizationId: "org_a", idempotencyKey: "job_2" },
+        { action: "invoice.sent", organizationId: "org_b", idempotencyKey: "job_2" },
+      ]),
+    ).rejects.toThrow(/different event/);
+    expect(db.events.map((e) => e.id)).toEqual([mine?.id]);
+  });
+
   it("rejects a bad key", async () => {
     const audit = opentrail({ database: memoryAdapter(), onError: "throw" });
     await expect(audit.log({ action: "invoice.charged", idempotencyKey: "" })).rejects.toThrow(/idempotencyKey/);

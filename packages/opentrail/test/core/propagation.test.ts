@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
 import { opentrail } from "../../src/opentrail";
-import { definePlugin } from "../../src/plugin";
+import { type Duration, definePlugin } from "../../src/plugin";
 import { CONTEXT_HEADER, parseTraceparent, readContextHeader } from "../../src/propagation";
 import { requestContext } from "../../src/request";
 
@@ -9,7 +9,7 @@ const SECRET = "test-secret-that-is-at-least-32-characters";
 const OTHER_SECRET = "another-secret-that-is-at-least-32-chars!";
 const quiet = { warn: vi.fn() };
 
-function setup(opts: { secret?: string | string[]; maxAge?: number; ip?: "full" | "truncate" | "off" } = {}) {
+function setup(opts: { secret?: string | string[]; maxAge?: Duration; ip?: "full" | "truncate" | "off" } = {}) {
   const database = memoryAdapter();
   const logger = { warn: vi.fn() };
   const audit = opentrail({
@@ -116,6 +116,48 @@ describe("context headers", () => {
     expect(e?.actor.id).toBe("system");
   });
 
+  it("replaces the outer context with a verified header, which fills in nothing from outside", async () => {
+    const { audit } = setup();
+    const outer = { actor: abebe, organizationId: "org_outer", ip: "198.51.100.1", requestId: "req_outer" };
+    // Signed with no actor or organization at all.
+    const bare = await audit.contextHeaders();
+    const e = await audit.withContext(outer, () =>
+      audit.withHeaders(bare, () => audit.log({ action: "invoice.paid" })),
+    );
+    expect(e?.actor.id).toBe("system");
+    expect(e?.organizationId).toBeUndefined();
+    expect(e?.context?.ip).toBeUndefined();
+    expect(e?.context?.requestId).toBeUndefined();
+    expect(e?.context?.contextHeader).toBe("verified");
+  });
+
+  it("does not let the outer organization, IP or request id stand in for a refused header", async () => {
+    const { audit } = setup();
+    const outer = {
+      actor: abebe,
+      organizationId: "org_outer",
+      ip: "198.51.100.1",
+      requestId: "req_outer",
+      source: "api",
+    };
+    const e = await audit.withContext(outer, () =>
+      audit.withHeaders({ [CONTEXT_HEADER]: "v1.x.y" }, () => audit.log({ action: "invoice.paid" })),
+    );
+    expect(e?.actor.id).toBe("system");
+    expect(e?.organizationId).toBeUndefined();
+    expect(e?.context).toMatchObject({ contextHeader: "invalid", source: "api" });
+    expect(e?.context?.ip).toBeUndefined();
+    expect(e?.context?.requestId).toBeUndefined();
+  });
+
+  it("keeps the outer context when there is no header", async () => {
+    const { audit } = setup();
+    const e = await audit.withContext({ actor: abebe, organizationId: "org_outer" }, () =>
+      audit.withHeaders({}, () => audit.log({ action: "invoice.paid" })),
+    );
+    expect(e).toMatchObject({ actor: abebe, organizationId: "org_outer" });
+  });
+
   it("refuses a header signed with another secret", async () => {
     const sender = setup({ secret: OTHER_SECRET }).audit;
     const { audit } = setup();
@@ -132,7 +174,7 @@ describe("context headers", () => {
   });
 
   it("refuses an expired header", async () => {
-    const { audit } = setup({ maxAge: 60 });
+    const { audit } = setup({ maxAge: "60s" });
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-12T10:00:00Z"));
     const headers = await headersFrom(audit);
@@ -206,6 +248,10 @@ describe("contextSecret", () => {
     expect(() => opentrail({ database: memoryAdapter(), contextSecret: SECRET, contextMaxAge: 0 })).toThrow(
       /contextMaxAge/,
     );
+    expect(() =>
+      opentrail({ database: memoryAdapter(), contextSecret: SECRET, contextMaxAge: "1 week" as "7d" }),
+    ).toThrow(/contextMaxAge/);
+    expect(() => opentrail({ database: memoryAdapter(), contextSecret: SECRET, contextMaxAge: "14d" })).not.toThrow();
   });
 });
 

@@ -6,11 +6,6 @@ export interface AdapterTestOptions {
   name?: string;
   /** Runs before each test. Empty the table here so tests don't see each other's events. */
   reset?: () => void | Promise<void>;
-  /**
-   * Set to `true` when the adapter can't search for `%` and `_` as plain
-   * characters, so they match any text (Prisma on SQLite). Skips that test.
-   */
-  searchWildcards?: boolean;
 }
 
 type AdapterSource = OpentrailAdapter | (() => OpentrailAdapter | Promise<OpentrailAdapter>);
@@ -170,8 +165,7 @@ export function runAdapterTests(source: AdapterSource, options: AdapterTestOptio
       expect(await ids("nobody")).toEqual([]);
     });
 
-    it("searches for %, _, [ and ! as plain characters", async (ctx) => {
-      if (options.searchWildcards) ctx.skip();
+    it("searches for %, _, [ and ! as plain characters", async () => {
       const percent = makeEvent({ targetName: "50% off" });
       const plain = makeEvent({ targetName: "500 off" });
       const underscore = makeEvent({ targetId: "a_b" });
@@ -297,6 +291,63 @@ export function runAdapterTests(source: AdapterSource, options: AdapterTestOptio
       const found = await adapter.get(event.id);
       expect(found?.changes).toEqual(event.changes);
       expect(found?.metadata).toEqual(event.metadata);
+    });
+
+    it("stores keys of 255 characters and long names", async () => {
+      const key = (c: string) => c.repeat(255);
+      const event = makeEvent({
+        action: `${"a".repeat(247)}.updated`,
+        actorId: key("b"),
+        actorName: "Ab ".repeat(2000),
+        onBehalfOf: key("c"),
+        targetType: key("d"),
+        targetId: key("e"),
+        targetName: "ኢ".repeat(3000),
+        organizationId: key("f"),
+        traceId: key("0"),
+        idempotencyKey: key("g"),
+      });
+      expect(event.action).toHaveLength(255);
+      await adapter.insert([event]);
+      expect(await adapter.get(event.id)).toEqual(event);
+    });
+
+    it("reads events after an id, oldest first", async (ctx) => {
+      if (!adapter.readAfter) return ctx.skip();
+      const events = Array.from({ length: 5 }, () => makeEvent());
+      await adapter.insert([...events].reverse());
+      const ids = (found: StoredEvent[]) => found.map((e) => e.id);
+      expect(ids(await adapter.readAfter({ limit: 10 }))).toEqual(ids(events));
+      expect(ids(await adapter.readAfter({ limit: 2 }))).toEqual(ids(events.slice(0, 2)));
+      expect(ids(await adapter.readAfter({ after: events[1]?.id, limit: 10 }))).toEqual(ids(events.slice(2)));
+      expect(await adapter.readAfter({ after: events[4]?.id, limit: 10 })).toEqual([]);
+      expect((await adapter.readAfter({ after: events[3]?.id, limit: 1 }))[0]).toEqual(events[4]);
+    });
+
+    it("deletes events by id and counts them", async (ctx) => {
+      if (!adapter.deleteEvents) return ctx.skip();
+      const events = Array.from({ length: 4 }, () => makeEvent());
+      await adapter.insert(events);
+      const [a, b, c, d] = events as [StoredEvent, StoredEvent, StoredEvent, StoredEvent];
+      expect(await adapter.deleteEvents([a.id, c.id, generateId().id])).toBe(2);
+      expect(await adapter.deleteEvents([])).toBe(0);
+      const { events: left } = await adapter.query({ limit: 10 });
+      expect(left.map((e) => e.id)).toEqual([d.id, b.id]);
+    });
+
+    it("inserts and deletes more events than one statement takes", async (ctx) => {
+      if (!adapter.deleteEvents) return ctx.skip();
+      const events = Array.from({ length: 1200 }, (_, i) =>
+        makeEvent({ idempotencyKey: i % 2 === 0 ? `bulk:${i}` : null }),
+      );
+      await adapter.insert(events);
+      const all = await drain(adapter, { limit: 500 });
+      expect(all).toHaveLength(1200);
+      if (adapter.getByIdempotencyKeys) {
+        expect(await adapter.getByIdempotencyKeys(events.map((_, i) => `bulk:${i}`))).toHaveLength(600);
+      }
+      expect(await adapter.deleteEvents(events.slice(0, 1100).map((e) => e.id))).toBe(1100);
+      expect((await adapter.query({ limit: 500 })).events).toHaveLength(100);
     });
 
     it("returns occurredAt as a Date with millisecond precision", async () => {

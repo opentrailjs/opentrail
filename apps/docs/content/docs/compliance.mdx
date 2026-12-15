@@ -50,7 +50,7 @@ These are the audit-log questions that come up most in security questionnaires, 
 
 **What does each event contain?** The action, the result (success or failure), the actor and who they acted for, the record it happened to, the organization, the time, the IP address, the user agent, the request id and the trace id. See [The event](/docs/concepts#the-event).
 
-**Can anyone change or delete the logs?** With the [append-only guard](/docs/tamper-proof#the-append-only-guard), the database refuses `UPDATE` and `DELETE` on the audit tables, for the app's own user too. With [checkpoints](/docs/tamper-proof), `opentrail verify` finds any event that was changed, added or deleted by someone who got past the guard, and names it. Give the app's database user only `INSERT` and `SELECT` on the audit tables.
+**Can anyone change or delete the logs?** With the [append-only guard](/docs/tamper-proof#the-append-only-guard), the database refuses `UPDATE` and `DELETE` on the audit tables, for the app's own user too. With [checkpoints](/docs/tamper-proof), `opentrail verify` finds any event that was changed, added or deleted by someone who got past the guard, and names it. Give the app's database role only `INSERT` and `SELECT` on the event table, not `UPDATE`. Only the role that runs `prune()` needs `DELETE` on it, and the delivery, legal-hold and subject-key tables, if you use those features, also need `UPDATE`. Events are never updated; they are only deleted by `prune()` under your retention policy, which leaves a signed record with checkpoints on.
 
 **Who can read the logs?** Nobody, until you pass `authorize`. Customers see only their own organization, or only their own activity. Your own staff see more only through a separate handler whose `authorize` you limit to admins. See [The feed](/docs/feed#who-can-read-what).
 
@@ -161,7 +161,7 @@ Be ready to tell a reviewer about these:
 
 - Public-key signing for context headers. It is on the [roadmap](/docs/roadmap).
 - Erasure removes a person's details, not their ids, and can't reach copies already sent to sinks or archives.
-- The append-only guard isn't available for SQL Server. Give the app's user only `INSERT` and `SELECT` there.
+- The append-only guard isn't available for SQL Server. Limit the app's role there as above: `INSERT` and `SELECT` on the event table, `DELETE` only for the role that runs `prune()`.
 - Reads of the log, through the feed, the explorer or export, aren't logged unless you add an event.
 - The guard doesn't know about legal holds, so someone with database access could delete a held event. `opentrail verify` catches it.
 - Events written outside a transaction can be lost if the audit write fails; the change still goes through and a warning is logged. Write events in the same transaction when every change must have one.
@@ -175,4 +175,4 @@ When an auditor asks you to show a control works, these are quick to produce:
 - Your `opentrail()` config, showing `authorize`, `redact`, `retention` and `checkpoints`.
 - An export of a sample period, and the `audit_log.pruned` and `legal_hold.placed` events.
 - A screenshot of events arriving in your security tool, and the S3 bucket's Object Lock settings.
-- The grants on the audit tables, showing the app's user has only `INSERT` and `SELECT`.
+- The grants on the audit tables, showing the app's role has only `INSERT` and `SELECT` on the event table, and `DELETE` only for the role that runs `prune()`.

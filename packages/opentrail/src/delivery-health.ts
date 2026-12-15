@@ -1,4 +1,4 @@
-import type { DeliveryMark } from "./delivery";
+import { type DeliveryMark, scanStart } from "./delivery";
 import { parseDuration } from "./duration";
 import { idTimestamp, minIdAt } from "./id";
 import type { Duration, OpentrailSink } from "./plugin";
@@ -87,13 +87,14 @@ export async function readDeliveryHealth(
     // A sink that never ran starts as deliver() would set it up.
     const fresh = !mark;
     const position = mark ? mark.position : sink.startFrom === "now" ? minIdAt(now) : null;
-    const seen = new Set(mark?.recent ?? []);
+    const recent = mark?.recent ?? [];
+    const seen = new Set(recent);
     let pending = 0;
     let morePending = false;
     let oldest: string | undefined;
     // A new sink that starts from now has nothing waiting yet.
     if (!(fresh && sink.startFrom === "now")) {
-      let after = position ? minIdAt(idTimestamp(position) - window) : undefined;
+      let after = scanStart({ position, recent }, window);
       scan: for (;;) {
         const rows = await adapter.readAfter(after === undefined ? { limit: PAGE } : { after, limit: PAGE });
         for (const row of rows) {

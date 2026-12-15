@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
+import { isRejected, rejected } from "../../src/delivery-errors";
 import { OpentrailError } from "../../src/errors";
 import { generateId, minIdAt } from "../../src/id";
 import { opentrail } from "../../src/opentrail";
@@ -254,6 +255,130 @@ describe("audit.deliver()", () => {
     expect(() =>
       opentrail({ database: memoryAdapter(), plugins: [recorder().plugin], delivery: { window: "soon" as never } }),
     ).toThrow(OpentrailError);
+  });
+});
+
+describe("more events than the mark remembers", () => {
+  it("sends each event once when more than 2000 fall inside the window, and keeps going", async () => {
+    const r = recorder("many", { batchSize: 100 });
+    const { audit, database } = setup(r.plugin);
+    const [first] = await Promise.all([audit.log({ action: "invoice.updated" })]);
+    const template = toStoredEvent(first as AuditEvent);
+    const now = Date.now();
+    await database.insert(
+      Array.from({ length: 2500 }, (_, i) => ({ ...template, id: idAt(now - 10_000 + i), occurredAt: new Date(now) })),
+    );
+    expect((await audit.deliver({ maxBatches: 50 })).sinks[0]).toMatchObject({ sent: 2501, caughtUp: true });
+    // A second run must not send the ids that fell off the remembered list.
+    expect((await audit.deliver({ maxBatches: 50 })).sinks[0]).toMatchObject({ sent: 0, caughtUp: true });
+    await audit.log({ action: "invoice.paid" });
+    expect((await audit.deliver({ maxBatches: 50 })).sinks[0]).toMatchObject({ sent: 1, caughtUp: true });
+    expect(r.ids()).toHaveLength(2502);
+    expect(new Set(r.ids()).size).toBe(2502);
+    expect((await audit.deliveryHealth()).sinks[0]).toMatchObject({ pending: 0, status: "ok" });
+  });
+});
+
+describe("refused events", () => {
+  /** A sink whose receiver refuses events with action `bad.event` for good. */
+  function picky(id: string, options: Partial<OpentrailSink> = {}) {
+    const received: string[] = [];
+    let calls = 0;
+    const plugin = definePlugin({
+      id,
+      sink: {
+        batchSize: 5,
+        retry: { base: 0, max: 0 },
+        ...options,
+        async send(events) {
+          calls++;
+          if (events.some((e) => e.action === "bad.event")) throw rejected("400 Bad Request: event too large");
+          for (const e of events) received.push(e.id);
+        },
+      },
+    });
+    return { plugin, received, calls: () => calls };
+  }
+
+  async function logWithBad(audit: ReturnType<typeof setup>["audit"]) {
+    const ids: string[] = [];
+    for (const action of ["a.one", "a.two", "bad.event", "a.four", "a.five", "a.six"]) {
+      ids.push(((await audit.log({ action })) as AuditEvent).id);
+    }
+    return ids;
+  }
+
+  it("makes errors that mark a refusal", () => {
+    const error = rejected("nope", { cause: "x" });
+    expect(error).toBeInstanceOf(Error);
+    expect(error.permanent).toBe(true);
+    expect(error.cause).toBe("x");
+    expect(isRejected(error)).toBe(true);
+    expect(isRejected(new Error("down"))).toBe(false);
+    expect(isRejected(undefined)).toBe(false);
+  });
+
+  it("by default sends the events before the refused one, then keeps trying it", async () => {
+    const s = picky("stop");
+    const { audit, logger } = setup(s.plugin as never);
+    const ids = await logWithBad(audit);
+    const report = (await audit.deliver()).sinks[0];
+    expect(report).toMatchObject({ sent: 2, caughtUp: false });
+    expect(isRejected(report?.error)).toBe(true);
+    expect(s.received).toEqual(ids.slice(0, 2));
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('onRejected: "skip"'), expect.any(Error));
+    const health = (await audit.deliveryHealth()).sinks[0];
+    expect(health).toMatchObject({ status: "failing", failures: 1, lastError: "400 Bad Request: event too large" });
+    // Still stuck on the same event.
+    expect((await audit.deliver({ force: true })).sinks[0]).toMatchObject({ sent: 0, caughtUp: false });
+  });
+
+  it('with onRejected: "skip", passes over the refused event and sends the rest', async () => {
+    const s = picky("skip", { onRejected: "skip" });
+    const { audit, logger } = setup(s.plugin as never);
+    const ids = await logWithBad(audit);
+    const report = (await audit.deliver()).sinks[0];
+    expect(report).toMatchObject({ sent: 5, skipped: 1, caughtUp: true });
+    expect(report?.error).toBeUndefined();
+    expect(s.received).toEqual([...ids.slice(0, 2), ...ids.slice(3)]);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(`skipped event ${ids[2]}`), expect.any(Error));
+    expect((await audit.deliveryHealth()).sinks[0]).toMatchObject({ status: "ok", pending: 0 });
+    expect((await audit.deliver()).sinks[0]).toEqual({ id: "skip", sent: 0, caughtUp: true });
+  });
+
+  it("still retries other errors, waiting at least the retryAfter the sink gives", async () => {
+    let fail = true;
+    const plugin = definePlugin({
+      id: "limited",
+      sink: {
+        retry: { base: "1s", max: "1s" },
+        async send() {
+          if (fail) throw Object.assign(new Error("429 Too Many Requests"), { retryAfter: 60_000 });
+        },
+      },
+    });
+    const { audit, log } = setup(plugin as never);
+    await log(2);
+    const before = Date.now();
+    const report = (await audit.deliver()).sinks[0];
+    expect(report?.sent).toBe(0);
+    expect((report?.retryAt?.getTime() ?? 0) - before).toBeGreaterThanOrEqual(60_000);
+    fail = false;
+    expect((await audit.deliver({ force: true })).sinks[0]).toMatchObject({ sent: 2, caughtUp: true });
+  });
+});
+
+describe("a broken delivery mark", () => {
+  it("treats an unreadable recent list as empty and warns", async () => {
+    const r = recorder();
+    const { audit, database, log, logger } = setup(r.plugin);
+    await log(2);
+    await audit.deliver();
+    const table = database.tables.get("audit_delivery") as Map<string, Record<string, unknown>>;
+    table.set("recorder", { ...table.get("recorder"), recent: "{not json" });
+    await expect(audit.deliver()).resolves.toBeDefined();
+    await expect(audit.deliveryHealth()).resolves.toBeDefined();
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("unreadable recent list"));
   });
 });
 

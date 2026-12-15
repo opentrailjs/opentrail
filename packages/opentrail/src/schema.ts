@@ -172,7 +172,7 @@ export function checkFieldValues(
   defs: Record<string, FieldDef>,
 ): string | undefined {
   for (const [name, value] of Object.entries(values ?? {})) {
-    const def = defs[name];
+    const def = Object.hasOwn(defs, name) ? defs[name] : undefined;
     if (!def) return `Unknown field "${name}". Add it to a plugin's schema first.`;
     if (value === null || value === undefined) continue;
     const ok =

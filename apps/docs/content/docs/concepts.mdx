@@ -6,7 +6,7 @@ icon: Boxes
 
 ## The event
 
-Opentrail stores one kind of record, and never changes or deletes it:
+Opentrail stores one kind of record. Events are never updated. They are only deleted by `prune()` under your [retention](/docs/retention) policy, which logs what it removed and, with checkpoints on, leaves a signed record of it.
 
 ```ts
 interface AuditEvent {
@@ -17,15 +17,29 @@ interface AuditEvent {
   actor: { type: "user" | "system" | "api_key" | "agent"; id: string; name?: string; onBehalfOf?: string };
   target?: { type: string; id: string; name?: string };
   changes?: Record<string, { before: unknown; after: unknown }>;
-  context?: { ip?: string; userAgent?: string; requestId?: string; traceId?: string; source?: string };
+  context?: {
+    ip?: string;
+    userAgent?: string;
+    requestId?: string;
+    traceId?: string;
+    source?: string;
+    contextHeader?: "verified" | "invalid" | "expired"; // set inside audit.withHeaders
+  };
   organizationId?: string; // the tenant: every query can be scoped by it
   metadata?: Record<string, unknown>;
+  fields?: Record<string, string | number | boolean | Date | null | object>; // plugin columns
   idempotencyKey?: string; // the same key is only ever logged once
+  erased?: ("actor" | "target")[]; // set when a person this event names was erased
   schemaVersion: 1;
 }
 ```
 
 Names (`actor.name`, `target.name`) are kept as they were when the event happened, so the log still reads right after someone renames an invoice or a user changes their name.
+
+- `action`, `actor.id`, `actor.onBehalfOf`, `target.type`, `target.id` and `organizationId` can be up to 255 characters. Numeric ids are stored as text.
+- `fields` holds the values of extra columns that [plugins](/docs/plugins) add.
+- `erased` is set when [personal data](/docs/personal-data) is on and a person the event names was erased. Ids stay; names, IP and user agent, or the target's details, are gone.
+- `context.contextHeader` says how a [context header](/docs/queues) from another process checked out, for events logged inside `audit.withHeaders`.
 
 ## Actions
 
@@ -56,7 +70,7 @@ await audit.logMany([event1, event2]); // one insert
 
 Fields you leave out come from the current context. The actor defaults to the context actor, then to `{ type: "system", id: "system" }`.
 
-Pass an `idempotencyKey` when the same work can run twice, like a queue message delivered again. The first event with a key is stored, and every later `log()` with that key returns the stored event instead of adding a second one. Keys are unique across the whole table, up to 255 characters. See [the duplicate guard](/docs/queues#the-duplicate-guard).
+Pass an `idempotencyKey` when the same work can run twice, like a queue message delivered again. The first event with a key is stored, and every later `log()` with that key returns the stored event instead of adding a second one. Keys are unique across the whole table, up to 255 characters. Reusing a key for different work (another organization, action, actor or target) throws a `VALIDATION` error, so one tenant never gets another's event back. See [the duplicate guard](/docs/queues#the-duplicate-guard).
 
 ```ts
 await audit.log({ action: "invoice.paid", target, idempotencyKey: `payment:${payment.id}` });
@@ -111,11 +125,15 @@ const next = await audit.query({ target: { type: "invoice", id }, cursor: nextCu
 const one = await audit.get(eventId);
 ```
 
-Events come newest first. Filter by target, actor, action, organization, trace and time.
+Events come newest first. Filter by target, actor, action, organization, trace, outcome, text and time. `from` is inclusive and `to` is exclusive.
 
 ```ts
 const steps = await audit.query({ traceId: event.context?.traceId }); // every event of one piece of work
+const failed = await audit.query({ outcome: "failure" }); // only failures
+const found = await audit.query({ search: "inv-001" }); // in the action, actor and target ids and names
 ```
+
+`search` ignores case and takes up to 100 characters.
 
 ## Errors and transactions
 
@@ -123,6 +141,8 @@ An audit write should not take your app down, so by default a failed write logs 
 
 - `onError: "throw"` on `opentrail()` makes every failed write throw.
 - `audit.log(event, { tx })` writes in your transaction. The event commits or rolls back with the change, and a failed write throws.
+
+An event that isn't valid (`VALIDATION`) or a missing option (`CONFIG`) always throws, even with the default `onError: "warn"`, because it is a bug to fix, not an outage to ride out.
 
 If you need a complete log for compliance, write in the transaction. `withAudit` and `opentrailExtension` do this for you inside a transaction.
 

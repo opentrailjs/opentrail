@@ -18,7 +18,7 @@ import { db } from "./db";
 export const audit = opentrail({ database: kyselyAdapter(db), actions });
 ```
 
-The adapter reads the database from Kysely's dialect. With a dialect it doesn't know, such as one for Turso or Cloudflare D1, say which: `kyselyAdapter(db, { provider: "sqlite" })`. `{ tableName: "team_audit" }` uses another table.
+The adapter reads the database from Kysely's dialect. With a dialect it doesn't know, such as one for Turso or Cloudflare D1, say which: `kyselyAdapter(db, { provider: "sqlite" })`. `{ tableName: "team_audit" }` uses another table. `maxParameters` sets the most values one statement may bind, so large writes are split under it; the default fits each database, and Cloudflare D1 needs `maxParameters: 100`.
 
 Write the event in the same transaction as the change, so both happen or neither does:
 
@@ -46,11 +46,12 @@ Kysely has no hooks, so nothing is recorded automatically: you log each change, 
 
 If you keep migrations in Kysely's `Migrator`, write the full SQL with `opentrail generate --adapter kysely --provider pg` and run it in a migration. `--provider` takes `pg`, `mysql`, `sqlite` or `mssql`.
 
-The table only ever gets inserts and selects. Where your database allows it, give the app's user only `INSERT` and `SELECT` on it.
+Events are never updated. Where your database allows it, give the app's database role only `INSERT` and `SELECT` on the event table, not `UPDATE`. Only the role that runs `prune()` needs `DELETE` on it. The delivery, legal-hold and subject-key tables, if you use those features, also need `UPDATE`.
 
 ## Details
 
-- **SQL Server** is supported by the Kysely adapter only. Dates are stored as `datetime2(3)` in UTC. The [append-only guard](/docs/tamper-proof) isn't available for it yet; give the app's user only `INSERT` and `SELECT` instead.
+- **SQL Server** is supported by the Kysely adapter only. Dates are stored as `datetime2(3)` in UTC. The [append-only guard](/docs/tamper-proof) isn't available for it yet; limit the app's role as above instead.
+- **MySQL** long text fields that aren't indexed, such as the actor and target names, are `TEXT` columns.
 - **MySQL and SQL Server dates** are written and read as UTC, whatever the server's or the app's time zone.
 - **SQLite** stores dates as milliseconds and JSON as text, the same as the Drizzle adapter, so a table made by either works with both.
 - **Repeated events:** with an `idempotencyKey`, a second insert of the same key stores nothing, also when two run at once.

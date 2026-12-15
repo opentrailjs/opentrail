@@ -1,5 +1,6 @@
 import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
+import { answered, httpError, NO_REDIRECT } from "../http-sink";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import { MIN_SECRET_LENGTH } from "../propagation";
 import type { AuditEvent, JsonObject } from "../types";
@@ -12,7 +13,11 @@ export const ATTEMPT_HEADER = "opentrail-attempt";
 /** An event as it arrives in a webhook: `occurredAt` is an ISO string. */
 export type WebhookEvent = Omit<AuditEvent, "occurredAt"> & { occurredAt: string };
 
-/** The JSON body of every webhook request. With a `format`, each event is in that format. */
+/**
+ * The events of a webhook request, as `verifyWebhook` returns them. The body
+ * is `{ "events": [...] }`; with a `format`, each event is in that format,
+ * and with `cloudEvents()` the body is a bare JSON array (a CloudEvents batch).
+ */
 export interface WebhookPayload<E = WebhookEvent> {
   events: E[];
 }
@@ -41,8 +46,10 @@ export interface WebhookSinkOptions {
   fetch?: typeof fetch;
   /**
    * Writes each event in another shape, such as `ocsf()` or `cloudEvents()`
-   * from `opentrail/formats`. The body is still `{ "events": [...] }`.
-   * Default Opentrail's own JSON.
+   * from `opentrail/formats`. The body is still `{ "events": [...] }`, except
+   * with `cloudEvents()`: then it is a CloudEvents batch, a bare JSON array
+   * sent as `application/cloudevents-batch+json`, as Azure Event Grid and
+   * Knative take it. Default Opentrail's own JSON.
    */
   format?: EventFormat;
 }
@@ -81,8 +88,10 @@ function toWire(event: AuditEvent): WebhookEvent {
  * Sends events to a URL, in batches, after they commit. Each request is a
  * POST with a JSON body `{ "events": [...] }`, oldest first. Any answer
  * other than 2xx is a failure: the batch is sent again later, and later
- * events wait behind it. Events can arrive more than once, so the receiver
- * should skip ids it has already seen.
+ * events wait behind it. A 4xx that refuses the events themselves (such as
+ * 400, 413 or 422) refuses them for good; 401, 403, 404, 408, 409, 425 and
+ * 429 are retried. Redirects aren't followed. Events can arrive more than
+ * once, so the receiver should skip ids it has already seen.
  *
  * ```ts
  * const audit = opentrail({
@@ -99,7 +108,11 @@ export function webhookSink(options: WebhookSinkOptions): OpentrailPlugin {
   const timeout = parseDuration(options.timeout ?? "10s", "timeout");
   const send = options.fetch ?? globalThis.fetch;
   if (typeof send !== "function") throw new OpentrailError("CONFIG", "webhookSink() needs fetch. Pass `fetch`.");
-  const wire = options.format ? (event: AuditEvent) => options.format?.format(event) : toWire;
+  const { format } = options;
+  const wire = format ? (event: AuditEvent) => format.format(event) : toWire;
+  // CloudEvents' batch mode: a bare array with its own media type.
+  const batch = format?.id === "cloudevents";
+  const contentType = batch ? "application/cloudevents-batch+json" : "application/json";
 
   return {
     id: options.id ?? "webhook",
@@ -108,18 +121,25 @@ export function webhookSink(options: WebhookSinkOptions): OpentrailPlugin {
       startFrom: options.startFrom,
       retry: options.retry,
       async send(events, { attempt }) {
-        const body = JSON.stringify({ events: events.map(wire) });
+        const body = JSON.stringify(batch ? events.map(wire) : { events: events.map(wire) });
         const extra = typeof options.headers === "function" ? await options.headers() : (options.headers ?? {});
         const headers: Record<string, string> = {
           ...extra,
-          "content-type": "application/json",
+          "content-type": contentType,
           [ATTEMPT_HEADER]: String(attempt),
         };
         if (options.secret !== undefined) headers[SIGNATURE_HEADER] = await signWebhook(body, options.secret);
-        const response = await send(url, { method: "POST", headers, body, signal: AbortSignal.timeout(timeout) });
+        const response = await send(url, {
+          ...NO_REDIRECT,
+          method: "POST",
+          headers,
+          body,
+          signal: AbortSignal.timeout(timeout),
+        });
         // Free the connection; the answer's body isn't used.
         await response.body?.cancel().catch(() => {});
-        if (!response.ok) throw new Error(`The webhook answered ${response.status}.`);
+        if (response.ok) return;
+        throw httpError(response, answered("The webhook", response));
       },
     },
   };
@@ -137,7 +157,8 @@ export interface VerifyWebhookOptions {
 /**
  * Checks a webhook request's signature and returns its events, or `null`
  * when the signature is missing, wrong or too old. Pass the raw body text,
- * before any JSON parsing.
+ * before any JSON parsing. A CloudEvents batch (a bare array) comes back as
+ * `{ events }` too.
  *
  * ```ts
  * const body = await request.text();
@@ -175,7 +196,8 @@ export async function verifyWebhook<E = WebhookEvent>(
     // crypto.subtle.verify compares in constant time.
     if (await crypto.subtle.verify("HMAC", key, mac, encoder.encode(`${t}.${body}`))) {
       try {
-        const parsed = JSON.parse(body) as JsonObject;
+        const parsed = JSON.parse(body) as JsonObject | unknown[];
+        if (Array.isArray(parsed)) return { events: parsed as E[] };
         return Array.isArray(parsed.events) ? (parsed as unknown as WebhookPayload<E>) : null;
       } catch {
         return null;

@@ -99,7 +99,8 @@ export function exportStream(
       if (!started) {
         started = true;
         if (format === "csv") {
-          controller.enqueue(encoder.encode(`${CSV_COLUMNS.join(",")}\r\n`));
+          // The byte order mark tells Excel the file is UTF-8, so names in Amharic or Arabic show as written.
+          controller.enqueue(encoder.encode(`\uFEFF${CSV_COLUMNS.join(",")}\r\n`));
           return;
         }
       }

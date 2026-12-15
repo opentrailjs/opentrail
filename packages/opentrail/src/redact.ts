@@ -25,6 +25,12 @@ export const DEFAULT_REDACT_KEYS = [
   "cardNumber",
   "cvv",
   "cvc",
+  "credential",
+  "passphrase",
+  "accessKey",
+  "connectionString",
+  "dsn",
+  "ssn",
 ] as const;
 
 /** A key to redact, or a key to store as a hash so a change still shows. */
@@ -84,6 +90,11 @@ function toMap(keys: RedactKey[] | undefined, into: Map<string, Mode>): void {
 export interface Redactor {
   redactChanges(changes: Changes, table?: string): Promise<Changes>;
   redactValue<T>(value: T, table?: string): Promise<T>;
+}
+
+/** Sets a key, `__proto__` included, as a plain property. */
+function put(out: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
 }
 
 function toHex(buffer: ArrayBuffer): string {
@@ -149,7 +160,7 @@ export function createRedactor(options: RedactOptions = {}): Redactor {
       const out: Record<string, unknown> = {};
       for (const [key, inner] of Object.entries(value)) {
         const mode = modeFor(key, table);
-        out[key] = mode ? await apply(mode, inner) : await walk(inner, table, seen);
+        put(out, key, mode ? await apply(mode, inner) : await walk(inner, table, seen));
       }
       return out;
     } finally {
@@ -163,13 +174,13 @@ export function createRedactor(options: RedactOptions = {}): Redactor {
       for (const [field, change] of Object.entries(changes)) {
         const mode = modeFor(field, table);
         if (mode) {
-          out[field] = { before: await apply(mode, change?.before), after: await apply(mode, change?.after) };
+          put(out, field, { before: await apply(mode, change?.before), after: await apply(mode, change?.after) });
         } else {
           const seen = new WeakSet<object>();
-          out[field] = {
+          put(out, field, {
             before: await walk(change?.before, table, seen),
             after: await walk(change?.after, table, seen),
-          };
+          });
         }
       }
       return out;

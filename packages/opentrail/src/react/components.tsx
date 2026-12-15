@@ -171,12 +171,13 @@ export function ActivityFeed<A extends string = string>({
     );
   }
 
+  const failure = (error: Error & { status?: number }) =>
+    typeof errorView === "function"
+      ? errorView(error)
+      : (errorView ?? (error.status === 403 ? "You don't have access to this activity." : "Couldn't load activity."));
+
   if (feed.status === "error" && feed.error) {
-    const view =
-      typeof errorView === "function"
-        ? errorView(feed.error)
-        : (errorView ??
-          (feed.error.status === 403 ? "You don't have access to this activity." : "Couldn't load activity."));
+    const view = failure(feed.error);
     return (
       <div data-opentrail="feed" data-state="error" className={className} role="alert">
         {view}
@@ -226,6 +227,12 @@ export function ActivityFeed<A extends string = string>({
           );
         })}
       </ol>
+      {feed.error && (
+        // "Load more" or a refresh failed; what is on screen stays.
+        <p data-opentrail="feed-error" role="alert">
+          {failure(feed.error)}
+        </p>
+      )}
       {feed.hasMore && (
         <button
           type="button"

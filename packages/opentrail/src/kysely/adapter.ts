@@ -1,4 +1,5 @@
 import { sql } from "kysely";
+import { checkMaxParameters } from "../adapter";
 import {
   type AdapterOptions,
   type AdapterRow,
@@ -60,8 +61,8 @@ export function detectKyselyProvider(db: AnyKysely, given?: KyselyProvider): Kys
 /** Event fields in the order of their columns. */
 const EVENT_FIELDS = EVENT_COLUMN_NAMES.map((c) => c.replace(/_([a-z])/g, (_, l: string) => l.toUpperCase()));
 
-/** Most bound values in one statement, so a large logMany() stays under every driver's limit. */
-const PARAM_LIMIT: Record<KyselyProvider, number> = { pg: 30_000, mysql: 30_000, sqlite: 999, mssql: 2000 };
+/** Most bound values in one statement, by database. Cloudflare D1 allows 100: pass `maxParameters: 100` there. */
+const MAX_PARAMETERS: Record<KyselyProvider, number> = { pg: 65535, mysql: 65535, sqlite: 999, mssql: 2100 };
 
 /** `2026-12-13T16:35:51.123Z` as the UTC text MySQL and SQL Server store, whatever the driver's time zone. */
 function utcText(date: Date, provider: "mysql" | "mssql"): string {
@@ -95,6 +96,7 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
   } catch (error) {
     throw new OpentrailError("CONFIG", (error as Error).message.replace(/^\[opentrail\] /, ""));
   }
+  const maxParameters = checkMaxParameters(options.maxParameters, MAX_PARAMETERS[provider]);
   let schema: OpentrailSchema = { fields: {}, tables: {} };
 
   /** Field name -> column, for the event table with its plugin columns. */
@@ -206,7 +208,7 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
     width: number,
     keyed: boolean,
   ) => {
-    const size = Math.max(1, Math.floor(PARAM_LIMIT[provider] / width));
+    const size = Math.max(1, Math.floor(maxParameters / width));
     for (let i = 0; i < values.length; i += size) {
       let q = executor.insertInto(tableName).values(values.slice(i, i + size));
       if (keyed) {
@@ -224,12 +226,13 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
   return createAdapter({
     id: "kysely",
     tableName,
+    maxParameters,
     supportsJSON: jsonType,
     async insert(rows, { tx }) {
       if (tx !== undefined) return insertEvents(tx, rows);
       const width = eventColumns().length;
       // More than one statement: keep them in one transaction, so the call stays all or nothing.
-      if (rows.length * width > PARAM_LIMIT[provider] || provider === "mssql") {
+      if (rows.length * width > maxParameters || provider === "mssql") {
         if (rows.length > 1) return db.transaction().execute((trx: AnyKysely) => insertEvents(trx, rows));
       }
       return insertEvents(db, rows);

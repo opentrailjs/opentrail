@@ -23,6 +23,8 @@ opentrail({
 
 Return `{ organizationId }` to keep each customer inside their own organization, or `{ actorId }` to show each person only their own activity. An empty id answers 403, never "everyone". The full table is on [The feed endpoint](/docs/feed#who-can-read-what).
 
+`authorize` runs before anything else, so a refused caller gets 403 even when its query is bad. Only `true` or a plain object allows a read. Anything else, such as a session object, gets 403, and an object with keys other than `organizationId`, `actorId` and `actorType` is a mistake in your code: the request fails with 500 and a warning is logged, so a typo never widens a read. Numeric ids are read as text.
+
 Asking for one event by id outside those limits returns 404, the same as an id that doesn't exist. Responses carry `cache-control: no-store`, and the handler adds no CORS headers, so other sites can't read the feed from a user's browser.
 
 Return `{ organizationId }` or `{ actorId }` for anything your customers can see. Use `true` only where you have already checked that the user is one of your own admins.
@@ -46,13 +48,24 @@ Events hold names, IP addresses and user agents, which are personal data in many
 
 ## Keeping the log honest
 
-- The core never updates or deletes an event. Give the app's database user only `INSERT` and `SELECT` on the audit table, so a bug or an attacker in the app can't rewrite history.
+- Events are never updated. They are only deleted by `prune()` under your [retention](/docs/retention) policy, which logs what it removed and, with checkpoints on, leaves a signed record of it.
+- Give the app's database role only `INSERT` and `SELECT` on the event table, not `UPDATE`, so a bug or an attacker in the app can't rewrite history. Only the role that runs `prune()` needs `DELETE` on it. The delivery, legal-hold and subject-key tables, if you use those features, also need `UPDATE`.
 - Write events in the same transaction as the change (`{ tx }`, or `withAudit` and `opentrailExtension` inside a transaction) if every change must have its event. Outside a transaction, a failed audit write logs a warning and the change goes through.
 - Add the [append-only guard](/docs/tamper-proof#the-append-only-guard), so the database itself refuses edits and deletes, and turn on [checkpoints](/docs/tamper-proof), so `opentrail verify` catches any change made by someone who got past it. Keep the checkpoint secret out of the database, and a copy of the newest checkpoint hash outside it.
 
 ## IP addresses behind proxies
 
-Opentrail reads the IP from `cf-connecting-ip`, `x-real-ip` or the first `x-forwarded-for` address. Anyone can send those headers, so the IP is only trustworthy when your app sits behind a proxy that overwrites them. Otherwise treat it as a hint.
+Anyone can send forwarded headers, so only the entries your own proxies add can be trusted. By default Opentrail reads `x-forwarded-for` counting from the right, one hop: the address the proxy in front of your app saw. With no `x-forwarded-for`, it reads `x-real-ip`. `cf-connecting-ip` is read only when you name it.
+
+Set `clientIp` on the [framework helpers](/docs/frameworks#client-ip) to match your setup:
+
+```ts
+opentrailHono(audit, { clientIp: { hops: 2 } }); // behind two proxies you run
+opentrailHono(audit, { clientIp: { header: "cf-connecting-ip" } }); // behind Cloudflare
+opentrailHono(audit, { clientIp: (headers) => headers.get("fly-client-ip") }); // your own rule
+```
+
+Express, Fastify and NestJS use the framework's `req.ip`, which follows its trust proxy setting, unless you set `clientIp`. Without a proxy you control, treat the IP as a hint.
 
 ## Rendering events
 

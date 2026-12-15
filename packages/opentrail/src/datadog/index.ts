@@ -1,5 +1,6 @@
 import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
+import { answered, httpError, NO_REDIRECT } from "../http-sink";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import type { AuditEvent } from "../types";
 
@@ -133,7 +134,8 @@ const SITE = /^[a-z0-9]+([.-][a-z0-9]+)*\.[a-z]{2,}$/;
  * `network.client.ip`, `http.useragent`), so Cloud SIEM rules and log facets
  * work on it, and the whole event under `opentrail` (or under the format's
  * id). Any answer other than 2xx is a failure, and the batch is sent again
- * later.
+ * later, except 400 and 413, which refuse the events for good. Redirects
+ * aren't followed.
  *
  * ```ts
  * const audit = opentrail({
@@ -180,21 +182,23 @@ export function datadogSink(options: DatadogSinkOptions): OpentrailPlugin {
           };
           if (compress) headers["content-encoding"] = "gzip";
           const response = await send(url, {
+            ...NO_REDIRECT,
             method: "POST",
             headers,
             body: compress ? await gzip(body) : body,
             signal: AbortSignal.timeout(timeout),
           });
           await response.body?.cancel().catch(() => {});
-          if (!response.ok) {
-            const why =
-              response.status === 401 || response.status === 403
-                ? " Check the API key and the site."
-                : response.status === 413
-                  ? " The request was too large."
-                  : "";
-            throw new Error(`Datadog answered ${response.status}.${why}`);
-          }
+          if (response.ok) continue;
+          const why =
+            response.status === 401 || response.status === 403
+              ? " Check the API key and the site."
+              : response.status === 413
+                ? " The request was too large."
+                : "";
+          // Datadog refuses the logs themselves only with 400 (bad payload) and 413 (too large).
+          const permanent = response.status === 400 || response.status === 413;
+          throw httpError(response, `${answered("Datadog", response)}${why}`, permanent);
         }
       },
     },

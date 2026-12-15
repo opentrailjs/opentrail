@@ -56,7 +56,7 @@ export class OpentrailInterceptor<Req = any> {
         if (closed) return;
         // Subscribing inside withContext runs the controller method in this context.
         audit.withContext(
-          { ...nodeRequestContext(request as NodeLikeRequest), actor, organizationId, source: options.source },
+          { ...nodeRequestContext(request as NodeLikeRequest, options), actor, organizationId, source: options.source },
           () => {
             inner = next.handle().subscribe(subscriber);
           },

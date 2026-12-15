@@ -1,6 +1,7 @@
 import type { Checkpoint } from "../checkpoint";
 import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
+import { httpError, isRedirect, NO_REDIRECT } from "../http-sink";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import type { AuditEvent } from "../types";
 import { encodePath, hex, type S3Credentials, sha256, signRequest } from "./sigv4";
@@ -19,7 +20,11 @@ export interface S3Options {
    * or `http://localhost:9000` for MinIO. Default Amazon S3 in `region`.
    */
   endpoint?: string | URL;
-  /** Puts the bucket in the path instead of the host name. Default `true` with `endpoint`, `false` for Amazon S3. */
+  /**
+   * Puts the bucket in the path instead of the host name. Default `true` with
+   * `endpoint` or a bucket name with a dot (which TLS can't match as a host
+   * name), `false` otherwise.
+   */
   forcePathStyle?: boolean;
   /** Put before every object key. Default `"opentrail/"`. */
   prefix?: string;
@@ -77,10 +82,12 @@ export function s3Writer(options: S3Options): S3Writer {
   if (endpoint.protocol !== "https:" && endpoint.protocol !== "http:") {
     throw new OpentrailError("CONFIG", "The S3 endpoint must be an http or https URL.");
   }
-  const pathStyle = options.forcePathStyle ?? options.endpoint !== undefined;
+  const pathStyle = options.forcePathStyle ?? (options.endpoint !== undefined || options.bucket.includes("."));
+  // Keep a path on the endpoint, such as a proxy's /s3.
+  const path = endpoint.pathname.replace(/\/+$/, "");
   const base = pathStyle
-    ? `${endpoint.origin}/${options.bucket}`
-    : `${endpoint.protocol}//${options.bucket}.${endpoint.host}`;
+    ? `${endpoint.origin}${path}/${options.bucket}`
+    : `${endpoint.protocol}//${options.bucket}.${endpoint.host}${path}`;
   const prefix = options.prefix ?? "opentrail/";
   const timeout = parseDuration(options.timeout ?? "30s", "timeout");
   const lock = options.objectLock;
@@ -118,6 +125,7 @@ export function s3Writer(options: S3Options): S3Writer {
         credentials,
       });
       const response = await send(url, {
+        ...NO_REDIRECT,
         method: "PUT",
         headers: signed,
         body: bytes,
@@ -129,7 +137,16 @@ export function s3Writer(options: S3Options): S3Writer {
       }
       const text = await response.text().catch(() => "");
       const code = /<Code>([^<]{1,80})<\/Code>/.exec(text)?.[1];
-      throw new Error(`S3 answered ${response.status}${code ? ` (${code})` : ""} for ${key}.`);
+      // A redirect (PermanentRedirect) means another region or endpoint.
+      const hint = isRedirect(response) ? " Redirects aren't followed: check the region and endpoint." : "";
+      // Most S3 refusals are about the setup (keys, region, bucket, Object
+      // Lock), so they are retried; only an object too large is refused for good.
+      const permanent = code === "EntityTooLarge" || response.status === 413;
+      throw httpError(
+        response,
+        `S3 answered ${response.status || "with a redirect"}${code ? ` (${code})` : ""} for ${key}.${hint}`,
+        permanent,
+      );
     },
   };
 }

@@ -10,7 +10,9 @@ Most teams keep audit events for a fixed time, such as 400 days, then remove the
 - **Legal holds** stop retention from removing the events a case or an investigation needs, until the hold is released.
 - **Export** writes events as CSV or NDJSON, for an auditor, or to copy them somewhere before they are removed.
 
-Retention works with the [append-only guard and checkpoints](/docs/tamper-proof): the guard lets only old events be deleted, and `opentrail verify` still checks the events that are left.
+Retention works with the [append-only guard and checkpoints](/docs/tamper-proof): the guard lets only old events be deleted, and `opentrail verify` still checks the events that are left. Events are never updated, and `prune()` is the only thing that deletes them.
+
+The app's database role needs `INSERT` and `SELECT` on the event table, not `UPDATE`. Only the role that runs `prune()` needs `DELETE` on it, and the legal-hold table also needs `UPDATE`.
 
 ## Turn on retention
 
@@ -45,7 +47,7 @@ export async function GET() {
 }
 ```
 
-Or from a terminal or a cron job. The CLI keeps calling `prune()` until nothing old is left:
+Or from a terminal or a cron job. The CLI keeps calling `prune()` until nothing old is left. In a terminal it asks first; `--yes` skips the question:
 
 <Run command="opentrail prune --config lib/audit.ts" />
 
@@ -96,6 +98,8 @@ await audit.holds.list({ active: true });
 await audit.holds.release(hold.id, { reason: "Case closed" });
 ```
 
+A hold also stops [`erase()`](/docs/personal-data) for a person whose events it covers.
+
 Placing and releasing a hold logs `legal_hold.placed` and `legal_hold.released` events, with the actor from the current context. A released hold stays in the table, with who released it and when. These actions work with `strictActions` without being declared.
 
 ## With checkpoints and the guard
@@ -128,7 +132,7 @@ return new Response(stream, { headers: { "content-type": "text/csv" } });
 
 | Format   | What you get                                                                  |
 | -------- | ----------------------------------------------------------------------------- |
-| `csv`    | One row per event, for a spreadsheet. Changes, metadata and plugin columns are JSON text. A value that starts like a formula gets a `'` in front, so opening the file never runs it |
+| `csv`    | One row per event, for a spreadsheet. Changes, metadata and plugin columns are JSON text. A value that starts like a formula gets a `'` in front, so opening the file never runs it. The file starts with a UTF-8 byte order mark, so Excel shows names in any script as written |
 | `ndjson` | One event as JSON per line, with nothing left out                             |
 
 From the CLI:
@@ -145,4 +149,4 @@ const file = await opentrailClient.download({ organizationId }, { format: "csv" 
 
 ## Your own adapter
 
-Retention needs `deleteEvents` on the adapter, on top of the four methods checkpoints use. The memory, Drizzle and Prisma adapters have it. See [Adapters](/docs/adapters).
+Retention needs `deleteEvents` on the adapter, on top of the four methods checkpoints use. The memory, Drizzle, Prisma and Kysely adapters have it. See [Adapters](/docs/adapters).

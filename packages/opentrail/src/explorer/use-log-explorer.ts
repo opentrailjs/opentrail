@@ -125,7 +125,8 @@ function saveFile(blob: Blob, name: string): void {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 0);
+  // Some browsers start the download after the click returns, so the URL must outlive it.
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }
 
 /**

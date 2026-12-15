@@ -3,11 +3,12 @@ import { defineActions } from "../../src/actions";
 import type { AdapterRow } from "../../src/adapter";
 import { memoryAdapter } from "../../src/adapters/memory";
 import { appendOnlyGuard } from "../../src/guard";
+import { idTimestamp } from "../../src/id";
 import { opentrail } from "../../src/opentrail";
 import { DEFAULT_HOLD_TABLE, DEFAULT_RETENTION_TABLE, holdTable, retentionTable } from "../../src/retention-config";
 import { opentrailSchema } from "../../src/schema";
 import type { AuditEvent } from "../../src/types";
-import { DAY, oldEvents } from "./old-events";
+import { DAY, idAt, oldEvents } from "./old-events";
 
 const SECRET = "a-checkpoint-secret-of-at-least-32-chars";
 
@@ -255,6 +256,82 @@ describe("prune with checkpoints", () => {
   });
 });
 
+describe("prune with checkpoints, when things go wrong", () => {
+  it("finishes a range whose delete failed after its record was written", async () => {
+    const s = setup({ checkpoints: true });
+    await seed(s, 6);
+    await s.audit.checkpoint();
+    const deleteEvents = must(s.database.deleteEvents).bind(s.database);
+    let fail = true;
+    s.database.deleteEvents = async (ids) => {
+      if (fail) {
+        fail = false;
+        throw new Error("timeout");
+      }
+      return deleteEvents(ids);
+    };
+    await expect(s.audit.prune()).rejects.toThrow("timeout");
+    expect(s.records()).toHaveLength(1);
+    expect(await s.audit.prune()).toMatchObject({ ok: true, removed: 6, done: true });
+    expect(actions(s)).toEqual(["invoice.created", "invoice.created", "audit_log.pruned"]);
+    expect(await s.audit.verify()).toMatchObject({ ok: true, removed: 6 });
+  });
+
+  it("honours a hold placed while prune runs", async () => {
+    let placed = false;
+    const s: ReturnType<typeof setup> = setup({
+      checkpoints: true,
+      archive: async () => {
+        if (placed) return;
+        placed = true;
+        await s.audit.holds.place({ reason: "Case", target: { type: "invoice", id: "inv_4" } });
+      },
+    });
+    await seed(s, 6);
+    await s.audit.checkpoint();
+    expect(await s.audit.prune()).toMatchObject({ ok: true, removed: 5, held: 1 });
+    expect(s.database.events.some((e) => e.targetId === "inv_4")).toBe(true);
+  });
+
+  it("removes a large range in chunks of at most 500 ids", async () => {
+    const database = memoryAdapter();
+    const audit = opentrail({
+      database,
+      retention: { keep: "365d", maxEvents: 5000 },
+      checkpoints: { secret: SECRET, delay: 0, maxEvents: 1200 },
+    });
+    await database.insert(oldEvents(1200, 400));
+    await audit.checkpoint();
+    const sizes: number[] = [];
+    const deleteEvents = must(database.deleteEvents).bind(database);
+    database.deleteEvents = async (ids) => {
+      sizes.push(ids.length);
+      return deleteEvents(ids);
+    };
+    expect(await audit.prune()).toMatchObject({ ok: true, removed: 1200 });
+    expect(sizes).toEqual([500, 500, 200]);
+  });
+
+  it("stops with a clear problem at an event that committed after its checkpoint", async () => {
+    const s = setup({ checkpoints: true });
+    const old = oldEvents(6, 400);
+    await s.database.insert(old);
+    const first = old[0] as (typeof old)[number];
+    // The checkpoint was made back then, a few minutes after the events.
+    vi.useFakeTimers({ toFake: ["Date"], now: idTimestamp(first.id) + 5 * 60_000 });
+    try {
+      await s.audit.checkpoint();
+    } finally {
+      vi.useRealTimers();
+    }
+    await s.database.insert([{ ...first, id: idAt(idTimestamp(first.id) + 1), targetId: "inv_late" }]);
+    const report = await s.audit.prune();
+    expect(report).toMatchObject({ ok: false, removed: 0, done: false, problem: { kind: "late", checkpoint: 1 } });
+    expect(report.problem?.message).toMatch(/committed after the checkpoint/);
+    expect((await s.audit.prune()).problem?.kind).toBe("late");
+  });
+});
+
 describe("export", () => {
   it("writes CSV, with formulas made safe", async () => {
     const audit = opentrail({ database: memoryAdapter() });
@@ -337,3 +414,8 @@ describe("guard with retention", () => {
     expect(appendOnlyGuard({ provider: "pg" })).not.toContain("keep");
   });
 });
+
+function must<T>(value: T | undefined): T {
+  if (value === undefined) throw new Error("The memory adapter should have this method.");
+  return value;
+}

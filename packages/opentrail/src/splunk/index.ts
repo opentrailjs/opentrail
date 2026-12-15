@@ -1,5 +1,6 @@
 import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
+import { answered, httpError, isRedirect, NO_REDIRECT } from "../http-sink";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import type { AuditEvent } from "../types";
 import { verbOf } from "../verbs";
@@ -180,8 +181,19 @@ function endpoints(input: string | URL): { event: string; ack: string } {
   return { event: `${base}/event`, ack: `${base}/ack` };
 }
 
-/** Explains a refusal in plain words, with Splunk's own reason. */
-async function refusal(response: Response): Promise<Error> {
+/** HEC codes that refuse the events themselves: invalid data, a missing or blank event, bad indexed fields. */
+const INVALID_EVENT_CODES = new Set([6, 12, 13, 15]);
+
+/**
+ * Explains a refusal in plain words, with Splunk's own reason. On the event
+ * endpoint, invalid events and a request too large are refused for good; a
+ * wrong token, index or acknowledgment setting is retried until it is fixed.
+ */
+async function refusal(response: Response, events: boolean): Promise<Error> {
+  if (isRedirect(response)) {
+    await response.body?.cancel().catch(() => {});
+    return httpError(response, answered("Splunk", response));
+  }
   let reason = "";
   let code: number | undefined;
   try {
@@ -202,7 +214,10 @@ async function refusal(response: Response): Promise<Error> {
           : response.status === 413
             ? " The request was too large. Lower `maxBytes`."
             : "";
-  return new Error(`Splunk answered ${response.status}${said}.${why}`);
+  const permanent =
+    events &&
+    (response.status === 413 || (response.status === 400 && code !== undefined && INVALID_EVENT_CODES.has(code)));
+  return httpError(response, `Splunk answered ${response.status}${said}.${why}`, permanent);
 }
 
 /**
@@ -211,7 +226,9 @@ async function refusal(response: Response): Promise<Error> {
  * `src`, `object`, `object_id`, `object_category`), so the Change data model
  * and Enterprise Security searches work on it, and the whole event under
  * `opentrail`. With a `format`, the formatted event is sent as it is. Any
- * answer other than 2xx is a failure, and the batch is sent again later.
+ * answer other than 2xx is a failure, and the batch is sent again later,
+ * except invalid events and requests too large, which are refused for good.
+ * Redirects aren't followed.
  *
  * ```ts
  * const audit = opentrail({
@@ -258,8 +275,14 @@ export function splunkSink(options: SplunkSinkOptions): OpentrailPlugin {
   if (channel) headers["x-splunk-request-channel"] = channel;
 
   async function post(to: string, body: string): Promise<Response> {
-    const response = await send(to, { method: "POST", headers, body, signal: AbortSignal.timeout(timeout) });
-    if (!response.ok) throw await refusal(response);
+    const response = await send(to, {
+      ...NO_REDIRECT,
+      method: "POST",
+      headers,
+      body,
+      signal: AbortSignal.timeout(timeout),
+    });
+    if (!response.ok) throw await refusal(response, to === url.event);
     return response;
   }
 

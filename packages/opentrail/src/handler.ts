@@ -46,12 +46,14 @@ export interface HandlerQuery {
  *   visitor never reads everyone's events.
  *
  * `organizationId` and `actorId` can be returned together: the read is limited to both.
+ * Numeric ids are read as text. Anything else, such as a session object, gets
+ * 403, and an object with other keys throws, so a typo never widens a read.
  */
 export type AuthorizeResult =
   | boolean
   | {
-      organizationId?: string | null | undefined;
-      actorId?: string | null | undefined;
+      organizationId?: string | number | bigint | null | undefined;
+      actorId?: string | number | bigint | null | undefined;
       actorType?: ActorType | undefined;
     }
   | null
@@ -139,6 +141,9 @@ interface HandlerDeps {
 export const MAX_EXPORT_EVENTS = 10_000;
 
 const ACTOR_TYPES: readonly ActorType[] = ["user", "system", "api_key", "agent"];
+/** Most `?action=` values one request may filter by. */
+const MAX_ACTIONS = 50;
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2}))?$/i;
 
 function json(body: unknown, status = 200, headers?: HeadersInit): Response {
   const h = new Headers(headers);
@@ -178,6 +183,7 @@ function parseQuery(url: URL, endpoint: string, params: Record<string, string>):
     if (actorType !== undefined) q.actor.type = actorType as ActorType;
   }
   const actions = sp.getAll("action").filter((a) => a !== "");
+  if (actions.length > MAX_ACTIONS) throw new BadRequest(`At most ${MAX_ACTIONS} actions.`);
   if (actions.length > 0) q.action = actions;
   const organizationId = text("organizationId");
   if (organizationId !== undefined) q.organizationId = organizationId;
@@ -193,13 +199,16 @@ function parseQuery(url: URL, endpoint: string, params: Record<string, string>):
   for (const key of ["from", "to"] as const) {
     const v = text(key);
     if (v === undefined) continue;
-    const d = new Date(v);
-    if (Number.isNaN(d.getTime())) throw new BadRequest(`${key} must be an ISO date.`);
+    // A date, or a date and time with `Z` or an offset: one without would be read in the server's time zone.
+    const d = ISO_DATE.test(v) ? new Date(v) : new Date(Number.NaN);
+    if (Number.isNaN(d.getTime())) {
+      throw new BadRequest(`${key} must be an ISO 8601 date, such as 2026-12-01 or 2026-12-01T09:00:00Z.`);
+    }
     q[key] = d;
   }
   const limit = text("limit");
   if (limit !== undefined) {
-    if (!/^\d+$/.test(limit)) throw new BadRequest("limit must be a whole number.");
+    if (!/^\d+$/.test(limit) || Number(limit) < 1) throw new BadRequest("limit must be a whole number of at least 1.");
     q.limit = Number(limit);
   }
   const cursor = text("cursor");
@@ -229,39 +238,42 @@ function matchPath(pattern: string, path: string): Record<string, string> | unde
   return params;
 }
 
+const SCOPE_KEYS = ["organizationId", "actorId", "actorType"];
+
+/** An id from `authorize`: a string, or a number or bigint as text. Empty or missing is `undefined`. */
+function scopeId(value: unknown, name: string): string | undefined {
+  if (typeof value === "number" || typeof value === "bigint") return String(value);
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value !== "string")
+    throw new OpentrailError("CONFIG", `authorize returned an ${name} that is not a string.`);
+  return value;
+}
+
 function toScope(result: AuthorizeResult): AccessScope | undefined {
   if (result === true) return {};
-  if (!result) return undefined;
-  if (typeof result !== "object") return undefined;
+  // Only `true` or a plain object allows. Anything else (a session, a
+  // Response, an array) is refused, so a mistake never reads every organization.
+  if (typeof result !== "object" || result === null) return undefined;
+  const proto = Object.getPrototypeOf(result);
+  if (proto !== Object.prototype && proto !== null) return undefined;
+  const unknown = Object.keys(result).filter((k) => !SCOPE_KEYS.includes(k));
+  if (unknown.length > 0) {
+    throw new OpentrailError(
+      "CONFIG",
+      `authorize returned unknown keys: ${unknown.join(", ")}. Return true, or an object with only ${SCOPE_KEYS.join(", ")}.`,
+    );
+  }
   const scope: AccessScope = {};
   // `{ organizationId: session.activeOrganizationId }` with no active
-  // organization must not turn into "every organization". A key that is
-  // present but empty refuses the request; only `true` or `{}` allow all.
-  if (
-    Object.hasOwn(result, "organizationId") &&
-    (result.organizationId === undefined || result.organizationId === null || result.organizationId === "")
-  ) {
-    return undefined;
-  }
-  if (result.organizationId !== undefined) {
-    if (typeof result.organizationId !== "string" || result.organizationId === "") {
-      throw new OpentrailError("CONFIG", "authorize returned an organizationId that is not a non-empty string.");
-    }
-    scope.organizationId = result.organizationId;
-  }
-  // The same rule for `{ actorId: session?.user.id }` with no session: an empty
-  // actorId refuses the request instead of reading everyone's events.
-  if (
-    Object.hasOwn(result, "actorId") &&
-    (result.actorId === undefined || result.actorId === null || result.actorId === "")
-  ) {
-    return undefined;
-  }
-  if (result.actorId !== undefined) {
-    if (typeof result.actorId !== "string" || result.actorId === "") {
-      throw new OpentrailError("CONFIG", "authorize returned an actorId that is not a non-empty string.");
-    }
-    scope.actor = { id: result.actorId };
+  // organization must not turn into "every organization": a key that is
+  // present but empty refuses the request. The same goes for `actorId`.
+  const organizationId = scopeId(result.organizationId, "organizationId");
+  if (Object.hasOwn(result, "organizationId") && organizationId === undefined) return undefined;
+  if (organizationId !== undefined) scope.organizationId = organizationId;
+  const actorId = scopeId(result.actorId, "actorId");
+  if (Object.hasOwn(result, "actorId") && actorId === undefined) return undefined;
+  if (actorId !== undefined) {
+    scope.actor = { id: actorId };
     if (result.actorType !== undefined) {
       if (!ACTOR_TYPES.includes(result.actorType)) {
         throw new OpentrailError(
@@ -348,6 +360,34 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
 
   const forbidden = () => errorResponse(403, "FORBIDDEN", "Not allowed to read these audit events.");
 
+  /**
+   * Parses the query and asks `authorize`. A refused request gets 403 even
+   * when its query is bad, so only an allowed caller learns why it is bad.
+   * `authorize` sees `{ endpoint, params }` alone when the query didn't parse.
+   */
+  async function authorized(
+    request: Request,
+    url: URL,
+    endpoint: string,
+    params: Record<string, string>,
+    finish?: (q: HandlerQuery) => void,
+  ): Promise<{ query: HandlerQuery; scope: AccessScope } | Response> {
+    let query: HandlerQuery;
+    let bad: BadRequest | undefined;
+    try {
+      query = parseQuery(url, endpoint, params);
+      finish?.(query);
+    } catch (error) {
+      if (!(error instanceof BadRequest)) throw error;
+      bad = error;
+      query = { endpoint, params };
+    }
+    const scope = await authorizeRequest(request, query);
+    if (!scope) return forbidden();
+    if (bad) throw bad;
+    return { query, scope };
+  }
+
   async function route(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "");
@@ -359,9 +399,9 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
 
     if (sub === "/feed") {
       if (method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET.", { allow: "GET" });
-      const query = parseQuery(url, "feed", {});
-      const scope = await authorizeRequest(request, query);
-      if (!scope) return forbidden();
+      const auth = await authorized(request, url, "feed", {});
+      if (auth instanceof Response) return auth;
+      const { query, scope } = auth;
       const result = await deps.query(applyScope(toScopedQuery(query), scope));
       const body: FeedResponse = {
         events: result.events as unknown as WireEvent[],
@@ -373,12 +413,14 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
 
     if (sub === "/export" && deps.export) {
       if (method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET.", { allow: "GET" });
-      const query = parseQuery(url, "export", {});
-      const format = url.searchParams.get("format") || "csv";
-      if (format !== "csv" && format !== "ndjson") throw new BadRequest('format must be "csv" or "ndjson".');
-      query.format = format;
-      const scope = await authorizeRequest(request, query);
-      if (!scope) return forbidden();
+      const auth = await authorized(request, url, "export", {}, (q) => {
+        const format = url.searchParams.get("format") || "csv";
+        if (format !== "csv" && format !== "ndjson") throw new BadRequest('format must be "csv" or "ndjson".');
+        q.format = format;
+      });
+      if (auth instanceof Response) return auth;
+      const { query, scope } = auth;
+      const format = query.format ?? "csv";
       const { limit, cursor, ...q } = applyScope(toScopedQuery(query), scope);
       const max = Math.min(limit ?? MAX_EXPORT_EVENTS, MAX_EXPORT_EVENTS);
       const body = await deps.export({ ...q, ...(cursor !== undefined ? { cursor } : {}), format, max });
@@ -394,8 +436,8 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
 
     if (sub === "/actions") {
       if (method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET.", { allow: "GET" });
-      const scope = await authorizeRequest(request, parseQuery(url, "actions", {}));
-      if (!scope) return forbidden();
+      const auth = await authorized(request, url, "actions", {});
+      if (auth instanceof Response) return auth;
       const body: ActionsResponse = { actions: deps.actions ?? {} };
       return json(body);
     }
@@ -403,11 +445,12 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
     const eventParams = matchPath("/events/:id", sub);
     if (eventParams) {
       if (method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET.", { allow: "GET" });
-      const query = parseQuery(url, "event", eventParams);
-      query.eventId = eventParams.id as string;
-      const scope = await authorizeRequest(request, query);
-      if (!scope) return forbidden();
-      const event = await deps.get(query.eventId);
+      const auth = await authorized(request, url, "event", eventParams, (q) => {
+        q.eventId = eventParams.id as string;
+      });
+      if (auth instanceof Response) return auth;
+      const { scope } = auth;
+      const event = await deps.get(eventParams.id as string);
       // Out-of-scope events answer 404, so a caller can't tell they exist.
       if (!event || !inScope(event, scope)) {
         return errorResponse(404, "NOT_FOUND", "Event not found.");
@@ -421,9 +464,9 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
         if (!params) continue;
         const want = endpoint.method ?? "GET";
         if (method !== want) return errorResponse(405, "METHOD_NOT_ALLOWED", `Use ${want}.`, { allow: want });
-        const query = parseQuery(url, key, params);
-        const scope = await authorizeRequest(request, query);
-        if (!scope) return forbidden();
+        const auth = await authorized(request, url, key, params);
+        if (auth instanceof Response) return auth;
+        const { query, scope } = auth;
         const out = await endpoint.handler({
           request,
           params,

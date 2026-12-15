@@ -27,8 +27,9 @@ await producer.connect();
 ```
 
 ```ts title="app/api/invoices/[id]/pay/route.ts"
-export const POST = withOpentrail(audit, async (_req, { params }) => {
-  await producer.send({ topic: "invoice-jobs", messages: [{ value: JSON.stringify({ invoiceId: params.id }) }] });
+export const POST = withOpentrail(audit, async (_req, { params }: { params: Promise<{ id: string }> }) => {
+  const { id } = await params;
+  await producer.send({ topic: "invoice-jobs", messages: [{ value: JSON.stringify({ invoiceId: id }) }] });
   return Response.json({ queued: true });
 });
 ```

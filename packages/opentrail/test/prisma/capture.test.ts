@@ -190,6 +190,22 @@ for (const target of testDatabases) {
       ]);
     });
 
+    it("keeps composite ids apart when a part holds a colon", async () => {
+      await db.lineItem.create({ data: { invoiceId: "inv:a", lineNo: 1, qty: 1 } });
+      await db.lineItem.create({ data: { invoiceId: "inv\\b", lineNo: 2, qty: 1 } });
+      expect((await all()).map((e) => e.target?.id)).toEqual(["inv\\:a:1", "inv\\\\b:2"]);
+    });
+
+    it("applies redact.tables rules listed under the table name", async () => {
+      const strict = makeAudit({ redact: { tables: { invoices: ["customer", { key: "amount", mode: "hash" }] } } });
+      const strictDb = extend(strict, { models: { Invoice: true } });
+      await strictDb.invoice.create({ data: newInvoice() });
+      const [event] = (await strict.query({ limit: 10 })).events;
+      expect(event?.target?.type).toBe("invoice");
+      expect(event?.changes?.customer).toEqual({ before: "[REDACTED]", after: "[REDACTED]" });
+      expect(event?.changes?.amount?.after).toMatch(/^sha256:/);
+    });
+
     it("tells rows apart by a unique field when the model has no @id", async () => {
       await db.customer.create({ data: { email: "a@example.com", name: "Abebe" } });
       await db.customer.update({ where: { email: "a@example.com" }, data: { email: "b@example.com" } });
@@ -331,9 +347,16 @@ for (const target of testDatabases) {
     });
 
     it("warns instead of throwing when the event write fails outside a transaction", async () => {
-      const strict = makeAudit({ actions: defineActions({ "product.created": {} }), strictActions: true });
-      const strictDb = extend(strict, { models: { Invoice: true } });
-      await strictDb.invoice.create({ data: newInvoice() });
+      const down = makeAudit({
+        database: {
+          ...prismaAdapter(raw),
+          insert: async () => {
+            throw new Error("database down");
+          },
+        },
+      });
+      const downDb = extend(down, { models: { Invoice: true } });
+      await downDb.invoice.create({ data: newInvoice() });
       expect(await raw.invoice.findMany()).toHaveLength(1);
       expect(warn).toHaveBeenCalled();
     });

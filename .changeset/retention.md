@@ -1,5 +1,0 @@
----
-"opentrail": minor
----
-
-Add retention, legal holds and export. The `retention` option (`keep`, `archive`, `maxEvents`) turns on `audit.prune()` and `opentrail prune`, which remove events older than `keep`, oldest first, except those a legal hold covers. `audit.holds.place()`, `release()` and `list()` manage holds in an `audit_hold` table and log `legal_hold.placed` and `legal_hold.released`. With checkpoints on, `prune()` removes only checkpointed events, checks them first, and writes a signed record to `audit_retention`, so `verify()` still passes and still catches a held event that was deleted; `VerifyReport` gains `removed` and a `retention` problem kind. `appendOnlyGuard({ keep })` and `opentrail guard --config` let the database delete only events older than `keep`. `audit.export({ format: "csv" | "ndjson" })`, `opentrail export`, `GET {basePath}/export` and the React client's `download()` write events out. Adapters gain an optional `deleteEvents`, and errors a `NOT_FOUND` code.

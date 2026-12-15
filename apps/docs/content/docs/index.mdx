@@ -10,52 +10,116 @@ Opentrail answers one question well: **who changed what, when, and from where.**
 
 It is a library, not a service. You add it to your app, it writes events to a table in the database you already have, and it gives you back a typed audit log, a "recent activity" feed and the history of any record.
 
-```ts
-import { defineActions, opentrail } from "opentrail";
-import { drizzleAdapter } from "opentrail/drizzle";
+## Quick start
 
-export const audit = opentrail({
-  database: drizzleAdapter(db),
+Five minutes, no database needed to begin. You need Node 22 or later.
+
+<Steps>
+
+<Step>
+
+### Log and query in memory
+
+Save this as `audit-demo.mjs` and run `node audit-demo.mjs`:
+
+```ts title="audit-demo.mjs"
+import { defineActions, memoryAdapter, opentrail } from "opentrail";
+
+const audit = opentrail({
+  database: memoryAdapter(),
   actions: defineActions({
     "invoice.updated": { target: "invoice", message: "{actor} updated invoice {target}" },
   }),
 });
 
 await audit.log({
-  action: "invoice.updated", // autocompletes
-  actor: { type: "user", id: user.id, name: user.name },
-  target: { type: "invoice", id: invoice.id, name: invoice.number },
-  changes: { amount: { before: 100, after: 120 } },
+  action: "invoice.updated",
+  actor: { type: "user", id: "user_1", name: "Abebe" },
+  target: { type: "invoice", id: "inv_1", name: "INV-001" },
+  changes: { amount: { before: 100, after: 120 }, password: { before: "old", after: "new" } },
+});
+
+const { events } = await audit.query({ target: { type: "invoice", id: "inv_1" } });
+console.log(events[0].changes);
+// { amount: { before: 100, after: 120 }, password: { before: "[REDACTED]", after: "[REDACTED]" } }
+```
+
+</Step>
+
+<Step>
+
+### Add the table to your database
+
+With Drizzle:
+
+<Run command="opentrail generate --adapter drizzle --provider pg" />
+
+This writes the table to `./audit-schema.ts`. Add it to your Drizzle schema and create a migration as usual. Use `--provider mysql` or `sqlite` for those databases, `--adapter prisma` for a Prisma model, or `--adapter kysely` for plain SQL.
+
+</Step>
+
+<Step>
+
+### Swap in the real adapter
+
+```ts title="lib/audit.ts"
+import { drizzleAdapter } from "opentrail/drizzle";
+
+export const audit = opentrail({
+  database: drizzleAdapter(db), // was memoryAdapter()
+  actions,
 });
 ```
 
+Everything else stays the same. With Prisma use `prismaAdapter(prisma)` from `opentrail/prisma`, and with Kysely `kyselyAdapter(db)` from `opentrail/kysely`.
+
+</Step>
+
+</Steps>
+
+Next, [Installation](/docs/installation) builds a working activity feed in a Next.js app.
+
 ## What you get
 
-- **Events in your database.** Postgres, MySQL or SQLite, through Drizzle or Prisma. No separate service, no per-event bill, nothing sent anywhere.
+- **Events in your database.** Postgres, MySQL or SQLite through Drizzle, Prisma or Kysely, and SQL Server through Kysely. No separate service, no per-event bill, nothing sent anywhere unless you add a sink.
 - **Before and after values without writing them.** `withAudit` for Drizzle and `opentrailExtension` for Prisma record inserts, updates and deletes with the fields that changed.
-- **Sign-ins and team changes.** The Better Auth plugin records sign-ups, sign-ins (failed ones too), password changes, invitations and role changes.
-- **A feed your users can read.** `audit.handler` serves it, refusing every request until you say who may read what, and `opentrail/react` renders it: "Abebe changed amount from 100 to 120".
+- **Sign-ins and team changes.** The Better Auth plugin records sign-ups, sign-ins (failed ones too), password and email changes, two-factor, impersonation, invitations and role changes.
+- **A feed your users can read.** `audit.handler` serves it, refusing every request until you say who may read what. `opentrail/react` renders it ("Abebe changed amount from 100 to 120"), and `opentrail/explorer` lets people search, filter and download.
 - **Secrets stay out.** Keys like `password`, `token`, `apiKey` and `cardNumber` become `"[REDACTED]"` at any depth, always.
 - **Typed.** Declared actions autocomplete, and an action logged with the wrong target fails to compile.
+- **For security teams.** Send events to Datadog, Splunk, S3, a webhook, Kafka or RabbitMQ, prove nobody edited the log with signed checkpoints, remove old events on a schedule, and erase one person's details.
 
 ## One package
 
-Everything ships in `opentrail`. Import what you use, and the rest stays out of your bundle. The ORMs, Better Auth and React are optional peer dependencies, so you only install the ones you have.
+Everything ships in `opentrail`. Import what you use, and the rest stays out of your bundle. The ORMs, Better Auth, React and the framework libraries are optional peer dependencies, so you only install the ones you have. The Kafka and RabbitMQ helpers work with the client you already have.
 
-| Import               | What it gives you                                                                  |
-| -------------------- | ---------------------------------------------------------------------------------- |
-| `opentrail`             | `opentrail()`, `log`, `query`, redaction, request context, plugins, the feed handler  |
-| `opentrail/drizzle`     | `drizzleAdapter` and `withAudit` for Postgres, MySQL and SQLite                    |
-| `opentrail/prisma`      | `prismaAdapter` and `opentrailExtension` for Prisma 7                                 |
-| `opentrail/better-auth` | `opentrailAudit`, `betterAuthContext` and `ownActivity`                               |
-| `opentrail/next`        | `withOpentrail` for route handlers                                                    |
-| `opentrail/hono`        | `opentrailHono` middleware                                                            |
-| `opentrail/kafka`       | `kafkaSource` and `kafkaProducer` for KafkaJS and Confluent's client                  |
-| `opentrail/rabbitmq`    | `rabbitSource` and `rabbitPublisher` for amqplib                                      |
-| `opentrail/react`       | `ActivityFeed`, `useActivity` and the client                                       |
-| `opentrail/test-utils`  | The shared test suite every adapter passes                                         |
+| Import                  | What it gives you                                                                       |
+| ----------------------- | --------------------------------------------------------------------------------------- |
+| `opentrail`             | `opentrail()`, `defineActions`, `memoryAdapter`, `createAdapter`, `definePlugin`, `rejected`, `requestContext` and `headersContext`. The instance has `log`, `query`, `get`, `withContext`, the feed handler, delivery, checkpoints, retention, export and erasure |
+| `opentrail/drizzle`     | `drizzleAdapter`, `withAudit` and the `pgAuditTable`, `mysqlAuditTable` and `sqliteAuditTable` schemas |
+| `opentrail/prisma`      | `prismaAdapter` and `opentrailExtension` for Prisma 7                                    |
+| `opentrail/kysely`      | `kyselyAdapter` for Postgres, MySQL, SQLite and SQL Server                               |
+| `opentrail/better-auth` | `opentrailAudit`, `authActions`, `betterAuthContext` and `ownActivity`                   |
+| `opentrail/react`       | `createOpentrailClient`, `ActivityFeed`, `ActivityItem`, `ChangeList` and `useActivity`  |
+| `opentrail/explorer`    | `LogExplorer` and `useLogExplorer`                                                       |
+| `opentrail/next`        | `withOpentrail` for route handlers                                                       |
+| `opentrail/hono`        | `opentrailHono` middleware                                                               |
+| `opentrail/express`     | `opentrailExpress` middleware                                                            |
+| `opentrail/fastify`     | the `opentrailFastify` plugin                                                            |
+| `opentrail/nestjs`      | `OpentrailInterceptor`                                                                   |
+| `opentrail/trpc`        | `opentrailTrpc` middleware                                                               |
+| `opentrail/kafka`       | `kafkaSource`, `kafkaProducer` and `kafkaSink` for KafkaJS and Confluent's client        |
+| `opentrail/rabbitmq`    | `rabbitSource`, `rabbitPublisher` and `rabbitSink` for amqplib                           |
+| `opentrail/webhook`     | `webhookSink` and `verifyWebhook`                                                        |
+| `opentrail/formats`     | `ocsf()` and `cloudEvents()` for any sink                                                |
+| `opentrail/datadog`     | `datadogSink`                                                                            |
+| `opentrail/splunk`      | `splunkSink` for Splunk's HTTP Event Collector                                           |
+| `opentrail/s3`          | `s3Sink` and `archiveCheckpoints` for S3, R2 and MinIO                                   |
+| `opentrail/metrics`     | `deliveryMetrics` for OpenTelemetry                                                      |
+| `opentrail/agent`       | `opentrailMcp`, `opentrailTools` and `auditTool` for AI agent tool calls                 |
+| `opentrail/test-utils`  | `runAdapterTests`, the shared suite every adapter passes                                 |
 
-The package also ships the `opentrail` CLI, which writes the audit table for your schema.
+The package also ships the `opentrail` [CLI](/docs/cli), which writes the audit table for your schema and checks, prunes and exports the log.
 
 ## Where to go next
 

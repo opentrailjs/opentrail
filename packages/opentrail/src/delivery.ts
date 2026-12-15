@@ -1,3 +1,4 @@
+import { isRejected, retryAfterOf } from "./delivery-errors";
 import type { DeliveryHealth, DeliveryHealthOptions } from "./delivery-health";
 import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
@@ -32,6 +33,8 @@ export interface SinkReport {
   id: string;
   /** Events sent in this call. Events sent again after a late commit count too. */
   sent: number;
+  /** Events the receiver refused for good and the sink passed over, with `onRejected: "skip"`. Only when there were some. */
+  skipped?: number;
   /** `true` when nothing was left to send. */
   caughtUp: boolean;
   /** The error from `send`, when the last try failed. */
@@ -64,11 +67,16 @@ export interface DeliveryWorker {
   stop(): Promise<void>;
 }
 
-/** Ids remembered in the mark, at most. Above this, the oldest may be sent again. */
+/**
+ * Ids remembered in the mark, at most. Once the list is full, everything up
+ * to its oldest id counts as sent, so a late commit below it is not sent.
+ */
 export const MAX_RECENT = 2000;
 const DEFAULT_BATCH = 100;
 const DEFAULT_MAX_BATCHES = 50;
 const MAX_ERROR_LENGTH = 250;
+/** The longest wait a sink's `retryAfter` can ask for. */
+const MAX_RETRY_AFTER = 24 * 60 * 60 * 1000;
 
 /** The delivery mark row, as the core uses it. */
 export interface DeliveryMark {
@@ -92,10 +100,20 @@ interface Deps {
   toEvents?: (rows: StoredEvent[]) => Promise<AuditEvent[]>;
 }
 
-export function readMark(row: Record<string, unknown> | null, sinkId: string): DeliveryMark | null {
+export function readMark(row: Record<string, unknown> | null, sinkId: string, logger?: Logger): DeliveryMark | null {
   if (!row) return null;
   let recent: unknown = row.recent;
-  if (typeof recent === "string") recent = JSON.parse(recent);
+  if (typeof recent === "string") {
+    try {
+      recent = JSON.parse(recent);
+    } catch {
+      // A broken list only means some recent events may be sent again.
+      logger?.warn(
+        `[opentrail] The delivery mark of sink "${sinkId}" has an unreadable recent list. Starting it empty.`,
+      );
+      recent = [];
+    }
+  }
   const date = (v: unknown) => (v === null || v === undefined ? null : v instanceof Date ? v : new Date(v as string));
   return {
     sinkId,
@@ -106,6 +124,21 @@ export function readMark(row: Record<string, unknown> | null, sinkId: string): D
     lastError: typeof row.lastError === "string" ? row.lastError : null,
     updatedAt: date(row.updatedAt) ?? new Date(0),
   };
+}
+
+/**
+ * Where a run starts reading: `window` before the position. Once the recent
+ * list is full, older ids have fallen off it, so the read starts after its
+ * oldest id instead; from further back it would send those again, forever.
+ */
+export function scanStart(mark: Pick<DeliveryMark, "position" | "recent">, window: number): string | undefined {
+  if (!mark.position) return undefined;
+  const start = minIdAt(idTimestamp(mark.position) - window);
+  if (mark.recent.length < MAX_RECENT) return start;
+  let oldest = mark.recent[0] as string;
+  for (const id of mark.recent) if (id < oldest) oldest = id;
+  // biome-ignore lint/complexity/useMathMinMax: these are id strings, not numbers.
+  return oldest > start ? oldest : start;
 }
 
 function errorText(error: unknown): string {
@@ -159,8 +192,7 @@ export function createDelivery(deps: Deps) {
   async function nextBatch(mark: DeliveryMark, size: number): Promise<StoredEvent[]> {
     const adapter = requireAdapter();
     const seen = new Set(mark.recent);
-    const position = mark.position;
-    let after = position ? minIdAt(idTimestamp(position) - deps.window) : undefined;
+    let after = scanStart(mark, deps.window);
     const batch: StoredEvent[] = [];
     for (;;) {
       const rows = await adapter.readAfter(after === undefined ? { limit: size } : { after, limit: size });
@@ -175,6 +207,25 @@ export function createDelivery(deps: Deps) {
     }
   }
 
+  /** The mark once `sent` went out: the new position, and the recent ids within `window` of it. */
+  function markSent(mark: DeliveryMark, sent: StoredEvent[]): DeliveryMark {
+    let top: string = mark.position ?? "";
+    for (const e of sent) if (e.id > top) top = e.id;
+    const floor = idTimestamp(top) - deps.window;
+    const recent = new Set<string>(mark.recent);
+    for (const e of sent) recent.add(e.id);
+    const kept: string[] = [...recent].filter((id) => idTimestamp(id) >= floor).sort();
+    return {
+      ...mark,
+      position: top,
+      recent: kept.length > MAX_RECENT ? kept.slice(kept.length - MAX_RECENT) : kept,
+      attempts: 0,
+      nextAttemptAt: null,
+      lastError: null,
+      updatedAt: new Date(),
+    };
+  }
+
   async function runSink(plugin: OpentrailPlugin & { sink: OpentrailSink }, opts: DeliverOptions): Promise<SinkReport> {
     const adapter = requireAdapter();
     const { sink } = plugin;
@@ -182,9 +233,10 @@ export function createDelivery(deps: Deps) {
     const maxBatches = Math.max(1, Math.floor(opts.maxBatches ?? DEFAULT_MAX_BATCHES));
     const base = parseDuration(sink.retry?.base ?? "1s", `Sink "${plugin.id}" retry.base`);
     const max = parseDuration(sink.retry?.max ?? "5m", `Sink "${plugin.id}" retry.max`);
+    const skip = sink.onRejected === "skip";
     const report: SinkReport = { id: plugin.id, sent: 0, caughtUp: false };
 
-    let mark: DeliveryMark | null = readMark(await adapter.getRow(deps.tableName, plugin.id), plugin.id);
+    let mark: DeliveryMark | null = readMark(await adapter.getRow(deps.tableName, plugin.id), plugin.id, deps.logger);
     if (!mark) {
       const now = Date.now();
       // "now": everything already in the table counts as sent, so only new events go out.
@@ -207,18 +259,63 @@ export function createDelivery(deps: Deps) {
       return report;
     }
 
+    /** Sends `rows`; returns the error, if `send` threw. */
+    const send = async (rows: StoredEvent[], attempt: number): Promise<unknown> => {
+      try {
+        const events = deps.toEvents ? await deps.toEvents(rows) : rows.map((e) => fromStoredEvent(e));
+        await sink.send(events, { attempt });
+        return undefined;
+      } catch (error) {
+        // `undefined` means success here, so a thrown `undefined` becomes an error.
+        return error ?? new Error("send failed");
+      }
+    };
+    const advance = async (from: DeliveryMark, rows: StoredEvent[]) => {
+      const next = markSent(from, rows);
+      await saveMark(next);
+      return next;
+    };
+
     for (let i = 0; i < maxBatches; i++) {
       const batch = await nextBatch(mark, size);
       if (batch.length === 0) {
         report.caughtUp = true;
         break;
       }
-      try {
-        const events = deps.toEvents ? await deps.toEvents(batch) : batch.map((e) => fromStoredEvent(e));
-        await sink.send(events, { attempt: mark.attempts + 1 });
-      } catch (error) {
+      let failed = batch.length;
+      let error = await send(batch, mark.attempts + 1);
+      if (error === undefined) {
+        report.sent += batch.length;
+        mark = await advance(mark, batch);
+      } else if (isRejected(error)) {
+        // The receiver refused something for good. Send the batch again one
+        // event at a time to find which, so one bad event doesn't hold up the rest.
+        const refused = error;
+        error = undefined;
+        for (const row of batch) {
+          const single = batch.length === 1 ? refused : await send([row], mark.attempts + 1);
+          if (single === undefined) {
+            report.sent++;
+            mark = await advance(mark, [row]);
+          } else if (skip && isRejected(single)) {
+            report.skipped = (report.skipped ?? 0) + 1;
+            deps.logger.warn(
+              `[opentrail] Sink "${plugin.id}" skipped event ${row.id}: the receiver refused it (${errorText(single)}).`,
+              single,
+            );
+            mark = await advance(mark, [row]);
+          } else {
+            error = single;
+            failed = 1;
+            break;
+          }
+        }
+      }
+      if (error !== undefined) {
         const attempts = mark.attempts + 1;
-        const wait = Math.min(max, base * 2 ** (attempts - 1));
+        const backoff = Math.min(max, base * 2 ** (attempts - 1));
+        // The receiver may ask for a longer wait, for example with Retry-After.
+        const wait = Math.max(backoff, Math.min(retryAfterOf(error) ?? 0, MAX_RETRY_AFTER));
         mark = {
           ...mark,
           attempts,
@@ -229,29 +326,15 @@ export function createDelivery(deps: Deps) {
         await saveMark(mark);
         report.error = error;
         report.retryAt = mark.nextAttemptAt as Date;
+        const refusal = isRejected(error)
+          ? ' The receiver refused it for good; set onRejected: "skip" to pass over such events.'
+          : "";
         deps.logger.warn(
-          `[opentrail] Sink "${plugin.id}" failed to send ${batch.length} events (try ${attempts}). Trying again in ${Math.round(wait / 1000)}s.`,
+          `[opentrail] Sink "${plugin.id}" failed to send ${failed} events (try ${attempts}). Trying again in ${Math.round(wait / 1000)}s.${refusal}`,
           error,
         );
         return report;
       }
-      report.sent += batch.length;
-      let top: string = mark.position ?? "";
-      for (const e of batch) if (e.id > top) top = e.id;
-      const floor = idTimestamp(top) - deps.window;
-      const recent = new Set<string>(mark.recent);
-      for (const e of batch) recent.add(e.id);
-      const kept: string[] = [...recent].filter((id) => idTimestamp(id) >= floor).sort();
-      mark = {
-        ...mark,
-        position: top,
-        recent: kept.length > MAX_RECENT ? kept.slice(kept.length - MAX_RECENT) : kept,
-        attempts: 0,
-        nextAttemptAt: null,
-        lastError: null,
-        updatedAt: new Date(),
-      };
-      await saveMark(mark);
       if (batch.length < size) {
         report.caughtUp = true;
         break;
@@ -292,7 +375,11 @@ export function createDelivery(deps: Deps) {
     const chosen = chooseSinks(opts.sinks);
     const marks = [];
     for (const s of chosen) {
-      marks.push({ id: s.id, sink: s.sink, mark: readMark(await adapter.getRow(deps.tableName, s.id), s.id) });
+      marks.push({
+        id: s.id,
+        sink: s.sink,
+        mark: readMark(await adapter.getRow(deps.tableName, s.id), s.id, deps.logger),
+      });
     }
     const { readDeliveryHealth } = await import("./delivery-health");
     return readDeliveryHealth(adapter, marks, deps.window, opts);

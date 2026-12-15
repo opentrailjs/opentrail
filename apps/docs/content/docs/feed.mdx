@@ -21,7 +21,7 @@ export const GET = (request: Request) => audit.handler(request);
 | `GET {basePath}/export`     | The events as a CSV or NDJSON file. See [Export](/docs/retention#export) |
 | `GET {basePath}/actions`    | `{ actions }`: every action from `defineActions`, for a filter list |
 
-`/feed` takes `targetType` with `targetId`, `actorId`, `actorType`, `action` (repeat for several), `organizationId`, `traceId`, `outcome` (`success` or `failure`), `search` (up to 100 characters, see [Search](/docs/explorer#search)), `from`, `to`, `limit` (up to 100) and `cursor`. `/export` takes the same filters. `basePath` defaults to `/api/audit`. Set it in `opentrail()` to mount the feed somewhere else.
+`/feed` takes `targetType` with `targetId`, `actorId`, `actorType`, `action` (repeat for several), `organizationId`, `traceId`, `outcome` (`success` or `failure`), `search` (up to 100 characters, see [Search](/docs/explorer#search)), `from`, `to`, `limit` (1 to 100) and `cursor`. `action` can be repeated up to 50 times. `from` and `to` must be ISO 8601: a date such as `2026-12-01`, or a date and time with `Z` or an offset, such as `2026-12-01T09:00:00Z`. `/export` takes the same filters. `basePath` defaults to `/api/audit`. Set it in `opentrail()` to mount the feed somewhere else.
 
 ## Who can read what
 
@@ -47,7 +47,11 @@ opentrail({
 | `{ organizationId, actorId }`               | Both: that person's own events in that organization                       |
 | `organizationId` or `actorId` empty         | 403. A missing id never means "everyone"                                  |
 | `true` or `{}`                              | Every event can be read. Only for an admin screen behind its own check    |
+| anything else, such as a session object     | 403                                                                       |
+| an object with other keys                   | 500, and a warning is logged, so a typo never widens a read               |
 | throws                                      | 500, with no details in the response                                      |
+
+`authorize` runs before anything else, so a refused caller gets 403 even when its query is bad, and only an allowed caller learns why a query is bad. Numeric ids are read as text.
 
 Asking for one event by id outside those limits returns 404, the same as an id that doesn't exist. The limits also apply to every route that [plugins](/docs/plugins) add.
 

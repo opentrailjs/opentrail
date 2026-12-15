@@ -5,6 +5,7 @@ import {
   index as mysqlIndex,
   json as mysqlJson,
   mysqlTable,
+  text as mysqlText,
   varchar,
 } from "drizzle-orm/mysql-core";
 import {
@@ -41,7 +42,10 @@ export function fieldColumn(provider: DrizzleProvider, name: string, def: FieldD
   } else if (provider === "mysql") {
     c =
       def.type === "string"
-        ? varchar(col, { length: 255 })
+        ? // MySQL can only index a short string; others may be long, such as a hold's reason.
+          primaryKey || def.index
+          ? varchar(col, { length: 255 })
+          : mysqlText(col)
         : def.type === "number"
           ? double(col)
           : def.type === "boolean"

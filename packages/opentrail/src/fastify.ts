@@ -22,8 +22,9 @@ export function opentrailFastify(audit: ContextRunner, options: OpentrailFastify
       const run = async () => {
         const actor = (await options.getActor?.(request)) ?? undefined;
         const organizationId = (await options.getOrganizationId?.(request)) ?? undefined;
-        audit.withContext({ ...nodeRequestContext(request), actor, organizationId, source: options.source }, () =>
-          next(),
+        audit.withContext(
+          { ...nodeRequestContext(request, options), actor, organizationId, source: options.source },
+          () => next(),
         );
       };
       run().catch((error: unknown) => next(error instanceof Error ? error : new Error(String(error))));

@@ -77,7 +77,7 @@ await channel.assertQueue("invoice-jobs", {
 rabbitSource(audit, handler, { channel, requeue: (msg) => !msg.fields.redelivered });
 ```
 
-Without `channel`, acking is up to you and the handler's errors are passed on. `onCancel` is called when the broker cancels the consumer, which amqplib reports as a `null` message.
+Without `channel`, acking is up to you. Either way a handler that throws is logged, never left as an unhandled rejection. `onCancel` is called when the broker cancels the consumer, which amqplib reports as a `null` message.
 
 amqplib is tested against a real RabbitMQ 4 broker in CI.
 

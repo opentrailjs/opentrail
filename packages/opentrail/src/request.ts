@@ -1,9 +1,23 @@
+import { OpentrailError } from "./errors";
 import { generateTraceId, parseTraceparent } from "./propagation";
 import type { RequestContext } from "./types";
 
-function firstForwarded(value: string | null): string | undefined {
-  const first = value?.split(",")[0]?.trim();
-  return first ? first : undefined;
+/**
+ * Where to read the client IP. Forwarded headers can be set by anyone, so
+ * only the entries your own proxies add can be trusted.
+ * - `{ header, hops }`: the entry `hops` from the right of a comma-separated
+ *   header. The default, `x-forwarded-for` and 1, is the address the proxy in
+ *   front of the app saw; use 2 behind two proxies you run, or
+ *   `{ header: "cf-connecting-ip" }` behind Cloudflare.
+ * - A function that reads it from the headers.
+ *
+ * Without `header`, `x-real-ip` is read when there is no `x-forwarded-for`.
+ */
+export type ClientIp = { header?: string; hops?: number } | ((headers: Headers) => string | null | undefined);
+
+/** Options for `requestContext` and `headersContext`. */
+export interface RequestContextOptions {
+  clientIp?: ClientIp | undefined;
 }
 
 type FromHeaders = Pick<RequestContext, "ip" | "userAgent" | "requestId" | "traceId">;
@@ -12,49 +26,84 @@ type FromHeaders = Pick<RequestContext, "ip" | "userAgent" | "requestId" | "trac
  * Reads IP, user agent, request id and trace id from a standard `Request`.
  * The trace id comes from a W3C `traceparent` header when there is one, so
  * events line up with OpenTelemetry traces; otherwise a new one is made.
- * Forwarded headers can be set by anyone unless a trusted proxy overwrites
- * them, so only rely on the IP behind a proxy you control.
  */
-export function requestContext(request: Request): FromHeaders {
-  return headersContext(request.headers);
+export function requestContext(request: Request, opts?: RequestContextOptions): FromHeaders {
+  return headersContext(request.headers, opts);
 }
 
 /** Like `requestContext`, for code that only has the headers, such as a Better Auth hook. */
-export function headersContext(h: Headers): FromHeaders {
-  const ip = h.get("cf-connecting-ip") ?? h.get("x-real-ip") ?? firstForwarded(h.get("x-forwarded-for")) ?? undefined;
+export function headersContext(h: Headers, opts?: RequestContextOptions): FromHeaders {
+  // Up to 128 printable ASCII characters; anything else gets a new id.
+  const id = h.get("x-request-id");
   const out: FromHeaders = {
-    requestId: h.get("x-request-id") ?? crypto.randomUUID(),
+    requestId: id && /^[\x21-\x7e]{1,128}$/.test(id) ? id : crypto.randomUUID(),
     traceId: parseTraceparent(h.get("traceparent")) ?? generateTraceId(),
   };
+  const ip = readClientIp(h, opts?.clientIp);
   if (ip) out.ip = ip;
   const ua = h.get("user-agent");
-  if (ua) out.userAgent = ua;
+  if (ua) out.userAgent = ua.slice(0, 512);
   return out;
 }
 
+/** The client IP in the headers, read as `clientIp` says. */
+export function readClientIp(h: Headers, how: ClientIp | undefined): string | undefined {
+  if (typeof how === "function") return cleanIp(how(h));
+  const hops = how?.hops ?? 1;
+  if (!Number.isInteger(hops) || hops < 1) throw new OpentrailError("CONFIG", "clientIp.hops must be 1 or more.");
+  const value = h.get(how?.header ?? "x-forwarded-for");
+  if (value === null) return how?.header === undefined ? cleanIp(h.get("x-real-ip")) : undefined;
+  const list = value.split(",");
+  return cleanIp(list[list.length - hops]);
+}
+
+function isV4(ip: string): boolean {
+  return (
+    /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
+      .exec(ip)
+      ?.slice(1)
+      .every((o) => Number(o) <= 255) ?? false
+  );
+}
+
+/** The 8 groups of an IPv6 address; an IPv4 tail counts as two. */
 function expandIPv6(ip: string): number[] | undefined {
-  const [head = "", tail] = ip.split("::");
-  if (ip.split("::").length > 2) return undefined;
-  const parse = (part: string) => (part ? part.split(":") : []);
-  const a = parse(head);
-  const b = tail === undefined ? [] : parse(tail);
+  const parts = ip.split("::");
+  if (parts.length > 2) return undefined;
+  const a = parts[0] ? parts[0].split(":") : [];
+  const b = parts[1] ? parts[1].split(":") : [];
+  const last = parts.length === 2 ? b : a;
+  if (last.at(-1)?.includes(".")) {
+    if (!isV4(last.at(-1) as string)) return undefined;
+    last.splice(-1, 1, "0", "0");
+  }
   const missing = 8 - a.length - b.length;
-  if (missing < 0 || (tail === undefined && missing !== 0)) return undefined;
+  if (parts.length === 2 ? missing < 1 : missing !== 0) return undefined;
   const groups = [...a, ...Array<string>(missing).fill("0"), ...b];
-  const nums = groups.map((g) => Number.parseInt(g, 16));
-  return nums.every((n) => Number.isInteger(n) && n >= 0 && n <= 0xffff) ? nums : undefined;
+  return groups.every((g) => /^[0-9a-f]{1,4}$/i.test(g)) ? groups.map((g) => Number.parseInt(g, 16)) : undefined;
+}
+
+/** The IPv4 or IPv6 address in `value`, without brackets, port or zone, or `undefined`. */
+export function cleanIp(value: string | null | undefined): string | undefined {
+  let ip = value?.trim() ?? "";
+  const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(ip);
+  if (bracketed) ip = bracketed[1] as string;
+  else if (/^[\d.]+:\d+$/.test(ip)) ip = ip.slice(0, ip.indexOf(":"));
+  ip = ip.split("%")[0] as string;
+  return isV4(ip) || expandIPv6(ip) ? ip : undefined;
 }
 
 /**
  * Drops the last part of an IP address: the last octet of IPv4
- * (`203.0.113.7` becomes `203.0.113.0`) and all but the first 48 bits of IPv6.
+ * (`203.0.113.7` becomes `203.0.113.0`) and all but the first 48 bits of
+ * IPv6. Gives `undefined` for a value that is not an IP address.
  */
-export function truncateIp(ip: string): string {
-  const v4 = ip.match(/^(?:(.*:))?(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (v4) return `${v4[1] ?? ""}${v4[2]}.${v4[3]}.${v4[4]}.0`;
-  const groups = expandIPv6(ip.split("%")[0] ?? ip);
-  if (!groups) return ip;
-  return `${groups
+export function truncateIp(value: string): string | undefined {
+  const ip = cleanIp(value);
+  if (!ip) return undefined;
+  const v4 = /^(.*?)(\d+\.\d+\.\d+)\.\d+$/.exec(ip);
+  if (v4) return `${v4[1]}${v4[2]}.0`;
+  return `${(expandIPv6(ip) as number[])
     .slice(0, 3)
     .map((g) => g.toString(16))
     .join(":")}::`;

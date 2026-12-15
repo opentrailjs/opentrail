@@ -23,12 +23,22 @@ await audit.log({
   target: { type: "invoice", id: invoice.id },
   changes: { amount: { before: 100, after: 120 } },
 });
+
+const { events, nextCursor } = await audit.query({ target: { type: "invoice", id: invoice.id } });
 ```
+
+Create the table for your schema with the CLI, then migrate as usual:
+
+```sh
+npx opentrail generate --adapter drizzle --provider pg   # or --adapter prisma, or --adapter kysely for SQL
+```
+
+For a first try without a database, use `memoryAdapter()` from `opentrail`.
 
 | Import                  | What it gives you                                                                                                                                    |
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `opentrail`             | `opentrail()`, `log`, `query`, redaction, context, plugins, checkpoints, retention, export, per-person erasure, delivery health and the feed handler |
-| `opentrail/drizzle`     | `drizzleAdapter` and `withAudit` for Postgres, MySQL and SQLite                                                                                      |
+| `opentrail/drizzle`     | `drizzleAdapter`, `withAudit` and the audit table schemas for Postgres, MySQL and SQLite                                                             |
 | `opentrail/prisma`      | `prismaAdapter` and `opentrailExtension` for Prisma 7                                                                                                |
 | `opentrail/kysely`      | `kyselyAdapter` for Postgres, MySQL, SQLite and SQL Server                                                                                           |
 | `opentrail/better-auth` | `opentrailAudit`, `betterAuthContext` and `ownActivity`                                                                                              |
@@ -47,13 +57,13 @@ await audit.log({
 | `opentrail/s3`          | `s3Sink` and `archiveCheckpoints` for S3, R2 and MinIO                                                                                               |
 | `opentrail/metrics`     | `deliveryMetrics` for OpenTelemetry                                                                                                                  |
 | `opentrail/agent`       | `opentrailMcp`, `opentrailTools` and `auditTool` for AI agent tool calls                                                                             |
-| `opentrail/react`       | `ActivityFeed`, `useActivity` and the client                                                                                                         |
+| `opentrail/react`       | `createOpentrailClient`, `ActivityFeed` and `useActivity`                                                                                            |
 | `opentrail/explorer`    | `LogExplorer` and `useLogExplorer`                                                                                                                   |
 | `opentrail/test-utils`  | The shared test suite every adapter passes                                                                                                           |
 
 `drizzle-orm`, `@prisma/client`, `kysely`, `better-auth`, `react`, `fastify` and the other framework libraries are optional peer dependencies: install the ones you use. The Kafka and RabbitMQ helpers work with the client you already have. The `opentrail` CLI writes the audit table (`npx opentrail generate`), runs Kysely migrations, and checks, prunes and exports the log, and `opentrail health` reports each sink's lag.
 
-See [the repository](https://github.com/opentrailjs/opentrail) for the full guide.
+Read the docs at [opentrailjs.github.io/opentrail](https://opentrailjs.github.io/opentrail/docs). The code is on [GitHub](https://github.com/opentrailjs/opentrail).
 
 ## License
 

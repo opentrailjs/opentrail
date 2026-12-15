@@ -277,6 +277,67 @@ describe("errors", () => {
     }
   });
 
+  it('throws for an invalid event even with onError: "warn"', async () => {
+    const logger = quietLogger();
+    const audit = opentrail({ database: memoryAdapter(), logger });
+    await expect(audit.log({ action: "Not An Action" })).rejects.toMatchObject({ code: "VALIDATION" });
+    await expect(audit.logMany([{ action: "a.b", actor: { type: "user", id: "" } }])).rejects.toMatchObject({
+      code: "VALIDATION",
+    });
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("refuses ids and names longer than their 255-character columns", async () => {
+    const audit = opentrail({ database: memoryAdapter() });
+    const long = "x".repeat(256);
+    for (const input of [
+      { action: `a.${"b".repeat(254)}` },
+      { action: "a.b", actor: { type: "user" as const, id: long } },
+      { action: "a.b", actor: { type: "user" as const, id: "u1", onBehalfOf: long } },
+      { action: "a.b", target: { type: long, id: "1" } },
+      { action: "a.b", target: { type: "invoice", id: long } },
+      { action: "a.b", organizationId: long },
+    ]) {
+      await expect(audit.log(input), JSON.stringify(input).slice(0, 60)).rejects.toThrow(/at most 255/);
+    }
+    await expect(audit.log({ action: "a.b", organizationId: "x".repeat(255) })).resolves.not.toBeNull();
+  });
+
+  it("stores numeric ids as text", async () => {
+    const audit = opentrail({ database: memoryAdapter() });
+    const event = await audit.withContext({ organizationId: 7 as never }, () =>
+      audit.log({
+        action: "invoice.updated",
+        actor: { type: "user", id: 12 as never, onBehalfOf: 13n as never },
+        target: { type: "invoice", id: 99 as never },
+      }),
+    );
+    expect(event).toMatchObject({ actor: { id: "12", onBehalfOf: "13" }, target: { id: "99" }, organizationId: "7" });
+  });
+
+  it("redacts plugin fields of type json, and knows no field named like an Object method", async () => {
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [{ id: "extra", schema: { request: { type: "json" }, note: { type: "string" } } }],
+    });
+    const event = await audit.log({
+      action: "a.b",
+      fields: { request: { headers: { authorization: "Bearer x" }, path: "/" }, note: "password" },
+    });
+    expect(event?.fields).toEqual({ request: { headers: { authorization: REDACTED }, path: "/" }, note: "password" });
+    await expect(audit.log({ action: "a.b", fields: { constructor: "x" } })).rejects.toThrow(
+      /Unknown field "constructor"/,
+    );
+  });
+
+  it("refuses a before hook that moves occurredAt away from the time in the id", async () => {
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [{ id: "backdate", hooks: { before: (e) => ({ ...e, occurredAt: new Date(0) }) } }],
+    });
+    await expect(audit.log({ action: "a.b" })).rejects.toThrow(/Plugin "backdate" changed occurredAt/);
+  });
+
   it("rejects undeclared actions with strictActions", async () => {
     const audit = opentrail({ database: memoryAdapter(), actions, strictActions: true, onError: "throw" });
     // biome-ignore lint/suspicious/noExplicitAny: testing the runtime check
