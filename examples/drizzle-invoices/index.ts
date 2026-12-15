@@ -69,6 +69,8 @@ async function check(provider: DrizzleProvider) {
     const audit = opentrail({ database: drizzleAdapter(raw, { provider }), actions });
     const db = withAudit(raw as AnyDb, audit, {
       tables: { invoices: { ignore: ["updatedAt"], name: (row) => String(row.number) } },
+      // The app's schema: its foreign keys say which rows a delete removes in other tables.
+      schema: { invoices },
     });
 
     // A request handler: who did it comes from the request context.

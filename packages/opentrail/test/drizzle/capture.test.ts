@@ -4,7 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { drizzleAdapter, withAudit } from "../../src/drizzle/index";
 import { auditTable } from "../../src/drizzle/schema";
 import { type AuditEvent, defineActions, opentrail } from "../../src/index";
-import { accountsWithoutUnique, appSchema } from "./setup/app-schema";
+import { accountsWithoutUnique, appSchema, cascadeSchema } from "./setup/app-schema";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
 
 // biome-ignore lint/suspicious/noExplicitAny: the tests run the same code against every Drizzle dialect.
@@ -492,6 +492,123 @@ for (const target of testDatabases) {
         await db.batch([db.insert(schema.notes).values({ body: "fine" })]);
       });
     }
+
+    describe("foreign keys", () => {
+      const c = cascadeSchema(provider);
+      const captured = { teams: true, members: true, tasks: true, badges: true, labels: true } as const;
+      let cdb: Any;
+      const list = (events: AuditEvent[]) => events.map((e) => `${e.action} ${e.target?.id ?? ""}`.trim());
+      const deletedWithTeam = [
+        "badge.updated b1",
+        "label.deleted l1",
+        "member.deleted m1",
+        "task.deleted k1",
+        "team.deleted t1",
+      ];
+
+      beforeAll(async () => {
+        await tdb.createTables(c);
+        // SQLite only follows foreign keys when asked.
+        if (provider === "sqlite") await tdb.exec("PRAGMA foreign_keys = ON");
+      });
+      afterAll(async () => {
+        if (provider === "sqlite") await tdb.exec("PRAGMA foreign_keys = OFF");
+      });
+      beforeEach(async () => {
+        await tdb.truncate(Object.values(c));
+        cdb = withAudit(raw, audit, { tables: captured, schema: c });
+        await raw.insert(c.teams).values([
+          { id: "t1", code: "red", name: "Red" },
+          { id: "t2", code: "blue", name: "Blue" },
+        ]);
+        await raw.insert(c.members).values([
+          { id: "m1", teamId: "t1", name: "Abebe" },
+          { id: "m2", teamId: "t2", name: "Sara" },
+        ]);
+        await raw.insert(c.projects).values({ id: "p1", teamId: "t1" });
+        await raw.insert(c.tasks).values({ id: "k1", projectId: "p1", title: "Plan" });
+        await raw.insert(c.badges).values([
+          { id: "b1", memberId: "m1", label: "Lead" },
+          { id: "b2", memberId: "m2", label: "New" },
+        ]);
+        await raw.insert(c.labels).values({ id: "l1", teamCode: "red" });
+      });
+
+      it("records the rows a delete removes or changes through foreign keys", async () => {
+        await cdb.delete(c.teams).where(eq(c.teams.id, "t1"));
+        const events = await all();
+        expect(events[0]?.action).toBe("team.deleted");
+        // Members and labels by ON DELETE CASCADE, tasks through projects, which isn't captured,
+        // and badges by ON DELETE SET NULL. The other team's rows are left alone.
+        expect(list(events).sort()).toEqual(deletedWithTeam);
+        const by = (id: string) => events.find((e) => e.target?.id === id);
+        expect(by("m1")?.changes?.name).toEqual({ before: "Abebe", after: null });
+        expect(by("m1")?.metadata).toEqual({ cascadeFrom: "teams" });
+        expect(by("k1")?.metadata).toEqual({ cascadeFrom: "teams" });
+        expect(by("b1")?.changes).toEqual({ memberId: { before: "m1", after: null } });
+      });
+
+      it("records them when the delete is in a table it doesn't capture", async () => {
+        await cdb.delete(c.projects).where(eq(c.projects.id, "p1"));
+        const events = await all();
+        expect(list(events)).toEqual(["task.deleted k1"]);
+        expect(events[0]?.metadata).toEqual({ cascadeFrom: "projects" });
+      });
+
+      it("records rows an update changes through ON UPDATE CASCADE", async () => {
+        await cdb.update(c.teams).set({ code: "crimson" }).where(eq(c.teams.id, "t1"));
+        const events = await all();
+        expect(list(events)).toEqual(["team.updated t1", "label.updated l1"]);
+        expect(events[1]?.changes).toEqual({ teamCode: { before: "red", after: "crimson" } });
+        expect(events[1]?.metadata).toEqual({ cascadeFrom: "teams" });
+      });
+
+      it("records them in the transaction, and rolls them back with it", async ({ skip }) => {
+        if (tdb.syncTransactions) skip();
+        await expect(
+          cdb.transaction(async (tx: Any) => {
+            await tx.delete(c.teams).where(eq(c.teams.id, "t1"));
+            throw new Error("undo");
+          }),
+        ).rejects.toThrow("undo");
+        expect(await all()).toEqual([]);
+        expect(await raw.select().from(c.members)).toHaveLength(2);
+        await cdb.transaction(async (tx: Any) => {
+          await tx.delete(c.teams).where(eq(c.teams.id, "t1"));
+        });
+        expect(list(await all()).sort()).toEqual(deletedWithTeam);
+      });
+
+      it("records a summary for cascaded rows above maxRows", async () => {
+        await raw.insert(c.members).values([
+          { id: "m3", teamId: "t1", name: "Dawit" },
+          { id: "m4", teamId: "t1", name: "Hana" },
+        ]);
+        cdb = withAudit(raw, audit, { tables: captured, schema: c, maxRows: 2 });
+        await cdb.delete(c.teams).where(eq(c.teams.id, "t1"));
+        const events = await all();
+        const members = events.filter((e) => e.action === "member.deleted");
+        expect(members).toHaveLength(1);
+        expect(members[0]?.metadata).toMatchObject({ summary: true, table: "members", rows: 3, cascadeFrom: "teams" });
+        // Badges hang off the members that were summed up, so they are summed up too.
+        const badges = events.filter((e) => e.action === "badge.updated");
+        expect(badges).toHaveLength(1);
+        expect(badges[0]?.metadata).toMatchObject({ summary: true, table: "badges", cascadeFrom: "teams" });
+        expect(
+          list(events)
+            .filter((e) => !e.startsWith("member") && !e.startsWith("badge"))
+            .sort(),
+        ).toEqual(["label.deleted l1", "task.deleted k1", "team.deleted t1"]);
+      });
+
+      it("warns once when it can't see the other tables", async () => {
+        cdb = withAudit(raw, audit, { tables: captured });
+        await cdb.delete(c.teams).where(eq(c.teams.id, "t1"));
+        await cdb.delete(c.teams).where(eq(c.teams.id, "t2"));
+        expect(warn.mock.calls.filter(([m]) => String(m).includes("schema"))).toHaveLength(1);
+        expect(list(await all()).sort()).toEqual(["team.deleted t1", "team.deleted t2"]);
+      });
+    });
   });
 }
 

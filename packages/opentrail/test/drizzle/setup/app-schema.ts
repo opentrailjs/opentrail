@@ -139,3 +139,136 @@ export function accountsWithoutUnique(provider: DrizzleProvider) {
     name: lite.text("name"),
   });
 }
+
+/**
+ * Tables tied by foreign keys, for the cascade tests: deleting a team removes
+ * its members and projects, a project's tasks go with it, a member's badges
+ * lose their member, and a team's labels follow its code. Children come first,
+ * so they are dropped and emptied before their parents.
+ */
+export function cascadeSchema(provider: DrizzleProvider) {
+  if (provider === "pg") {
+    const teams = pg.pgTable("teams", {
+      id: pg.text("id").primaryKey(),
+      code: pg.text("code").notNull().unique(),
+      name: pg.text("name").notNull(),
+    });
+    const members = pg.pgTable("members", {
+      id: pg.text("id").primaryKey(),
+      teamId: pg
+        .text("team_id")
+        .notNull()
+        .references(() => teams.id, { onDelete: "cascade" }),
+      name: pg.text("name").notNull(),
+    });
+    const projects = pg.pgTable("projects", {
+      id: pg.text("id").primaryKey(),
+      teamId: pg
+        .text("team_id")
+        .notNull()
+        .references(() => teams.id, { onDelete: "cascade" }),
+    });
+    const tasks = pg.pgTable("tasks", {
+      id: pg.text("id").primaryKey(),
+      projectId: pg
+        .text("project_id")
+        .notNull()
+        .references(() => projects.id, { onDelete: "cascade" }),
+      title: pg.text("title").notNull(),
+    });
+    const badges = pg.pgTable("badges", {
+      id: pg.text("id").primaryKey(),
+      memberId: pg.text("member_id").references(() => members.id, { onDelete: "set null" }),
+      label: pg.text("label").notNull(),
+    });
+    const labels = pg.pgTable("labels", {
+      id: pg.text("id").primaryKey(),
+      teamCode: pg
+        .text("team_code")
+        .notNull()
+        .references(() => teams.code, { onDelete: "cascade", onUpdate: "cascade" }),
+    });
+    return { badges, tasks, labels, members, projects, teams };
+  }
+  if (provider === "mysql") {
+    const id = (name: string) => my.varchar(name, { length: 64 });
+    const teams = my.mysqlTable("teams", {
+      id: id("id").primaryKey(),
+      code: id("code").notNull().unique(),
+      name: id("name").notNull(),
+    });
+    const members = my.mysqlTable("members", {
+      id: id("id").primaryKey(),
+      teamId: id("team_id")
+        .notNull()
+        .references(() => teams.id, { onDelete: "cascade" }),
+      name: id("name").notNull(),
+    });
+    const projects = my.mysqlTable("projects", {
+      id: id("id").primaryKey(),
+      teamId: id("team_id")
+        .notNull()
+        .references(() => teams.id, { onDelete: "cascade" }),
+    });
+    const tasks = my.mysqlTable("tasks", {
+      id: id("id").primaryKey(),
+      projectId: id("project_id")
+        .notNull()
+        .references(() => projects.id, { onDelete: "cascade" }),
+      title: id("title").notNull(),
+    });
+    const badges = my.mysqlTable("badges", {
+      id: id("id").primaryKey(),
+      memberId: id("member_id").references(() => members.id, { onDelete: "set null" }),
+      label: id("label").notNull(),
+    });
+    const labels = my.mysqlTable("labels", {
+      id: id("id").primaryKey(),
+      teamCode: id("team_code")
+        .notNull()
+        .references(() => teams.code, { onDelete: "cascade", onUpdate: "cascade" }),
+    });
+    return { badges, tasks, labels, members, projects, teams };
+  }
+  const teams = lite.sqliteTable("teams", {
+    id: lite.text("id").primaryKey(),
+    code: lite.text("code").notNull().unique(),
+    name: lite.text("name").notNull(),
+  });
+  const members = lite.sqliteTable("members", {
+    id: lite.text("id").primaryKey(),
+    teamId: lite
+      .text("team_id")
+      .notNull()
+      .references(() => teams.id, { onDelete: "cascade" }),
+    name: lite.text("name").notNull(),
+  });
+  const projects = lite.sqliteTable("projects", {
+    id: lite.text("id").primaryKey(),
+    teamId: lite
+      .text("team_id")
+      .notNull()
+      .references(() => teams.id, { onDelete: "cascade" }),
+  });
+  const tasks = lite.sqliteTable("tasks", {
+    id: lite.text("id").primaryKey(),
+    projectId: lite
+      .text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    title: lite.text("title").notNull(),
+  });
+  const badges = lite.sqliteTable("badges", {
+    id: lite.text("id").primaryKey(),
+    memberId: lite.text("member_id").references(() => members.id, { onDelete: "set null" }),
+    label: lite.text("label").notNull(),
+  });
+  const labels = lite.sqliteTable("labels", {
+    id: lite.text("id").primaryKey(),
+    teamCode: lite
+      .text("team_code")
+      .notNull()
+      .references(() => teams.code, { onDelete: "cascade", onUpdate: "cascade" }),
+  });
+  return { badges, tasks, labels, members, projects, teams };
+}

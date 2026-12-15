@@ -1,6 +1,7 @@
 import {
   and,
   type Column,
+  count,
   entityKind,
   eq,
   getTableColumns,
@@ -11,7 +12,7 @@ import {
   Param,
   Placeholder,
   SQL,
-  type Table,
+  Table,
 } from "drizzle-orm";
 import { getTableConfig as mysqlTableConfig } from "drizzle-orm/mysql-core";
 import { getTableConfig as pgTableConfig } from "drizzle-orm/pg-core";
@@ -44,6 +45,29 @@ export interface WithAuditOptions {
    * one summary event with the filter and row count. Default 100.
    */
   maxRows?: number;
+  /**
+   * Your Drizzle schema, the object you pass to `drizzle(client, { schema })`.
+   * Opentrail reads its foreign keys, so rows that `ON DELETE CASCADE`,
+   * `SET NULL`, `SET DEFAULT` or `ON UPDATE CASCADE` change in captured
+   * tables are recorded too, also when the statement is on a table that
+   * isn't captured. Taken from the db when it was made with `{ schema }`.
+   */
+  schema?: Record<string, unknown>;
+}
+
+/** What a foreign key does to its rows when the row it points at is deleted, or its key changes. */
+type KeyAction = "cascade" | "set null" | "set default" | "none";
+
+/** A foreign key that deletes or changes its rows when a row it points at goes or changes key. */
+interface Reference {
+  table: Table;
+  name: string;
+  /** The foreign key's columns, with their key in the table object. */
+  columns: { key: string; column: Column }[];
+  /** The columns it points at, in the referenced table. */
+  referenced: { key: string; column: Column }[];
+  onDelete: KeyAction;
+  onUpdate: KeyAction;
 }
 
 interface TableInfo {
@@ -60,6 +84,8 @@ interface TableInfo {
   redact: ((changes: Changes) => Promise<Changes>) | undefined;
   /** A single auto-increment primary key (MySQL) or integer primary key (SQLite). */
   autoId: boolean;
+  /** False for a table that is followed only for what its foreign keys change in captured tables. */
+  captured: boolean;
 }
 
 interface Scope {
@@ -74,6 +100,11 @@ interface Shared {
   maxRows: number;
   tables: Map<string, TableInfo | null>;
   options: WithAuditOptions;
+  /** Foreign keys that change rows, by the table they point at. Undefined without a schema. */
+  references: Map<string, Reference[]> | undefined;
+  /** Whether a write to a table can change rows in captured tables through foreign keys, by kind and name. */
+  reaches: Map<string, boolean>;
+  warnedNoSchema: boolean;
 }
 
 const CAPTURED = Symbol.for("opentrail.captured");
@@ -164,9 +195,135 @@ function describeTable(shared: Shared, table: Table): TableInfo | null {
     unique,
     autoId,
     redact: tableNameRedactor(shared.audit.options.redact, name, target),
+    captured: true,
   };
   shared.tables.set(name, info);
   return info;
+}
+
+// ---------- foreign keys ----------
+
+const MAX_DEPTH = 32;
+const NOT_COUNTED = "may have changed through a foreign key; not counted";
+
+function keysByName(table: Table): Map<string, { key: string; column: Column }> {
+  const map = new Map<string, { key: string; column: Column }>();
+  for (const [key, column] of Object.entries(getTableColumns(table) as Record<string, Column>)) {
+    map.set(column.name, { key, column });
+  }
+  return map;
+}
+
+function keyAction(value: unknown): KeyAction {
+  return value === "cascade" || value === "set null" || value === "set default" ? value : "none";
+}
+
+/** The foreign keys in the schema that delete or change rows, by the table they point at. */
+function readReferences(
+  provider: DrizzleProvider,
+  schema: Record<string, unknown> | undefined,
+): Map<string, Reference[]> | undefined {
+  const tables = new Set(Object.values(schema ?? {}).filter((v): v is Table => is(v, Table)));
+  if (tables.size === 0) return undefined;
+  const out = new Map<string, Reference[]>();
+  for (const table of tables) {
+    const own = keysByName(table);
+    for (const fk of (tableConfig(provider, table) as AnyDrizzle).foreignKeys ?? []) {
+      const onDelete = keyAction(fk.onDelete);
+      const onUpdate = keyAction(fk.onUpdate);
+      if (onDelete === "none" && onUpdate === "none") continue;
+      const ref = fk.reference();
+      const theirs = keysByName(ref.foreignTable);
+      const columns = (ref.columns as Column[]).map((c) => own.get(c.name));
+      const referenced = (ref.foreignColumns as Column[]).map((c) => theirs.get(c.name));
+      if (columns.some((c) => !c) || referenced.some((c) => !c)) continue;
+      const parent = getTableName(ref.foreignTable);
+      const list = out.get(parent) ?? [];
+      list.push({
+        table,
+        name: getTableName(table),
+        columns: columns as Reference["columns"],
+        referenced: referenced as Reference["referenced"],
+        onDelete,
+        onUpdate,
+      });
+      out.set(parent, list);
+    }
+  }
+  return out;
+}
+
+function walk(shared: Shared, name: string, kind: "update" | "delete", seen: Set<string>): boolean {
+  if (seen.has(name)) return false;
+  seen.add(name);
+  for (const ref of shared.references?.get(name) ?? []) {
+    const action = kind === "delete" ? ref.onDelete : ref.onUpdate;
+    if (action === "none") continue;
+    if (describeTable(shared, ref.table)) return true;
+    if (kind === "delete" && action === "cascade" && walk(shared, ref.name, "delete", seen)) return true;
+  }
+  return false;
+}
+
+/** Whether deleting rows of a table, or changing the columns its foreign keys point at, can change captured rows. */
+function reaches(shared: Shared, name: string, kind: "update" | "delete"): boolean {
+  const memo = `${kind}:${name}`;
+  let found = shared.reaches.get(memo);
+  if (found === undefined) {
+    found = walk(shared, name, kind, new Set());
+    shared.reaches.set(memo, found);
+  }
+  return found;
+}
+
+/** The foreign keys a statement sets off: all of them on a delete, those on the columns it sets on an update. */
+function followed(shared: Shared, name: string, kind: "update" | "delete", set?: Row): Reference[] {
+  const refs = shared.references?.get(name) ?? [];
+  if (kind === "delete") {
+    return refs.filter(
+      (r) =>
+        r.onDelete !== "none" &&
+        (describeTable(shared, r.table) !== null || (r.onDelete === "cascade" && reaches(shared, r.name, "delete"))),
+    );
+  }
+  const keys = new Set(Object.keys(set ?? {}));
+  return refs.filter(
+    (r) =>
+      r.onUpdate !== "none" && r.referenced.some((p) => keys.has(p.key)) && describeTable(shared, r.table) !== null,
+  );
+}
+
+/** A table that isn't captured, followed only for what its foreign keys change in captured tables. */
+function otherTable(table: Table): TableInfo {
+  return {
+    table,
+    name: getTableName(table),
+    target: "",
+    ignore: new Set(),
+    label: undefined,
+    pk: [],
+    unique: [],
+    redact: undefined,
+    autoId: false,
+    captured: false,
+  };
+}
+
+/** How Opentrail follows a write to this table: captured, followed for its foreign keys, or left alone. */
+function infoFor(shared: Shared, table: Table, kind: "insert" | "update" | "delete"): TableInfo | null {
+  const info = describeTable(shared, table);
+  if (info || kind === "insert") return info;
+  return reaches(shared, getTableName(table), kind) ? otherTable(table) : null;
+}
+
+function warnWithoutSchema(shared: Shared, info: TableInfo): void {
+  if (shared.references || shared.warnedNoSchema || !info.captured) return;
+  shared.warnedNoSchema = true;
+  (shared.audit.options.logger ?? console).warn(
+    "[opentrail] withAudit has no schema, so it can't record the rows that foreign keys delete or change in " +
+      "other tables (ON DELETE CASCADE, SET NULL, ON UPDATE CASCADE). Pass `schema` to withAudit, or make " +
+      "the db with drizzle(client, { schema }).",
+  );
 }
 
 // ---------- values and diffs ----------
@@ -226,25 +383,29 @@ function pkString(values: unknown[]): string {
 
 // ---------- reading rows ----------
 
-function pkFilter(info: TableInfo, keys: unknown[][]): SQL | undefined {
-  const [first] = info.pk;
-  if (info.pk.length === 1 && first) {
+function keyFilter(columns: { column: Column }[], keys: unknown[][]): SQL | undefined {
+  const [first] = columns;
+  if (columns.length === 1 && first) {
     return inArray(
       first.column,
       keys.map((k) => k[0]),
     );
   }
-  return or(...keys.map((k) => and(...info.pk.map((p, i) => eq(p.column, k[i])))));
+  return or(...keys.map((k) => and(...columns.map((c, i) => eq(c.column, k[i])))));
+}
+
+function pkFilter(info: TableInfo, keys: unknown[][]): SQL | undefined {
+  return keyFilter(info.pk, keys);
 }
 
 async function selectRows(
   shared: Shared,
   scope: Scope,
-  info: TableInfo,
+  table: Table,
   where: SQL | undefined,
   opts: { limit?: number; orderBy?: unknown[]; lock?: boolean } = {},
 ): Promise<Row[]> {
-  let q = scope.raw.select().from(info.table);
+  let q = scope.raw.select().from(table);
   if (where) q = q.where(where);
   if (opts.orderBy && opts.orderBy.length > 0) q = q.orderBy(...opts.orderBy);
   if (opts.limit !== undefined) q = q.limit(opts.limit);
@@ -255,7 +416,7 @@ async function selectRows(
 async function rowsByPk(shared: Shared, scope: Scope, info: TableInfo, keys: unknown[][], lock = false) {
   const map = new Map<string, Row>();
   if (keys.length === 0) return map;
-  const rows = await selectRows(shared, scope, info, pkFilter(info, keys), { lock });
+  const rows = await selectRows(shared, scope, info.table, pkFilter(info, keys), { lock });
   for (const row of rows) map.set(pkString(pkValues(info, row)), row);
   return map;
 }
@@ -273,7 +434,7 @@ async function rowsForKeys(shared: Shared, scope: Scope, info: TableInfo, keys: 
   for (const key of keys) {
     const id = pkString(key);
     if (map.has(id)) continue;
-    const row = stored.get(id) ?? (await selectRows(shared, scope, info, pkFilter(info, [key]), { limit: 1 }))[0];
+    const row = stored.get(id) ?? (await selectRows(shared, scope, info.table, pkFilter(info, [key]), { limit: 1 }))[0];
     if (row) map.set(id, row);
   }
   return map;
@@ -342,6 +503,174 @@ function filterText(builder: AnyDrizzle, where: SQL | undefined): string {
   }
 }
 
+// ---------- rows foreign keys change ----------
+
+interface Cascade {
+  /** Captured rows a foreign key will delete or change, read before the statement, by table and key. */
+  rows: Map<string, { info: TableInfo; rows: Map<string, Row> }>;
+  /** Captured tables recorded as one summary: too many rows, or rows Opentrail can't follow. */
+  summed: Map<string, { info: TableInfo; verb: Verb; rows: number | undefined; reason: string }>;
+}
+
+function sum(cascade: Cascade, info: TableInfo, verb: Verb, reason: string, rows?: number): void {
+  cascade.rows.delete(info.name);
+  const had = cascade.summed.get(info.name);
+  if (!had) {
+    cascade.summed.set(info.name, { info, verb, rows, reason });
+    return;
+  }
+  had.rows = had.rows !== undefined && rows !== undefined ? had.rows + rows : undefined;
+  if (rows === undefined) had.reason = NOT_COUNTED;
+}
+
+/** Sums up every captured table below one whose rows Opentrail doesn't follow one by one. */
+function sumBelow(shared: Shared, cascade: Cascade, name: string, seen = new Set<string>()): void {
+  if (seen.has(name)) return;
+  seen.add(name);
+  for (const ref of followed(shared, name, "delete")) {
+    const child = describeTable(shared, ref.table);
+    if (child) sum(cascade, child, ref.onDelete === "cascade" ? "deleted" : "updated", NOT_COUNTED);
+    if (ref.onDelete === "cascade") sumBelow(shared, cascade, ref.name, seen);
+  }
+}
+
+/** For a statement summed up as a whole: each captured table its foreign keys reach, as a summary. */
+function sumAll(shared: Shared, kind: "update" | "delete", refs: Reference[]): Cascade {
+  const cascade: Cascade = { rows: new Map(), summed: new Map() };
+  for (const ref of refs) {
+    const child = describeTable(shared, ref.table);
+    const deletes = kind === "delete" && ref.onDelete === "cascade";
+    if (child) sum(cascade, child, deletes ? "deleted" : "updated", NOT_COUNTED);
+    if (deletes) sumBelow(shared, cascade, ref.name);
+  }
+  return cascade;
+}
+
+function distinctKeys(rows: Row[], columns: { key: string }[]): unknown[][] {
+  const out = new Map<string, unknown[]>();
+  for (const row of rows) {
+    const key = columns.map((c) => row[c.key]);
+    if (key.some((v) => v === null || v === undefined)) continue;
+    out.set(stableString(normalize(key)), key);
+  }
+  return [...out.values()];
+}
+
+/**
+ * Reads the captured rows the statement's foreign keys will delete or change,
+ * level by level: a cascaded delete sets off the foreign keys that point at
+ * the rows it removes, through tables that aren't captured too. An update
+ * follows one level: the rows that point at the columns it changes.
+ */
+async function readCascade(
+  shared: Shared,
+  scope: Scope,
+  kind: "update" | "delete",
+  rows: Row[],
+  refs: Reference[],
+): Promise<Cascade> {
+  const cascade: Cascade = { rows: new Map(), summed: new Map() };
+  const followedRows = new Map<string, Set<string>>();
+  let level = [{ rows, refs }];
+  for (let depth = 0; level.length > 0; depth++) {
+    const next: { rows: Row[]; refs: Reference[] }[] = [];
+    for (const { rows: parents, refs: those } of level) {
+      for (const ref of those) {
+        const child = describeTable(shared, ref.table);
+        const deletes = kind === "delete" && ref.onDelete === "cascade";
+        const verb: Verb = deletes ? "deleted" : "updated";
+        if (depth >= MAX_DEPTH) {
+          if (child) sum(cascade, child, verb, NOT_COUNTED);
+          if (deletes) sumBelow(shared, cascade, ref.name);
+          continue;
+        }
+        const keys = distinctKeys(parents, ref.referenced);
+        if (keys.length === 0) continue;
+        const where = keyFilter(ref.columns, keys);
+        const found = await selectRows(shared, scope, ref.table, where, { limit: shared.maxRows + 1, lock: true });
+        if (found.length > shared.maxRows) {
+          if (child) {
+            const [counted] = await scope.raw.select({ n: count() }).from(ref.table).where(where);
+            sum(
+              cascade,
+              child,
+              verb,
+              `more than ${shared.maxRows} rows changed through a foreign key`,
+              Number(counted?.n),
+            );
+          }
+          if (deletes) sumBelow(shared, cascade, ref.name);
+          continue;
+        }
+        if (child && !cascade.summed.has(child.name)) {
+          const table = cascade.rows.get(child.name) ?? { info: child, rows: new Map<string, Row>() };
+          for (const row of found) table.rows.set(pkString(pkValues(child, row)), row);
+          cascade.rows.set(child.name, table);
+        }
+        if (!deletes) continue;
+        // The rows it deletes set off the foreign keys that point at them. Each row is followed once.
+        const seen = followedRows.get(ref.name) ?? new Set<string>();
+        followedRows.set(ref.name, seen);
+        const fresh = found.filter((row) => {
+          const id = stableString(normalize(row));
+          if (seen.has(id)) return false;
+          seen.add(id);
+          return true;
+        });
+        const below = followed(shared, ref.name, "delete");
+        if (fresh.length > 0 && below.length > 0) next.push({ rows: fresh, refs: below });
+      }
+    }
+    level = next;
+  }
+  return cascade;
+}
+
+/** Records the rows the foreign keys deleted or changed, read again after the statement. */
+async function writeCascade(
+  shared: Shared,
+  scope: Scope,
+  from: string,
+  kind: "update" | "delete",
+  cascade: Cascade,
+): Promise<void> {
+  const tag = (event: LogInput<AnyDrizzle, string>) => {
+    event.metadata = { ...(event.metadata ?? {}), cascadeFrom: from };
+    return event;
+  };
+  for (const { info, rows } of cascade.rows.values()) {
+    const before = [...rows.values()];
+    const after = await rowsByPk(
+      shared,
+      scope,
+      info,
+      before.map((r) => pkValues(info, r)),
+    );
+    const events: LogInput<AnyDrizzle, string>[] = [];
+    let lost = 0;
+    for (const row of before) {
+      const now = after.get(pkString(pkValues(info, row)));
+      if (!now) {
+        // Gone: deleted by a foreign key, or, on an update, its key changed with the one it points at.
+        if (kind === "delete") events.push(tag(rowEvent(info, "deleted", row, diff(info, row, null))));
+        else lost++;
+        continue;
+      }
+      const changes = diff(info, row, now);
+      if (Object.keys(changes).length > 0) events.push(tag(rowEvent(info, "updated", now, changes)));
+    }
+    if (lost > 0) {
+      events.push(
+        tag(summaryEvent(info, "updated", lost, undefined, "rows changed through a foreign key couldn't be read back")),
+      );
+    }
+    await writeEvents(shared, scope, info, events);
+  }
+  for (const s of cascade.summed.values()) {
+    await writeEvents(shared, scope, s.info, [tag(summaryEvent(s.info, s.verb, s.rows, undefined, s.reason))]);
+  }
+}
+
 // ---------- update and delete ----------
 
 async function captureChange(
@@ -355,24 +684,33 @@ async function captureChange(
   const cfg = builder.config;
   const verb: Verb = kind === "update" ? "updated" : "deleted";
   const where: SQL | undefined = cfg.where;
-  if ((cfg.withList?.length ?? 0) > 0 || cfg.from || (cfg.joins?.length ?? 0) > 0) {
+  warnWithoutSchema(shared, info);
+  const refs = followed(shared, info.name, kind, cfg.set);
+  // A statement too big or too complex to follow row by row: one summary, and one for each table its foreign keys reach.
+  const sumUp = async (reason: string) => {
     const result = await run();
-    await writeEvents(shared, scope, info, [
-      summaryEvent(info, verb, affectedRows(result), filterText(builder, where), "uses a join or a WITH clause"),
-    ]);
+    if (info.captured) {
+      await writeEvents(shared, scope, info, [
+        summaryEvent(info, verb, affectedRows(result), filterText(builder, where), reason),
+      ]);
+    }
+    if (refs.length > 0) await writeCascade(shared, scope, info.name, kind, sumAll(shared, kind, refs));
     return result;
+  };
+  if ((cfg.withList?.length ?? 0) > 0 || cfg.from || (cfg.joins?.length ?? 0) > 0) {
+    return sumUp("uses a join or a WITH clause");
   }
   const limit = Math.min(typeof cfg.limit === "number" ? cfg.limit : Number.POSITIVE_INFINITY, shared.maxRows + 1);
-  const before = await selectRows(shared, scope, info, where, { limit, orderBy: cfg.orderBy, lock: true });
-  if (before.length > shared.maxRows) {
-    const result = await run();
-    await writeEvents(shared, scope, info, [
-      summaryEvent(info, verb, affectedRows(result), filterText(builder, where), `more than ${shared.maxRows} rows`),
-    ]);
-    return result;
-  }
+  const before = await selectRows(shared, scope, info.table, where, { limit, orderBy: cfg.orderBy, lock: true });
+  if (before.length > shared.maxRows) return sumUp(`more than ${shared.maxRows} rows`);
+  const cascade =
+    before.length > 0 && refs.length > 0 ? await readCascade(shared, scope, kind, before, refs) : undefined;
   const result = await run();
   if (before.length === 0) return result;
+  if (!info.captured) {
+    if (cascade) await writeCascade(shared, scope, info.name, kind, cascade);
+    return result;
+  }
 
   const events: LogInput<AnyDrizzle, string>[] = [];
   if (kind === "delete") {
@@ -410,6 +748,7 @@ async function captureChange(
     }
   }
   await writeEvents(shared, scope, info, events);
+  if (cascade) await writeCascade(shared, scope, info.name, kind, cascade);
   return result;
 }
 
@@ -564,7 +903,8 @@ async function captureInsert(
         if (given.every((g) => g.known)) matches.push(and(...given.map((g) => eq(g.column, g.value))) as SQL);
       }
     }
-    const beforeRows = matches.length > 0 ? await selectRows(shared, scope, info, or(...matches), { lock: true }) : [];
+    const beforeRows =
+      matches.length > 0 ? await selectRows(shared, scope, info.table, or(...matches), { lock: true }) : [];
     const before = new Map(beforeRows.map((r) => [pkString(pkValues(info, r)), r]));
     const result = await run();
     // RETURNING names the rows the upsert wrote; without it, look at the new keys and the rows found before.
@@ -738,7 +1078,7 @@ function wrapSource<T extends object>(shared: Shared, raw: T, inTx: boolean): T 
       if (prop === "insert" || prop === "update" || prop === "delete") {
         return (table: Table, ...rest: unknown[]) => {
           const builder = value.call(target, table, ...rest);
-          const info = describeTable(shared, table);
+          const info = infoFor(shared, table, prop);
           return info ? wrapBuilder(shared, scope, info, prop, builder) : builder;
         };
       }
@@ -777,7 +1117,7 @@ function wrapWith(shared: Shared, holder: object, scope: Scope): object {
       if (prop === "insert" || prop === "update" || prop === "delete") {
         return (table: Table, ...rest: unknown[]) => {
           const builder = value.call(target, table, ...rest);
-          const info = describeTable(shared, table);
+          const info = infoFor(shared, table, prop);
           return info ? wrapBuilder(shared, scope, info, prop, builder) : builder;
         };
       }
@@ -791,7 +1131,7 @@ function wrapWith(shared: Shared, holder: object, scope: Scope): object {
  * after values. Drizzle has no hooks, so this wraps the db object.
  *
  * ```ts
- * export const db = withAudit(drizzle(pool), audit, {
+ * export const db = withAudit(drizzle(pool, { schema }), audit, {
  *   tables: { invoices: { ignore: ["updatedAt"] }, products: true },
  * });
  * ```
@@ -805,6 +1145,10 @@ function wrapWith(shared: Shared, holder: object, scope: Scope): object {
  * Prepared statements are recorded too: each run reads the rows with the
  * placeholder values it was given.
  *
+ * With the schema, rows that foreign keys delete or change in captured
+ * tables (`ON DELETE CASCADE`, `SET NULL`, `ON UPDATE CASCADE`) are recorded
+ * as well, with `metadata.cascadeFrom` naming the table the statement was on.
+ *
  * Not recorded: raw SQL (`db.execute`), `db.batch()`, migrations and
  * changes made outside the app.
  */
@@ -816,12 +1160,16 @@ export function withAudit<TDb extends object>(db: TDb, audit: Opentrail<AnyDrizz
   if (!options.tables || Object.keys(options.tables).length === 0) {
     throw new OpentrailError("CONFIG", "withAudit needs at least one table in `tables`.");
   }
+  const provider = detectProvider(db);
   const shared: Shared = {
-    provider: detectProvider(db),
+    provider,
     audit,
     maxRows,
     tables: new Map(),
     options,
+    references: readReferences(provider, options.schema ?? (db as AnyDrizzle)._?.fullSchema),
+    reaches: new Map(),
+    warnedNoSchema: false,
   };
   return wrapSource(shared, db, false);
 }
