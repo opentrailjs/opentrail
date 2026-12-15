@@ -1,5 +1,11 @@
 import { type ActionMap, isValidActionName } from "./actions";
-import type { CheckpointReport, CheckpointRunOptions, VerifyReport } from "./checkpoint";
+import type {
+  AcceptLateReport,
+  AcceptLateRequest,
+  CheckpointReport,
+  CheckpointRunOptions,
+  VerifyReport,
+} from "./checkpoint";
 
 type CheckpointPrune = Pick<ReturnType<typeof import("./checkpoint").createCheckpoints>, "prune">;
 
@@ -305,6 +311,18 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
    * event that was changed, deleted or added since. Also run by `opentrail verify`.
    */
   verify(): Promise<VerifyReport>;
+  /**
+   * Covers events that `verify()` reports as `late` or `added`, once you
+   * have checked they are genuine: signs a revision of their checkpoint's
+   * range with them in, and your reason. `verify()` then passes and guards
+   * them like any other event, and `prune()` goes on. Also run by
+   * `opentrail accept-late`.
+   *
+   * ```ts
+   * await audit.acceptLate({ events: [problem.eventId], reason: "An import that ran 20 minutes" });
+   * ```
+   */
+  acceptLate(req: AcceptLateRequest): Promise<AcceptLateReport>;
   /**
    * Removes events older than `retention.keep`, oldest first, except those a
    * legal hold covers and those a sink hasn't sent yet. Calls
@@ -925,6 +943,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     deliveryHealth: (opts) => delivery.health(opts),
     checkpoint: async (opts) => (await requireCheckpoints("checkpoint()")).checkpoint(opts),
     verify: async () => (await requireCheckpoints("verify()")).verify(),
+    acceptLate: async (req) => (await requireCheckpoints("acceptLate()")).acceptLate(req),
     prune: async (opts) => (await requireRetention("prune()")).prune(opts),
     holds: {
       place: async (input) => (await requireRetention("holds.place()")).holds.place(input),

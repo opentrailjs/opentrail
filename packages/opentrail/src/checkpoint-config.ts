@@ -32,7 +32,7 @@ export interface CheckpointOptions {
    * commits late, or that a server with a slow clock wrote, isn't missed.
    * Keep it above your longest transaction plus clock skew: an event that
    * commits into a range already covered makes `verify()` fail with
-   * `kind: "late"`. Default `"5m"`.
+   * `kind: "late"`, until `acceptLate()` takes it in. Default `"5m"`.
    */
   delay?: Duration;
 }

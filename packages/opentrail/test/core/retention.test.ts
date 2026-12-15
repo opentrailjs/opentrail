@@ -325,11 +325,18 @@ describe("prune with checkpoints, when things go wrong", () => {
     } finally {
       vi.useRealTimers();
     }
-    await s.database.insert([{ ...first, id: idAt(idTimestamp(first.id) + 1), targetId: "inv_late" }]);
+    const lateId = idAt(idTimestamp(first.id) + 1);
+    await s.database.insert([{ ...first, id: lateId, targetId: "inv_late" }]);
     const report = await s.audit.prune();
     expect(report).toMatchObject({ ok: false, removed: 0, done: false, problem: { kind: "late", checkpoint: 1 } });
     expect(report.problem?.message).toMatch(/committed after the checkpoint/);
+    expect(report.problem?.message).toMatch(/acceptLate/);
     expect((await s.audit.prune()).problem?.kind).toBe("late");
+
+    // Once someone checks the event and accepts it, retention goes on, and removes it with the rest.
+    await s.audit.acceptLate({ events: [lateId], reason: "A transaction that ran long" });
+    expect(await s.audit.prune()).toMatchObject({ ok: true, removed: 7 });
+    expect(await s.audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 0, removed: 7, accepted: 1 });
   });
 });
 

@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { appendOnlyGuard } from "../../src/guard";
-import { definePlugin, type OpentrailOptions, opentrail } from "../../src/index";
+import { idTimestamp, minIdAt } from "../../src/id";
+import { definePlugin, type OpentrailOptions, opentrail, type StoredEvent } from "../../src/index";
 import { kyselyAdapter } from "../../src/kysely/index";
 import type { AuditEvent } from "../../src/types";
 import { oldEvents } from "../core/old-events";
@@ -155,6 +156,29 @@ for (const target of kyselyDatabases) {
         `UPDATE ${q("k_event")} SET ${q("action")} = 'invoice.deleted' WHERE ${q("id")} = '${row?.id}'`,
       );
       expect((await audit.verify()).problem).toMatchObject({ kind: "changed", eventId: row?.id });
+    });
+
+    it("accepts a late event with a revision that reads back right after its checkpoint", async () => {
+      const audit = await fresh(
+        { plugins: [region], checkpoints: { secret: SECRET, tableName: "k_checkpoint", delay: 0, maxEvents: 3 } },
+        "k_event",
+      );
+      for (let i = 0; i < 3; i++) await audit.log({ action: "invoice.updated", fields: { score: i } });
+      await sleep(5);
+      await audit.checkpoint();
+      // A transaction that began before the checkpoint commits now, with an id inside its range.
+      const adapter = audit.options.database;
+      const first = ((await adapter.readAfter?.({ limit: 1 })) ?? [])[0] as StoredEvent;
+      const late = { ...first, id: minIdAt(idTimestamp(first.id)), targetId: "inv_late" };
+      await adapter.insert([late]);
+      expect((await audit.verify()).problem).toMatchObject({ kind: "late", checkpoint: 1, eventId: late.id });
+      await audit.acceptLate({ events: [late.id], reason: "An import that ran long" });
+      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 1, events: 4, accepted: 1 });
+      // The revision of the newest checkpoint sorts after it; the next checkpoint follows the checkpoint.
+      await audit.log({ action: "invoice.updated", fields: { score: 9 } });
+      await sleep(5);
+      expect((await audit.checkpoint()).created.map((c) => c.seq)).toEqual([2]);
+      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 5, accepted: 1 });
     });
 
     it("locks one person's data, erases it, and verify still passes", async () => {

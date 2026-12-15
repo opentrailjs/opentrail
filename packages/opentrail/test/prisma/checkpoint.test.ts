@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { appendOnlyGuard } from "../../src/guard";
-import { definePlugin, opentrail, opentrailSchema } from "../../src/index";
+import { idTimestamp, minIdAt } from "../../src/id";
+import { definePlugin, opentrail, opentrailSchema, type StoredEvent } from "../../src/index";
 import { prismaAdapter } from "../../src/prisma/index";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
 import { PROOF_SCHEMA } from "./setup/prepare-schema";
@@ -109,6 +110,24 @@ for (const target of testDatabases) {
       await expect(prisma.proofCheckpoint.updateMany({ data: { count: 9 } })).rejects.toThrow();
       await expect(prisma.proofCheckpoint.deleteMany()).rejects.toThrow();
       expect(await audit.verify()).toMatchObject({ ok: true, events: 5 });
+    });
+
+    it("accepts a late event with a revision that reads back right after its checkpoint", async () => {
+      const { audit, prisma } = await setup(true);
+      await logSome(audit, 3);
+      await audit.checkpoint();
+      // A transaction that began before the checkpoint commits now, with an id inside its range.
+      const adapter = prismaAdapter(prisma, { tableName: TABLE });
+      const first = ((await adapter.readAfter?.({ limit: 1 })) ?? [])[0] as StoredEvent;
+      const late = { ...first, id: minIdAt(idTimestamp(first.id)), targetId: "inv_late" };
+      await adapter.insert([late]);
+      expect((await audit.verify()).problem).toMatchObject({ kind: "late", checkpoint: 1, eventId: late.id });
+      await audit.acceptLate({ events: [late.id], reason: "An import that ran long" });
+      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 1, events: 4, accepted: 1 });
+      // The revision of the newest checkpoint sorts after it; the next checkpoint follows the checkpoint.
+      await logSome(audit, 1);
+      expect((await audit.checkpoint()).created.map((c) => c.seq)).toEqual([2]);
+      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 5, accepted: 1 });
     });
   });
 }

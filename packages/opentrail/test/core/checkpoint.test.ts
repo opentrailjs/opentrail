@@ -188,6 +188,78 @@ describe("checkpoints", () => {
     expect((await audit.verify()).problem?.kind).not.toBe("late");
   });
 
+  describe("accepting a late event", () => {
+    /** Three events in checkpoint 1, then one that commits into its range. */
+    async function withLate(options: Parameters<typeof setup>[0] = {}) {
+      const s = setup(options);
+      await logEvents(s.audit, 3);
+      await s.audit.checkpoint();
+      const first = s.rows()[0] as AdapterRow;
+      const late = { ...structuredClone(first), id: minIdAt(idTimestamp(first.id)), targetId: "inv_late" };
+      s.rows().push(late);
+      s.rows().sort((a, b) => (a.id < b.id ? -1 : 1));
+      return { ...s, late };
+    }
+
+    it("signs a revision of the range, after which verify passes and guards the event", async () => {
+      const { audit, rows, late } = await withLate();
+      expect((await audit.verify()).problem?.kind).toBe("late");
+      const accepted = await audit.acceptLate({ events: [late.id], reason: "A long import transaction" });
+      expect(accepted.revisions).toEqual([{ checkpoint: 1, events: [late.id], hash: expect.any(String) }]);
+      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 1, events: 4, accepted: 1 });
+      // Accepted, the event is covered like any other.
+      (rows().find((r) => r.id === late.id) as AdapterRow).action = "invoice.deleted";
+      expect((await audit.verify()).problem).toMatchObject({ kind: "changed", checkpoint: 1, eventId: late.id });
+    });
+
+    it("keeps checkpoints going after the newest one is revised", async () => {
+      const { audit, late } = await withLate();
+      await audit.acceptLate({ events: [late.id], reason: "A long import transaction" });
+      await logEvents(audit, 2, 10);
+      const { created } = await audit.checkpoint();
+      expect(created.map((c) => c.seq)).toEqual([2]);
+      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 6, accepted: 1 });
+    });
+
+    it("refuses what isn't late, and names what else is wrong", async () => {
+      const { audit, rows, late } = await withLate();
+      const covered = rows().find((r) => r.id !== late.id) as AdapterRow;
+      const fail = (input: Parameters<typeof audit.acceptLate>[0]) => audit.acceptLate(input);
+      await expect(fail({ events: [late.id], reason: " " })).rejects.toThrow(/reason/);
+      await expect(fail({ events: [], reason: "x" })).rejects.toThrow(/at least one event/);
+      await expect(fail({ events: [covered.id], reason: "x" })).rejects.toThrow(/already covered by checkpoint 1/);
+      await logEvents(audit, 1, 10);
+      const newest = rows()[rows().length - 1] as AdapterRow;
+      await expect(fail({ events: [newest.id], reason: "x" })).rejects.toThrow(/isn't covered by a checkpoint yet/);
+      // A second late event in the same range has to be accepted with it.
+      // Just after the first late event, so it is inside the range however fast the events were logged.
+      const other = { ...structuredClone(late), id: `${late.id.slice(0, -1)}1`, targetId: "inv_other" };
+      rows().push(other);
+      rows().sort((a, b) => (a.id < b.id ? -1 : 1));
+      await expect(fail({ events: [late.id], reason: "x" })).rejects.toThrow(other.id);
+      // Nothing is accepted when another event of the range changed.
+      covered.action = "invoice.deleted";
+      await expect(fail({ events: [late.id, other.id], reason: "x" })).rejects.toThrow(/changed/);
+      expect((await audit.verify()).accepted).toBe(0);
+    });
+
+    it("fails verify when a revision is changed or signed with another secret", async () => {
+      const { audit, make, checkpointRows, late } = await withLate();
+      await audit.acceptLate({ events: [late.id], reason: "A long import transaction" });
+      const revision = checkpointRows().get("000000000001.000001") as Record<string, unknown>;
+      expect(revision).toBeDefined();
+      const original = structuredClone(revision);
+      (revision.digests as { reason: string }).reason = "nothing to see";
+      expect((await audit.verify()).problem).toMatchObject({ kind: "checkpoint", checkpoint: 1 });
+      Object.assign(revision, original);
+      expect((await audit.verify()).ok).toBe(true);
+      expect((await make(OTHER).verify()).problem).toMatchObject({ kind: "checkpoint", checkpoint: 1 });
+      // Without the revision, the event is late again.
+      checkpointRows().delete("000000000001.000001");
+      expect((await audit.verify()).problem).toMatchObject({ kind: "late", eventId: late.id });
+    });
+  });
+
   it("waits five minutes by default before covering events", async () => {
     const database = memoryAdapter();
     const audit = opentrail({ database, checkpoints: { secret: SECRET } });

@@ -69,16 +69,35 @@ Event 019b1b2e-... was changed after checkpoint 17 was made.
 Everything before it checked out: 16 checkpoints and 15,904 events.
 ```
 
-`audit.verify()` returns the same report as an object, with `ok`, the counts, the newest checkpoint and a `problem` when there is one:
+`audit.verify()` returns the same report as an object, with `ok`, the counts (`events`, `removed` by retention, `accepted` late), the newest checkpoint and a `problem` when there is one:
 
 | `problem.kind` | Meaning                                                               |
 | -------------- | --------------------------------------------------------------------- |
 | `changed`      | An event's values differ from when it was covered                     |
 | `added`        | An event appeared inside a range a checkpoint already covers          |
-| `late`         | Like `added`, but the event's id is from shortly before the checkpoint, so most likely its transaction committed late or its server's clock is slow. Raise `delay`. It still fails, because someone could have added it |
+| `late`         | Like `added`, but the event's id is from shortly before the checkpoint, so most likely its transaction committed late or its server's clock is slow. Raise `delay`. It still fails, because someone could have added it: [accept it](#accept-a-late-event) once you've checked |
 | `deleted`      | An event a checkpoint covers is gone. `after` and `before` name its neighbours |
 | `checkpoint`   | A checkpoint is missing, was changed, or wasn't signed with your secret |
 | `retention`    | A record of events [retention](/docs/retention) removed was changed or wasn't signed with your secret |
+
+### Accept a late event
+
+A transaction that runs longer than `delay`, or a server whose clock is behind, can commit an event into a range a checkpoint already covers. `verify` then fails with `late`, and [retention](/docs/retention) stops removing events, until someone decides. Check the event: who wrote it, from which server, inside which transaction. Once you know it's genuine, accept it:
+
+<Run command='opentrail accept-late 019b1b2e-... --reason "The nightly import ran 20 minutes" --config lib/audit.ts' />
+
+```ts
+await audit.acceptLate({ events: ["019b1b2e-..."], reason: "The nightly import ran 20 minutes" });
+```
+
+This signs a revision of the checkpoint's range with the event in, and your reason. From then on `verify` passes, counts the event in `accepted`, and catches a change to it like any other. The checkpoint itself and the chain stay as they were.
+
+- It also takes events `verify` reports as `added`, for a clock that was off by more than an hour.
+- Everything else in the range must still match, so accepting can't hide a change or a deletion.
+- All the new events of one range go in the same call; `acceptLate` names any you left out.
+- An event isn't accepted when retention already removed events from its range, or when it isn't covered by a checkpoint yet.
+
+The revision is a row in the checkpoint table, keyed by the checkpoint's key, a dot and its number (`000000000017.000001`), signed with your secret like a checkpoint. Deleting it brings the `late` problem back. A revision that was changed or signed with another secret fails with `checkpoint`.
 
 ### Keep a copy of the newest hash
 

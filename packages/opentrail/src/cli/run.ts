@@ -29,6 +29,10 @@ Commands:
                Needs --config, and the checkpoints option in it.
   verify       Check every checkpoint and every event it covers, and name the
                first event that was changed, deleted or added. Needs --config.
+  accept-late <id...>
+               Cover events verify reports as late or added, once you've
+               checked they are genuine: signs a revision of their
+               checkpoint with them in. Needs --config and --reason.
   prune        Remove events older than retention.keep, except those on legal
                hold and those a sink hasn't sent yet. Needs --config, and the
                retention option in it. --dry-run shows what would go.
@@ -66,7 +70,8 @@ Options:
   --behind-after <t>   health: a sink is behind when its oldest waiting event
                        is older than this, such as 30s, 5m or 1h. Default: 1m
   --json               health: print the result as JSON
-  --reason <text>      erase: why, recorded in the personal_data.erased event
+  --reason <text>      erase: why, recorded in the personal_data.erased event.
+                       accept-late: why the events are genuine, signed with them
   --ignore-holds       erase: erase even when a legal hold names the person
   --force              Overwrite the file if it exists
   -h, --help           Show this help
@@ -106,6 +111,8 @@ export async function run(argv: string[], io: Io): Promise<number> {
       return checkpoint(values, io);
     case "verify":
       return verify(values, io);
+    case "accept-late":
+      return acceptLate(positionals.slice(1), values, io);
     case "prune":
       return prune(values, io);
     case "export":
@@ -413,12 +420,37 @@ async function verify(values: Values, io: Io): Promise<number> {
       io.out("There are no checkpoints yet. Run `opentrail checkpoint` first.\n");
       return 0;
     }
+    const accepted = report.accepted > 0 ? `, ${report.accepted} of them accepted late` : "";
     io.out(
-      `Verified ${report.checkpoints} ${report.checkpoints === 1 ? "checkpoint" : "checkpoints"} and ${report.events} ${report.events === 1 ? "event" : "events"}.\n` +
+      `Verified ${report.checkpoints} ${report.checkpoints === 1 ? "checkpoint" : "checkpoints"} and ${report.events} ${report.events === 1 ? "event" : "events"}${accepted}.\n` +
         `Covered up to ${report.coveredUntil?.toISOString()}. Newer events aren't covered yet.\n` +
         `Newest: checkpoint ${report.head.seq}, hash ${report.head.hash}\n` +
         "Compare that with a copy kept outside the database to also catch checkpoints deleted from the end.\n",
     );
+    return 0;
+  } catch (error) {
+    io.err(errorText(error));
+    return 1;
+  }
+}
+
+async function acceptLate(ids: string[], values: Values, io: Io): Promise<number> {
+  if (ids.length === 0 || typeof values.reason !== "string" || values.reason.trim() === "") {
+    io.err(
+      'Pass the ids verify named and why they are genuine: opentrail accept-late <id...> --reason "..." --config audit.ts\n',
+    );
+    return 1;
+  }
+  const audit = await requireInstance(values, io, "accept-late");
+  if (!audit) return 1;
+  try {
+    const { revisions } = await audit.acceptLate({ events: ids, reason: values.reason });
+    for (const r of revisions) {
+      io.out(
+        `Accepted ${r.events.length} ${r.events.length === 1 ? "event" : "events"} into checkpoint ${r.checkpoint}: ${r.events.join(", ")}\n`,
+      );
+    }
+    io.out("Run `opentrail verify` to check everything again.\n");
     return 0;
   } catch (error) {
     io.err(errorText(error));

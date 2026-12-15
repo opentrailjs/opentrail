@@ -223,6 +223,37 @@ export const audit = opentrail({
     expect(bad.stderr.join("")).toContain(database.events[1].id);
   });
 
+  it("accepts a late event with a reason, after which verify passes", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const file = join(cwd, "audit.mjs");
+    writeFileSync(file, config);
+    const { audit, database } = await import(file);
+    for (let i = 0; i < 3; i++) await audit.log({ action: "invoice.updated" });
+    await new Promise((r) => setTimeout(r, 5));
+    await audit.checkpoint();
+    // A transaction that began before the checkpoint commits now, with an id inside its range.
+    const first = database.events[0];
+    const late = { ...structuredClone(first), id: `${first.id.slice(0, 19)}0000-000000000000` };
+    database.events.unshift(late);
+
+    const failed = io(cwd);
+    expect(await run(["verify", "--config", "audit.mjs"], failed)).toBe(1);
+    expect(failed.stderr.join("")).toContain(`opentrail accept-late ${late.id} --reason`);
+
+    const noReason = io(cwd);
+    expect(await run(["accept-late", late.id, "--config", "audit.mjs"], noReason)).toBe(1);
+    expect(noReason.stderr.join("")).toContain("--reason");
+
+    const accepted = io(cwd);
+    const args = ["accept-late", late.id, "--reason", "A long import", "--config", "audit.mjs"];
+    expect(await run(args, accepted)).toBe(0);
+    expect(accepted.stdout.join("")).toContain(`Accepted 1 event into checkpoint 1: ${late.id}`);
+
+    const ok = io(cwd);
+    expect(await run(["verify", "--config", "audit.mjs"], ok)).toBe(0);
+    expect(ok.stdout.join("")).toContain("Verified 1 checkpoint and 4 events, 1 of them accepted late.");
+  });
+
   it("needs --config and the checkpoints option", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
     writeFileSync(join(cwd, "plain.mjs"), "export const audit = { log() {}, options: {} };\n");

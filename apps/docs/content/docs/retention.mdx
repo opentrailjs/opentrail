@@ -145,7 +145,7 @@ Retention and the tamper-proof log are built to work together:
 
   <Run command="opentrail guard --provider pg --config lib/audit.ts" />
 
-- **Checkpoints** come first. `prune()` removes only events a checkpoint covers, a whole checkpoint at a time, except those on legal hold or not yet sent to a sink. Before it removes anything, it checks those events against their checkpoint and refuses if one was changed, so retention never removes the evidence of an edit.
+- **Checkpoints** come first. `prune()` removes only events a checkpoint covers, a whole checkpoint at a time, except those on legal hold or not yet sent to a sink. Before it removes anything, it checks those events against their checkpoint and refuses if one was changed, so retention never removes the evidence of an edit. It stops there and returns the problem; for a `late` event, which a long transaction causes, [accept it](/docs/tamper-proof#accept-a-late-event) once you've checked it, and the next run goes on.
 - **A signed record** of each removal goes into `audit_retention` before anything is deleted: which events of the checkpoint were kept, with their full hashes. `opentrail verify` uses it to tell events retention removed from events someone deleted, and still checks every held event.
 
 ```txt
