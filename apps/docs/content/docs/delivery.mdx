@@ -27,7 +27,7 @@ The file now has the `audit_delivery` table next to `audit_event`. Run your migr
 
 ## Run delivery
 
-In a long-running process, start a worker. It sends the next batch every few seconds:
+In a long-running process, start a worker. Each run sends up to 50 batches per sink. When a sink still has events waiting after that, the next run starts at once; once every sink has caught up, or is waiting to retry after a failure, the worker waits `every` before looking again:
 
 ```ts title="worker.ts"
 const worker = audit.startDelivery({ every: "5s" });

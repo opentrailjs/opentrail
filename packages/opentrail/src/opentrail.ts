@@ -271,8 +271,8 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
    */
   deliver(opts?: DeliverOptions): Promise<DeliveryReport>;
   /**
-   * Runs `deliver()` again and again in a long-running worker, waiting
-   * `every` between runs. Call `stop()` to end it.
+   * Runs `deliver()` again and again in a long-running worker: at once while
+   * a sink is behind, otherwise after waiting `every`. Call `stop()` to end it.
    *
    * ```ts
    * const worker = audit.startDelivery({ every: "5s" });

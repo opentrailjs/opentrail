@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
+import type { DeliveryReport } from "../../src/delivery";
 import { isRejected, rejected } from "../../src/delivery-errors";
 import { OpentrailError } from "../../src/errors";
 import { generateId, minIdAt } from "../../src/id";
@@ -454,6 +455,34 @@ describe("audit.startDelivery()", () => {
     await log(1);
     await new Promise((resolve) => setTimeout(resolve, 40));
     expect(r.ids()).toHaveLength(3);
+  });
+
+  it("runs again at once while a sink is behind, and waits once it caught up", async () => {
+    const r = recorder();
+    const { audit, log } = setup(r.plugin);
+    await log(30);
+    const runs: DeliveryReport[] = [];
+    // 3 events a batch and 2 batches a run: 30 events take five runs, back to back.
+    const worker = audit.startDelivery({ every: "1h", maxBatches: 2, onReport: (report) => void runs.push(report) });
+    await vi.waitFor(() => expect(r.ids()).toHaveLength(30));
+    await vi.waitFor(() => expect(runs.at(-1)?.sinks[0]?.caughtUp).toBe(true));
+    const settled = runs.length;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(runs).toHaveLength(settled);
+    await worker.stop();
+  });
+
+  it("waits between runs while a sink fails, instead of trying it again and again", async () => {
+    const r = recorder("down", { retry: { base: 0, max: 0 } });
+    r.state.fail = true;
+    const { audit, log } = setup(r.plugin);
+    await log(5);
+    const runs: DeliveryReport[] = [];
+    const worker = audit.startDelivery({ every: "1h", onReport: (report) => void runs.push(report) });
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(runs).toHaveLength(1);
+    await worker.stop();
   });
 
   it("stops when its signal is aborted", async () => {

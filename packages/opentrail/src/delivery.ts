@@ -50,7 +50,11 @@ export interface DeliveryReport {
 }
 
 export interface StartDeliveryOptions extends DeliverOptions {
-  /** Time to wait after one run before the next. Default `"5s"`. */
+  /**
+   * Time to wait before the next run once every sink has caught up, or is
+   * waiting to retry. A run that leaves a sink with events waiting is followed
+   * by the next one at once. Default `"5s"`.
+   */
   every?: Duration;
   /** Stops delivery when aborted, like calling `stop()`. */
   signal?: AbortSignal;
@@ -471,8 +475,11 @@ export function createDelivery(deps: Deps) {
 
       const loop = async () => {
         while (!stopped) {
-          current = deliverQueued(opts).then(
+          // A sink that sent maxBatches and has more waiting runs again at once, without waiting \`every\`.
+          let behind = false;
+          const run = deliverQueued(opts).then(
             async (report) => {
+              behind = report.sinks.some((s) => !s.caughtUp && s.error === undefined && !s.waiting);
               try {
                 await opts.onReport?.(report);
               } catch (error) {
@@ -483,11 +490,13 @@ export function createDelivery(deps: Deps) {
               deps.logger.warn("[opentrail] Delivery failed.", error);
             },
           );
-          await current;
+          current = run;
+          await run;
           if (stopped) break;
           await new Promise<void>((resolve) => {
             wake = resolve;
-            timer = setTimeout(resolve, every);
+            // Even when behind, let other work in the process run between runs.
+            timer = setTimeout(resolve, behind ? 0 : every);
           });
         }
       };
