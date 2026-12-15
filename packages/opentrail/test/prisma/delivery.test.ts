@@ -73,7 +73,9 @@ for (const target of testDatabases) {
       expect(received.map((e) => e.target?.id)).toEqual(["0", "1", "2", "3", "4", "5"]);
 
       const mark = await prisma.outboxDelivery.findUnique({ where: { sinkId: "webhook-test" } });
-      expect(mark).toMatchObject({ position: received[5]?.id, attempts: 0 });
+      expect(mark).toMatchObject({ attempts: 0 });
+      // The events are younger than the window: the position stays below them.
+      expect(String(mark?.position) < String(received[0]?.id)).toBe(true);
 
       state.fail = true;
       await audit.log({ action: "invoice.paid" });

@@ -1,6 +1,6 @@
-import { type DeliveryMark, scanStart } from "./delivery";
+import { type DeliveryMark, unsentTest } from "./delivery";
 import { parseDuration } from "./duration";
-import { idTimestamp, minIdAt } from "./id";
+import { idTimestamp } from "./id";
 import type { Duration, OpentrailSink } from "./plugin";
 import type { OpentrailAdapter } from "./types";
 
@@ -67,14 +67,13 @@ export interface HealthSink {
 const PAGE = 500;
 
 /**
- * Counts what each sink still has to send, the way `deliver()` picks it: from
- * `window` before the sink's position on, skipping the ids it already sent.
- * Reads only; it never writes a mark.
+ * Counts what each sink still has to send, the way `deliver()` picks it: the
+ * events above the sink's position that it hasn't sent. Reads only; it never
+ * writes a mark.
  */
 export async function readDeliveryHealth(
   adapter: Required<Pick<OpentrailAdapter, "readAfter">>,
   sinks: HealthSink[],
-  window: number,
   opts: DeliveryHealthOptions = {},
 ): Promise<DeliveryHealth> {
   const behindAfter = parseDuration(opts.behindAfter ?? "1m", "deliveryHealth behindAfter");
@@ -86,19 +85,19 @@ export async function readDeliveryHealth(
   for (const { id, sink, mark } of sinks) {
     // A sink that never ran starts as deliver() would set it up.
     const fresh = !mark;
-    const position = mark ? mark.position : sink.startFrom === "now" ? minIdAt(now) : null;
+    const position = mark?.position ?? null;
     const recent = mark?.recent ?? [];
-    const seen = new Set(recent);
+    const unsent = unsentTest({ position, recent });
     let pending = 0;
     let morePending = false;
     let oldest: string | undefined;
     // A new sink that starts from now has nothing waiting yet.
     if (!(fresh && sink.startFrom === "now")) {
-      let after = scanStart({ position, recent }, window);
+      let after = position ?? undefined;
       scan: for (;;) {
         const rows = await adapter.readAfter(after === undefined ? { limit: PAGE } : { after, limit: PAGE });
         for (const row of rows) {
-          if (seen.has(row.id)) continue;
+          if (!unsent(row.id)) continue;
           if (pending >= maxPending) {
             morePending = true;
             break scan;
@@ -124,7 +123,9 @@ export async function readDeliveryHealth(
       failures,
     };
     if (oldestAt !== undefined) health.oldestPendingAt = new Date(oldestAt);
-    if (mark?.position) health.sentUntil = new Date(idTimestamp(mark.position));
+    // The newest event sent: the last one remembered, else the position.
+    const newestSent = recent.length > 0 ? recent[recent.length - 1] : position;
+    if (newestSent) health.sentUntil = new Date(idTimestamp(newestSent));
     if (mark?.lastError) health.lastError = mark.lastError;
     if (mark?.nextAttemptAt && failures > 0) health.retryAt = mark.nextAttemptAt;
     if (mark) health.updatedAt = mark.updatedAt;

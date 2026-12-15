@@ -55,7 +55,7 @@ export async function GET() {
 
 ## Failures and catch-up
 
-When a sink fails, its mark stays where it was and the run moves on to the next sink. The same batch is sent again on a later run, after a wait that doubles from 1 second up to 5 minutes. Later events wait behind it, so a sink always gets events in order. When a receiver is down for an hour, nothing is lost: once it is back, the sink sends everything from its mark until it has caught up. [Retention](/docs/retention#events-a-sink-hasnt-sent) waits for it too: `prune()` keeps old events a sink hasn't sent yet. The mark row also keeps the number of failed tries and the last error, for your own alerts.
+When a sink fails, its mark stays where it was and the run moves on to the next sink. The same batch is sent again on a later run, after a wait that doubles from 1 second up to 5 minutes. Later events wait behind it. When a receiver is down for an hour, nothing is lost: once it is back, the sink sends everything from its mark until it has caught up. [Retention](/docs/retention#events-a-sink-hasnt-sent) waits for it too: `prune()` keeps old events a sink hasn't sent yet. The mark row also keeps the number of failed tries and the last error, for your own alerts.
 
 ```ts
 webhookSink({ url, retry: { base: "2s", max: "10m" } });
@@ -113,11 +113,15 @@ Without OpenTelemetry, `startDelivery({ onReport })` gets each run's report, wit
 
 Delivery sends every event at least once. Now and then an event can arrive twice, for example when a request succeeded but the answer was lost. So each receiver should skip event ids it has already seen. The ids are UUIDv7, so they also sort by time.
 
-An event can commit a little after a later one (two transactions that end out of order). To catch those, each run looks back over a short window, 30 seconds by default, and sends anything it hasn't sent yet. Make the window longer if your transactions run longer:
+Events go out oldest first, but not always in strict id order. An event's id comes from the clock of the server that wrote it, and a transaction can commit a little after a later one, so an event can appear below ids a sink has already sent. Delivery is built for that: each sink remembers the events it sent in the last `window`, 30 seconds by default, and every run sends any event in that window it hasn't sent yet. Such a late event arrives after the newer ones, so order by id or `occurredAt` on the receiving side when order matters.
+
+The window has to cover your longest transaction plus the clock difference between your servers. An event that commits more than `window` after its id was made is not sent. Make the window longer if your transactions run longer:
 
 ```ts
 opentrail({ database, plugins, delivery: { window: "2m" } });
 ```
+
+A sink remembers up to 2000 events from inside the window. Above that, about 67 events a second with the default window, newer events wait until they are older than the window before they go: a busy sink then runs up to `window` behind, and nothing is skipped. Keep your servers in sync with NTP: when an event arrives from a server whose clock is ahead by more than the window, delivery logs a warning.
 
 When you run delivery in more than one process, each one sends what it finds, so receivers may see more repeats. One worker per app is enough.
 

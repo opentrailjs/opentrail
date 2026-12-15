@@ -510,18 +510,28 @@ describe("prune and sinks that haven't sent yet", () => {
     expect(await s.audit.prune()).toMatchObject({ removed: 3, undelivered: 0 });
   });
 
-  it("keeps an event that committed late, inside the look-back window", async () => {
+  it("agrees with delivery about an event that committed long after the window", async () => {
     const r = sink("recorder");
     const s = setupWithSinks([r.plugin]);
     const old = oldEvents(3, 400);
     await s.database.insert([old[0], old[2]].filter((e) => e !== undefined));
     await s.audit.deliver();
-    // The middle event commits after the run: its id is below the sink's position, and the sink hasn't sent it.
+    // The middle event, made 400 days ago, commits only now: far past the window, so delivery passes over it.
     await s.database.insert(old.slice(1, 2));
-    expect(await s.audit.prune()).toMatchObject({ removed: 2, undelivered: 1 });
     await s.audit.deliver();
-    expect(r.state.received).toContain(old[1]?.id);
-    expect(await s.audit.prune()).toMatchObject({ removed: 1, undelivered: 0 });
+    expect(r.state.received).not.toContain(old[1]?.id);
+    // Retention reads the mark the same way, so it doesn't keep the event waiting for a send that never comes.
+    expect(await s.audit.prune()).toMatchObject({ removed: 3, undelivered: 0 });
+  });
+
+  it("keeps old events a sink hasn't sent, and removes them once it has", async () => {
+    const r = sink("recorder");
+    const s = setupWithSinks([r.plugin]);
+    const old = oldEvents(3, 400);
+    await s.database.insert(old);
+    expect(await s.audit.prune()).toMatchObject({ removed: 0, undelivered: 3 });
+    await s.audit.deliver();
+    expect(await s.audit.prune()).toMatchObject({ removed: 3, undelivered: 0 });
   });
 
   it("doesn't wait for a sink that starts from now, or when waitForDelivery is off", async () => {

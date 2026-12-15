@@ -84,7 +84,9 @@ for (const target of testDatabases) {
       expect(received[0]?.fields).toEqual({ region: "eu-west" });
 
       const [mark] = await db.select().from(marks);
-      expect(mark).toMatchObject({ sinkId: "webhook-test", position: received[5]?.id, attempts: 0 });
+      expect(mark).toMatchObject({ sinkId: "webhook-test", attempts: 0 });
+      // The events are younger than the window: the position stays below them, and they are remembered.
+      expect(String(mark.position) < String(received[0]?.id)).toBe(true);
       expect(mark.recent).toHaveLength(6);
 
       state.fail = true;
@@ -93,7 +95,7 @@ for (const target of testDatabases) {
       const failed = await audit.deliver();
       expect(failed.sinks[0]?.error).toBeInstanceOf(Error);
       const [failedMark] = await db.select().from(marks);
-      expect(failedMark).toMatchObject({ attempts: 1, lastError: "down", position: received[5]?.id });
+      expect(failedMark).toMatchObject({ attempts: 1, lastError: "down", position: mark.position });
       expect(failedMark.nextAttemptAt).toBeInstanceOf(Date);
       expect((await audit.deliveryHealth()).sinks[0]).toMatchObject({
         id: "webhook-test",
@@ -130,20 +132,26 @@ for (const target of testDatabases) {
       const audit = opentrail({
         database,
         plugins: [region, plugin],
-        delivery: { tableName: MARKS },
+        delivery: { tableName: MARKS, window: "3s" },
         logger: { warn: () => {} },
       });
       const first = toStoredEvent((await audit.log({ action: "invoice.updated" })) as AuditEvent);
       const now = Date.now();
       await database.insert(
-        Array.from({ length: 2200 }, (_, i) => ({ ...first, id: idAt(now - 10_000 + i), idempotencyKey: null })),
+        Array.from({ length: 2200 }, (_, i) => ({
+          ...first,
+          id: idAt(now - 2_000 + Math.floor(i / 2)),
+          idempotencyKey: null,
+        })),
       );
       await audit.log({ action: "bad.event" });
-      expect((await audit.deliver({ maxBatches: 50 })).sinks[0]).toMatchObject({
-        sent: 2201,
-        skipped: 1,
-        caughtUp: true,
-      });
+      // More than 2000 events are younger than the window: those past the remembered ones wait until they are older.
+      const firstRun = (await audit.deliver({ maxBatches: 50 })).sinks[0];
+      await new Promise((resolve) => setTimeout(resolve, 3_100));
+      const secondRun = (await audit.deliver({ maxBatches: 50 })).sinks[0];
+      expect((firstRun?.sent ?? 0) + (secondRun?.sent ?? 0)).toBe(2201);
+      expect((firstRun?.skipped ?? 0) + (secondRun?.skipped ?? 0)).toBe(1);
+      expect(secondRun).toMatchObject({ caughtUp: true });
       expect((await audit.deliver({ maxBatches: 50 })).sinks[0]).toMatchObject({ sent: 0, caughtUp: true });
       await audit.log({ action: "invoice.paid" });
       expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 1, caughtUp: true });

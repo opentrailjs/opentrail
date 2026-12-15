@@ -802,7 +802,6 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
           ? {
               delivery: {
                 tableName: deliveryTable,
-                window: deliveryWindow,
                 sinks: plugins.flatMap((p) => (p.sink ? [{ id: p.id, startFrom: p.sink.startFrom }] : [])),
               },
             }

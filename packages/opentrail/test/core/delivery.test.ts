@@ -91,7 +91,8 @@ describe("audit.deliver()", () => {
     await audit.deliver();
     const mark = database.tables.get("audit_delivery")?.get("recorder");
     expect(mark).toMatchObject({ sinkId: "recorder", attempts: 0, nextAttemptAt: null, lastError: null });
-    expect(mark?.position).toBe(r.ids()[1]);
+    // Both events are younger than the window, so the position stays below them and they are remembered.
+    expect(String(mark?.position) < String(r.ids()[0])).toBe(true);
     expect(mark?.recent).toEqual(r.ids());
   });
 
@@ -258,24 +259,82 @@ describe("audit.deliver()", () => {
   });
 });
 
+/** Like `setup`, with a short window so a test can wait for events to settle. */
+function setupWindow(window: `${number}ms` | `${number}s`, ...plugins: ReturnType<typeof recorder>["plugin"][]) {
+  const database = memoryAdapter();
+  const logger = { warn: vi.fn() };
+  const audit = opentrail({ database, plugins, logger, delivery: { window } });
+  return { audit, database, logger };
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 describe("more events than the mark remembers", () => {
-  it("sends each event once when more than 2000 fall inside the window, and keeps going", async () => {
+  it("sends each event exactly once when more than 2000 fall inside the window", async () => {
     const r = recorder("many", { batchSize: 100 });
-    const { audit, database } = setup(r.plugin);
-    const [first] = await Promise.all([audit.log({ action: "invoice.updated" })]);
-    const template = toStoredEvent(first as AuditEvent);
+    const { audit, database } = setupWindow("2s", r.plugin);
+    const first = (await audit.log({ action: "invoice.updated" })) as AuditEvent;
+    const template = toStoredEvent(first);
     const now = Date.now();
     await database.insert(
-      Array.from({ length: 2500 }, (_, i) => ({ ...template, id: idAt(now - 10_000 + i), occurredAt: new Date(now) })),
+      Array.from({ length: 2500 }, (_, i) => ({
+        ...template,
+        id: idAt(now - 1_500 + Math.floor(i / 2)),
+        occurredAt: new Date(now),
+      })),
     );
-    expect((await audit.deliver({ maxBatches: 50 })).sinks[0]).toMatchObject({ sent: 2501, caughtUp: true });
-    // A second run must not send the ids that fell off the remembered list.
-    expect((await audit.deliver({ maxBatches: 50 })).sinks[0]).toMatchObject({ sent: 0, caughtUp: true });
+    await audit.deliver({ maxBatches: 100 });
+    // Events past the remembered list wait until they are older than the window, then go.
+    await sleep(2_100);
+    expect((await audit.deliver({ maxBatches: 100 })).sinks[0]).toMatchObject({ caughtUp: true });
+    expect((await audit.deliver({ maxBatches: 100 })).sinks[0]).toMatchObject({ sent: 0, caughtUp: true });
     await audit.log({ action: "invoice.paid" });
-    expect((await audit.deliver({ maxBatches: 50 })).sinks[0]).toMatchObject({ sent: 1, caughtUp: true });
+    expect((await audit.deliver({ maxBatches: 100 })).sinks[0]).toMatchObject({ sent: 1, caughtUp: true });
     expect(r.ids()).toHaveLength(2502);
     expect(new Set(r.ids()).size).toBe(2502);
     expect((await audit.deliveryHealth()).sinks[0]).toMatchObject({ pending: 0, status: "ok" });
+  });
+
+  it("never loses a late commit hidden among more than 2000 recent events", async () => {
+    const r = recorder("busy", { batchSize: 100 });
+    const { audit, database } = setupWindow("2s", r.plugin);
+    const first = (await audit.log({ action: "invoice.updated" })) as AuditEvent;
+    const template = toStoredEvent(first);
+    const now = Date.now();
+    await database.insert(
+      Array.from({ length: 2500 }, (_, i) => ({
+        ...template,
+        id: idAt(now - 1_500 + Math.floor(i / 2)),
+        occurredAt: new Date(now),
+      })),
+    );
+    await audit.deliver({ maxBatches: 100 });
+    // A transaction that started before most of the burst commits now.
+    const late = idAt(now - 1_490);
+    await database.insert([{ ...template, id: late, occurredAt: new Date(now - 1_490) }]);
+    await audit.deliver({ maxBatches: 100 });
+    await sleep(2_100);
+    await audit.deliver({ maxBatches: 100 });
+    expect(r.ids().filter((id) => id === late)).toHaveLength(1);
+    expect(new Set(r.ids()).size).toBe(2502);
+    expect(r.ids()).toHaveLength(2502);
+  });
+
+  it("keeps the newest events moving when a writer's clock runs fast", async () => {
+    const r = recorder("skew", { batchSize: 100 });
+    const { audit, database, logger } = setupWindow("2s", r.plugin);
+    const first = (await audit.log({ action: "invoice.updated" })) as AuditEvent;
+    // A server whose clock is two minutes ahead writes an event.
+    const ahead = idAt(Date.now() + 120_000);
+    await database.insert([{ ...toStoredEvent(first), id: ahead, occurredAt: new Date(Date.now() + 120_000) }]);
+    await audit.deliver();
+    expect(r.ids()).toEqual([first.id, ahead]);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("ahead of this server's clock"));
+    // Servers with the right time keep writing; their events must still go out.
+    const later = await Promise.all([1, 2, 3].map(() => audit.log({ action: "invoice.paid" })));
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 3, caughtUp: true });
+    expect(r.ids().slice(2).sort()).toEqual(later.map((e) => (e as AuditEvent).id).sort());
+    expect((await audit.deliveryHealth()).sinks[0]).toMatchObject({ pending: 0 });
   });
 });
 

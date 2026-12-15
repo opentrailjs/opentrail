@@ -2,7 +2,7 @@ import { isRejected, retryAfterOf } from "./delivery-errors";
 import type { DeliveryHealth, DeliveryHealthOptions } from "./delivery-health";
 import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
-import { idTimestamp, minIdAt } from "./id";
+import { idTimestamp, maxIdAt, minIdAt } from "./id";
 import type { Duration, Logger, OpentrailPlugin, OpentrailSink } from "./plugin";
 import { fromStoredEvent } from "./stored";
 import type { AuditEvent, OpentrailAdapter, StoredEvent } from "./types";
@@ -68,8 +68,10 @@ export interface DeliveryWorker {
 }
 
 /**
- * Ids remembered in the mark, at most. Once the list is full, everything up
- * to its oldest id counts as sent, so a late commit below it is not sent.
+ * Events younger than `window`, sent already, that the mark remembers at
+ * most. When that many are remembered, younger events wait until they are
+ * older than `window` before they go: a busy sink then runs up to `window`
+ * behind, and nothing is skipped.
  */
 export const MAX_RECENT = 2000;
 const DEFAULT_BATCH = 100;
@@ -78,10 +80,23 @@ const MAX_ERROR_LENGTH = 250;
 /** The longest wait a sink's `retryAfter` can ask for. */
 const MAX_RETRY_AFTER = 24 * 60 * 60 * 1000;
 
-/** The delivery mark row, as the core uses it. */
+/**
+ * The delivery mark row, as the core uses it.
+ *
+ * Event ids come from the clock of the server that wrote them, and a
+ * transaction can commit after a later one, so an event can appear below
+ * ids already sent. The mark is built for that:
+ */
 export interface DeliveryMark {
   sinkId: string;
+  /**
+   * Every event with an id up to this one was sent, or passed over. It stays
+   * at least `window` behind the clock of the server that delivers, because a
+   * younger event may still commit below ids already sent. `null` before the
+   * first event.
+   */
   position: string | null;
+  /** The events above `position` that were sent already, in id order. */
   recent: string[];
   attempts: number;
   nextAttemptAt: Date | null;
@@ -127,18 +142,19 @@ export function readMark(row: Record<string, unknown> | null, sinkId: string, lo
 }
 
 /**
- * Where a run starts reading: `window` before the position. Once the recent
- * list is full, older ids have fallen off it, so the read starts after its
- * oldest id instead; from further back it would send those again, forever.
+ * A test for the events a sink still has to send: those above its position
+ * that it hasn't sent yet. Delivery, `deliveryHealth()` and retention's wait
+ * for delivery all use it, so they agree on what is sent.
  */
-export function scanStart(mark: Pick<DeliveryMark, "position" | "recent">, window: number): string | undefined {
-  if (!mark.position) return undefined;
-  const start = minIdAt(idTimestamp(mark.position) - window);
-  if (mark.recent.length < MAX_RECENT) return start;
-  let oldest = mark.recent[0] as string;
-  for (const id of mark.recent) if (id < oldest) oldest = id;
-  // biome-ignore lint/complexity/useMathMinMax: these are id strings, not numbers.
-  return oldest > start ? oldest : start;
+export function unsentTest(mark: Pick<DeliveryMark, "position" | "recent">): (id: string) => boolean {
+  const sent = new Set(mark.recent);
+  const { position } = mark;
+  return (id) => (position === null || id > position) && !sent.has(id);
+}
+
+/** The newest id the mark may move past at `now`: every event older than `window`. */
+export function settledUntil(now: number, window: number): string {
+  return maxIdAt(now - window - 1);
 }
 
 function errorText(error: unknown): string {
@@ -173,52 +189,99 @@ export function createDelivery(deps: Deps) {
     await adapter.upsertRow(deps.tableName, { ...mark, recent: [...mark.recent] });
   }
 
-  /** Ids of the events after `after`, at most MAX_RECENT of the newest. */
-  async function idsSince(after: string): Promise<string[]> {
+  /**
+   * The mark of a sink that starts from now: every event already in the table
+   * counts as sent. One that commits later inside the window still goes out,
+   * unless more than MAX_RECENT events are that young.
+   */
+  async function markFromNow(sinkId: string, now: number): Promise<DeliveryMark> {
     const adapter = requireAdapter();
+    const position = settledUntil(now, deps.window);
     const ids: string[] = [];
-    let from = after;
+    let newest = position;
+    let from = position;
     for (;;) {
       const rows = await adapter.readAfter({ after: from, limit: 500 });
-      for (const row of rows) ids.push(row.id);
+      for (const row of rows) {
+        if (ids.length <= MAX_RECENT) ids.push(row.id);
+        newest = row.id;
+      }
       const last = rows[rows.length - 1];
       if (!last || rows.length < 500) break;
       from = last.id;
     }
-    return ids.slice(-MAX_RECENT);
+    const base = { sinkId, attempts: 0, nextAttemptAt: null, lastError: null, updatedAt: new Date() };
+    return ids.length <= MAX_RECENT ? { ...base, position, recent: ids } : { ...base, position: newest, recent: [] };
   }
 
-  /** The next batch to send: unsent events from `window` before the position on, oldest first. */
-  async function nextBatch(mark: DeliveryMark, size: number): Promise<StoredEvent[]> {
+  /** Sinks already warned about an event from a fast clock, so the warning shows once. */
+  const warnedAhead = new Set<string>();
+
+  /**
+   * The next batch to send: unsent events above the position, oldest first.
+   * `scanned` is how far the read got: every event up to it is sent, or in the batch.
+   */
+  async function nextBatch(
+    sinkId: string,
+    mark: DeliveryMark,
+    size: number,
+    now: number,
+  ): Promise<{ rows: StoredEvent[]; scanned: string | null }> {
     const adapter = requireAdapter();
-    const seen = new Set(mark.recent);
-    let after = scanStart(mark, deps.window);
-    const batch: StoredEvent[] = [];
+    const unsent = unsentTest(mark);
+    // Events at or above this may still get an older neighbour that commits late.
+    const young = minIdAt(now - deps.window);
+    // Each young event sent is remembered until it is older than the window.
+    let room = MAX_RECENT - mark.recent.filter((id) => id >= young).length;
+    let after = mark.position ?? undefined;
+    let scanned = mark.position;
+    const rows: StoredEvent[] = [];
     for (;;) {
-      const rows = await adapter.readAfter(after === undefined ? { limit: size } : { after, limit: size });
-      for (const row of rows) {
-        if (seen.has(row.id)) continue;
-        batch.push(row);
-        if (batch.length >= size) return batch;
+      const page = await adapter.readAfter(after === undefined ? { limit: size } : { after, limit: size });
+      for (const row of page) {
+        if (unsent(row.id)) {
+          if (row.id >= young) {
+            // No room to remember it: it waits until it is older than the window.
+            if (room <= 0) return { rows, scanned };
+            room--;
+            const ahead = idTimestamp(row.id) - now;
+            if (ahead > deps.window && !warnedAhead.has(sinkId)) {
+              warnedAhead.add(sinkId);
+              deps.logger.warn(
+                `[opentrail] Event ${row.id} was made ${Math.round(ahead / 1000)}s ahead of this server's clock. ` +
+                  "A server that writes events has a fast clock: keep every server in sync with NTP.",
+              );
+            }
+          }
+          rows.push(row);
+        }
+        scanned = row.id;
+        if (rows.length >= size) return { rows, scanned };
       }
-      const last = rows[rows.length - 1];
-      if (!last || rows.length < size) return batch;
+      const last = page[page.length - 1];
+      if (!last || page.length < size) return { rows, scanned };
       after = last.id;
     }
   }
 
-  /** The mark once `sent` went out: the new position, and the recent ids within `window` of it. */
-  function markSent(mark: DeliveryMark, sent: StoredEvent[]): DeliveryMark {
-    let top: string = mark.position ?? "";
-    for (const e of sent) if (e.id > top) top = e.id;
-    const floor = idTimestamp(top) - deps.window;
+  /**
+   * The mark once `sent` went out and the read got to `scanned`: the position
+   * moves up to `scanned`, but never closer to the clock than `window`, and
+   * `recent` keeps the sent ids above it.
+   */
+  function markSent(mark: DeliveryMark, sent: StoredEvent[], scanned: string | null, now: number): DeliveryMark {
+    let position = mark.position;
+    if (scanned !== null) {
+      const settled = settledUntil(now, deps.window);
+      const top = scanned < settled ? scanned : settled;
+      if (position === null || top > position) position = top;
+    }
     const recent = new Set<string>(mark.recent);
     for (const e of sent) recent.add(e.id);
-    const kept: string[] = [...recent].filter((id) => idTimestamp(id) >= floor).sort();
     return {
       ...mark,
-      position: top,
-      recent: kept.length > MAX_RECENT ? kept.slice(kept.length - MAX_RECENT) : kept,
+      position,
+      recent: [...recent].filter((id) => position === null || id > position).sort(),
       attempts: 0,
       nextAttemptAt: null,
       lastError: null,
@@ -238,18 +301,18 @@ export function createDelivery(deps: Deps) {
 
     let mark: DeliveryMark | null = readMark(await adapter.getRow(deps.tableName, plugin.id), plugin.id, deps.logger);
     if (!mark) {
-      const now = Date.now();
-      // "now": everything already in the table counts as sent, so only new events go out.
-      const recent = sink.startFrom === "now" ? await idsSince(minIdAt(now - deps.window)) : [];
-      mark = {
-        sinkId: plugin.id,
-        position: sink.startFrom === "now" ? minIdAt(now) : null,
-        recent,
-        attempts: 0,
-        nextAttemptAt: null,
-        lastError: null,
-        updatedAt: new Date(),
-      };
+      mark =
+        sink.startFrom === "now"
+          ? await markFromNow(plugin.id, Date.now())
+          : {
+              sinkId: plugin.id,
+              position: null,
+              recent: [],
+              attempts: 0,
+              nextAttemptAt: null,
+              lastError: null,
+              updatedAt: new Date(),
+            };
       await saveMark(mark);
     }
     if (!opts.force && mark.nextAttemptAt && mark.nextAttemptAt.getTime() > Date.now()) {
@@ -270,15 +333,21 @@ export function createDelivery(deps: Deps) {
         return error ?? new Error("send failed");
       }
     };
-    const advance = async (from: DeliveryMark, rows: StoredEvent[]) => {
-      const next = markSent(from, rows);
+    const advance = async (from: DeliveryMark, rows: StoredEvent[], scanned: string | null, now: number) => {
+      const next = markSent(from, rows, scanned, now);
       await saveMark(next);
       return next;
     };
 
     for (let i = 0; i < maxBatches; i++) {
-      const batch = await nextBatch(mark, size);
+      const now = Date.now();
+      const { rows: batch, scanned } = await nextBatch(plugin.id, mark, size, now);
       if (batch.length === 0) {
+        // Nothing to send, but the position may still move up as events grow older than the window.
+        const moved = markSent(mark, [], scanned, now);
+        if (moved.position !== mark.position || moved.recent.length !== mark.recent.length) {
+          mark = await advance(mark, [], scanned, now);
+        }
         report.caughtUp = true;
         break;
       }
@@ -286,24 +355,26 @@ export function createDelivery(deps: Deps) {
       let error = await send(batch, mark.attempts + 1);
       if (error === undefined) {
         report.sent += batch.length;
-        mark = await advance(mark, batch);
+        mark = await advance(mark, batch, scanned, now);
       } else if (isRejected(error)) {
         // The receiver refused something for good. Send the batch again one
         // event at a time to find which, so one bad event doesn't hold up the rest.
         const refused = error;
         error = undefined;
-        for (const row of batch) {
+        for (const [k, row] of batch.entries()) {
+          // Every event below this one was sent already; past the last one, the read got to `scanned`.
+          const upTo = k === batch.length - 1 ? scanned : row.id;
           const single = batch.length === 1 ? refused : await send([row], mark.attempts + 1);
           if (single === undefined) {
             report.sent++;
-            mark = await advance(mark, [row]);
+            mark = await advance(mark, [row], upTo, now);
           } else if (skip && isRejected(single)) {
             report.skipped = (report.skipped ?? 0) + 1;
             deps.logger.warn(
               `[opentrail] Sink "${plugin.id}" skipped event ${row.id}: the receiver refused it (${errorText(single)}).`,
               single,
             );
-            mark = await advance(mark, [row]);
+            mark = await advance(mark, [row], upTo, now);
           } else {
             error = single;
             failed = 1;
@@ -382,7 +453,7 @@ export function createDelivery(deps: Deps) {
       });
     }
     const { readDeliveryHealth } = await import("./delivery-health");
-    return readDeliveryHealth(adapter, marks, deps.window, opts);
+    return readDeliveryHealth(adapter, marks, opts);
   }
 
   return {

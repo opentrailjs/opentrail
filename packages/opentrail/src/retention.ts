@@ -4,7 +4,7 @@
  * them.
  */
 import type { VerifyProblem } from "./checkpoint";
-import { readMark, scanStart } from "./delivery";
+import { readMark, unsentTest } from "./delivery";
 import { OpentrailError } from "./errors";
 import { generateId, minIdAt } from "./id";
 import type { RETENTION_ACTIONS, RetentionConfig } from "./retention-config";
@@ -130,7 +130,6 @@ interface CheckpointPrune {
 /** The sinks `prune()` waits for, and where their delivery marks are. */
 export interface DeliveryWait {
   tableName: string;
-  window: number;
   sinks: { id: string; startFrom?: "beginning" | "now" }[];
 }
 
@@ -353,9 +352,8 @@ export function createRetention(deps: Deps) {
 
   /**
    * For each sink, a test for the events it hasn't sent yet, read from its
-   * delivery mark: everything above its position, and the events in the
-   * look-back window it hasn't sent. A sink that never ran waits for every
-   * event, unless it starts from "now".
+   * delivery mark the way delivery reads it. A sink that never ran waits for
+   * every event, unless it starts from "now".
    */
   async function unsent(adapter: ReturnType<typeof requireAdapter>) {
     const wait = deps.delivery;
@@ -366,14 +364,7 @@ export function createRetention(deps: Deps) {
         if (sink.startFrom !== "now") tests.push({ id: sink.id, waits: () => true });
         continue;
       }
-      const position = mark.position;
-      const start = scanStart(mark, (wait as DeliveryWait).window);
-      if (position === null || start === undefined) {
-        tests.push({ id: sink.id, waits: () => true });
-        continue;
-      }
-      const recent = new Set(mark.recent);
-      tests.push({ id: sink.id, waits: (id) => id > position || (id > start && !recent.has(id)) });
+      tests.push({ id: sink.id, waits: unsentTest(mark) });
     }
     return tests;
   }
