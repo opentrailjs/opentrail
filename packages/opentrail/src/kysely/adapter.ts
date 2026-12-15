@@ -344,6 +344,20 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
         : q.onConflict((oc: AnyKysely) => oc.column(key).doUpdateSet(rest))
       ).execute();
     },
+    async updateRow(name, key, values, { where }) {
+      const { def, columns } = tableColumns(name);
+      const set = toColumns(
+        values,
+        columns.filter(([field]) => field in values),
+      );
+      const result = await db
+        .updateTable(name)
+        .set(set)
+        .where(columnName(def.primaryKey), "=", key)
+        .where(columnName(where.field), where.equals === null ? "is" : "=", where.equals)
+        .executeTakeFirst();
+      return Number(result?.numUpdatedRows ?? 0) > 0;
+    },
     schema: {
       generate: ({ tableName: name }) =>
         generateKyselySchema({ provider, tableName: name, schema: schema as Partial<OpentrailSchema> }),

@@ -123,7 +123,23 @@ opentrail({ database, plugins, delivery: { window: "2m" } });
 
 A sink remembers up to 2000 events from inside the window. Above that, about 67 events a second with the default window, newer events wait until they are older than the window before they go: a busy sink then runs up to `window` behind, and nothing is skipped. Keep your servers in sync with NTP: when an event arrives from a server whose clock is ahead by more than the window, delivery logs a warning.
 
-When you run delivery in more than one process, each one sends what it finds, so receivers may see more repeats. One worker per app is enough.
+## More than one server
+
+You can run `startDelivery()` on every server, or call `deliver()` from a cron job that sometimes overlaps itself. Only one process sends to a sink at a time. A run takes the sink, renews it while it sends, and hands it back when it ends, so the next run can be on any server. A process that finds the sink taken leaves it alone, and its report says so:
+
+```ts
+// { sinks: [{ id: "webhook", sent: 0, caughtUp: false, busy: true }] }
+```
+
+The worker doesn't treat a busy sink as behind: it waits `every` and looks again.
+
+When a process stops answering in the middle of a run, another one takes the sink over once `lease` has passed, 1 minute by default. If the first process then wakes up, it finds the sink taken, logs a warning and stops without saving its mark, so the events it sent since its last save may arrive twice. Make the lease longer than the longest your sink's `send` can take:
+
+```ts
+opentrail({ database, plugins, delivery: { lease: "5m" } });
+```
+
+Each sink's row in the mark table says which process has it, in two columns: `lease_token`, new on every write by that process, and `lease_until`. A process saves the sink's mark only while the token is still the one it wrote, so a process that lost the sink can't write over the mark of the one that took it. If you made the mark table before these columns existed, add them: with Kysely, run `opentrail migrate`; with Drizzle or Prisma, run `opentrail generate` again and make a migration from the new schema. Lease times come from each server's clock, which is one more reason to keep them in sync. The memory, Drizzle, Prisma and Kysely adapters can do this. A [custom adapter](/docs/adapters) needs `updateRow` for it; without it, delivery warns once and each process sends what it finds, so run delivery in one process only.
 
 ## Webhook sink
 

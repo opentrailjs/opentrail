@@ -16,6 +16,13 @@ export interface DeliveryOptions {
    * than this after it was made is not sent. Default `"30s"`.
    */
   window?: Duration;
+  /**
+   * How long one process keeps a sink to itself. A run takes the sink, renews
+   * it while it sends, and hands it back when it ends, so two processes never
+   * send to the same sink at once. A process that stops answering mid-run loses
+   * the sink to another after this long. Default `"1m"`.
+   */
+  lease?: Duration;
 }
 
 export interface DeliverOptions {
@@ -43,6 +50,11 @@ export interface SinkReport {
   retryAt?: Date;
   /** `true` when the sink was skipped because its next try isn't due yet. `error` is then the last one, not a new one. */
   waiting?: boolean;
+  /**
+   * `true` when another process was sending to this sink, so this call left
+   * it alone, or stopped once it found another process had taken it over.
+   */
+  busy?: boolean;
 }
 
 export interface DeliveryReport {
@@ -85,6 +97,8 @@ const MAX_ERROR_LENGTH = 250;
 const SAVE_EVERY = 1000;
 /** The longest wait a sink's `retryAfter` can ask for. */
 const MAX_RETRY_AFTER = 24 * 60 * 60 * 1000;
+/** Thrown inside a run when another process took its sink over. */
+const LOST = Symbol("lease lost");
 
 /**
  * The delivery mark row, as the core uses it.
@@ -115,6 +129,8 @@ interface Deps {
   plugins: readonly OpentrailPlugin[];
   tableName: string;
   window: number;
+  /** How long a process keeps a sink without renewing. */
+  lease: number;
   logger: Logger;
   ensureInit(): Promise<void>;
   /** Turns stored rows into the events a sink gets. Default: `fromStoredEvent`. */
@@ -177,6 +193,7 @@ function errorText(error: unknown): string {
  */
 export function createDelivery(deps: Deps) {
   const sinks = deps.plugins.filter((p): p is OpentrailPlugin & { sink: OpentrailSink } => Boolean(p.sink));
+  if (!(deps.lease > 0)) throw new OpentrailError("CONFIG", "delivery.lease must be longer than 0.");
   let queue: Promise<unknown> = Promise.resolve();
 
   function requireAdapter() {
@@ -190,9 +207,24 @@ export function createDelivery(deps: Deps) {
     return adapter as Required<Pick<OpentrailAdapter, "readAfter" | "getRow" | "upsertRow">> & OpentrailAdapter;
   }
 
+  /** Saves the mark with upsertRow, for an adapter without updateRow. */
   async function saveMark(mark: DeliveryMark): Promise<void> {
     const adapter = requireAdapter();
     await adapter.upsertRow(deps.tableName, { ...mark, recent: [...mark.recent] });
+  }
+
+  /** A sink's mark before its first run. */
+  async function firstMark(plugin: OpentrailPlugin & { sink: OpentrailSink }): Promise<DeliveryMark> {
+    if (plugin.sink.startFrom === "now") return markFromNow(plugin.id, Date.now());
+    return {
+      sinkId: plugin.id,
+      position: null,
+      recent: [],
+      attempts: 0,
+      nextAttemptAt: null,
+      lastError: null,
+      updatedAt: new Date(),
+    };
   }
 
   /**
@@ -295,37 +327,156 @@ export function createDelivery(deps: Deps) {
     };
   }
 
+  /**
+   * Which process sends to a sink is kept on the sink's own mark row:
+   * `leaseToken` is new on every write by that process, and `leaseUntil` says
+   * until when it has the sink. Every write while sending is one `updateRow`
+   * that expects the token this process wrote last, so a process that lost the
+   * sink can't write over the mark of the one that took it.
+   */
+  interface Lease {
+    token: string;
+    renewedAt: number;
+  }
+  let warnedNoLease = false;
+
+  /** The adapter, when it can hand a sink to one process at a time. Warns once when it can't. */
+  function leaseAdapter() {
+    const { adapter } = deps;
+    if (adapter.updateRow && adapter.insertRow && adapter.getRow) {
+      return adapter as Required<Pick<OpentrailAdapter, "updateRow" | "insertRow" | "getRow">>;
+    }
+    if (!warnedNoLease) {
+      warnedNoLease = true;
+      deps.logger.warn(
+        `[opentrail] The ${adapter.id} adapter has no updateRow, so delivery can't keep two processes from sending to the same sink. Run deliver() or startDelivery() in one process only.`,
+      );
+    }
+    return null;
+  }
+
+  /** Until when another process has the sink, or 0 when no process has it. */
+  function heldUntil(row: Record<string, unknown>): number {
+    const v = row.leaseUntil;
+    if (v === null || v === undefined) return 0;
+    return (v instanceof Date ? v : new Date(v as string)).getTime();
+  }
+
+  /** Takes the sink for this run and returns its mark, or null while another process has it. */
+  async function takeLease(
+    plugin: OpentrailPlugin & { sink: OpentrailSink },
+    stored: Record<string, unknown> | null,
+  ): Promise<{ lease: Lease; mark: DeliveryMark } | null> {
+    const adapter = leaseAdapter() as NonNullable<ReturnType<typeof leaseAdapter>>;
+    const token = crypto.randomUUID();
+    const now = Date.now();
+    const values = { leaseToken: token, leaseUntil: new Date(now + deps.lease) };
+    let row = stored;
+    if (row) {
+      if (heldUntil(row) > now) return null;
+      // Free, or held by a process that stopped renewing: take it, unless another process just did.
+      const current = typeof row.leaseToken === "string" ? row.leaseToken : null;
+      const taken = await adapter.updateRow(deps.tableName, plugin.id, values, {
+        where: { field: "leaseToken", equals: current },
+      });
+      if (!taken) return null;
+    } else {
+      // The first run for this sink: write its first mark, holding the sink, unless another process just did.
+      const mark = await firstMark(plugin);
+      await adapter.insertRow(deps.tableName, { ...mark, recent: [...mark.recent], ...values });
+      row = await adapter.getRow(deps.tableName, plugin.id);
+      if (row?.leaseToken !== token) return null;
+    }
+    // Every write changes the token, so the row read before taking the sink still holds its mark.
+    return { lease: { token, renewedAt: now }, mark: readMark(row, plugin.id, deps.logger) as DeliveryMark };
+  }
+
+  /**
+   * Renews the lease until `until`, or with `null` hands the sink back, and
+   * saves `mark` in the same write. Returns false when another process took the sink.
+   */
+  async function writeLease(sinkId: string, lease: Lease, until: Date | null, mark?: DeliveryMark): Promise<boolean> {
+    const adapter = leaseAdapter() as NonNullable<ReturnType<typeof leaseAdapter>>;
+    const token = crypto.randomUUID();
+    const now = Date.now();
+    const values: Record<string, unknown> = { leaseToken: token, leaseUntil: until };
+    if (mark) {
+      const { sinkId: _key, ...fields } = mark;
+      Object.assign(values, fields, { recent: [...mark.recent] });
+    }
+    const written = await adapter.updateRow(deps.tableName, sinkId, values, {
+      where: { field: "leaseToken", equals: lease.token },
+    });
+    if (written) {
+      lease.token = token;
+      lease.renewedAt = now;
+    }
+    return written;
+  }
+
+  /** Runs one sink, if no other process is sending to it. */
   async function runSink(plugin: OpentrailPlugin & { sink: OpentrailSink }, opts: DeliverOptions): Promise<SinkReport> {
     const adapter = requireAdapter();
+    const report: SinkReport = { id: plugin.id, sent: 0, caughtUp: false };
+    const stored = await adapter.getRow(deps.tableName, plugin.id);
+    let mark = readMark(stored, plugin.id, deps.logger);
+    if (mark && !opts.force && mark.nextAttemptAt && mark.nextAttemptAt.getTime() > Date.now()) {
+      report.retryAt = mark.nextAttemptAt;
+      report.waiting = true;
+      if (mark.lastError) report.error = new Error(mark.lastError);
+      return report;
+    }
+    let lease: Lease | undefined;
+    if (leaseAdapter()) {
+      const taken = await takeLease(plugin, stored);
+      if (!taken) return { ...report, busy: true };
+      ({ lease, mark } = taken);
+    }
+    try {
+      await sendSink(plugin, opts, report, mark, lease);
+      return report;
+    } catch (error) {
+      if (error !== LOST) throw error;
+      report.busy = true;
+      deps.logger.warn(
+        `[opentrail] Sink "${plugin.id}": another process took over sending, because this run went longer than the lease (${deps.lease}ms) without renewing it. This run stops here; events it sent since its last save may go out twice.`,
+      );
+      return report;
+    } finally {
+      // Hand the sink back, so the next run can be in any process. If this fails, it frees itself after the lease.
+      if (lease) await writeLease(plugin.id, lease, null).catch(() => {});
+    }
+  }
+
+  /** Sends what the sink has waiting, counting into `report`. Throws LOST when another process took the sink over. */
+  async function sendSink(
+    plugin: OpentrailPlugin & { sink: OpentrailSink },
+    opts: DeliverOptions,
+    report: SinkReport,
+    start: DeliveryMark | null,
+    lease: Lease | undefined,
+  ): Promise<void> {
     const { sink } = plugin;
     const size = Math.max(1, Math.floor(sink.batchSize ?? DEFAULT_BATCH));
     const maxBatches = Math.max(1, Math.floor(opts.maxBatches ?? DEFAULT_MAX_BATCHES));
     const base = parseDuration(sink.retry?.base ?? "1s", `Sink "${plugin.id}" retry.base`);
     const max = parseDuration(sink.retry?.max ?? "5m", `Sink "${plugin.id}" retry.max`);
     const skip = sink.onRejected === "skip";
-    const report: SinkReport = { id: plugin.id, sent: 0, caughtUp: false };
+    /** Renews the lease once a third of it has passed. Throws LOST when another process took the sink over. */
+    const keep = async () => {
+      if (!lease || Date.now() - lease.renewedAt < deps.lease / 3) return;
+      if (!(await writeLease(plugin.id, lease, new Date(Date.now() + deps.lease)))) throw LOST;
+    };
+    /** Saves the mark. With a lease, only while this run still has the sink, and renewing it. */
+    const save = async (next: DeliveryMark) => {
+      if (!lease) return saveMark(next);
+      if (!(await writeLease(plugin.id, lease, new Date(Date.now() + deps.lease), next))) throw LOST;
+    };
 
-    let mark: DeliveryMark | null = readMark(await adapter.getRow(deps.tableName, plugin.id), plugin.id, deps.logger);
+    let mark = start;
     if (!mark) {
-      mark =
-        sink.startFrom === "now"
-          ? await markFromNow(plugin.id, Date.now())
-          : {
-              sinkId: plugin.id,
-              position: null,
-              recent: [],
-              attempts: 0,
-              nextAttemptAt: null,
-              lastError: null,
-              updatedAt: new Date(),
-            };
-      await saveMark(mark);
-    }
-    if (!opts.force && mark.nextAttemptAt && mark.nextAttemptAt.getTime() > Date.now()) {
-      report.retryAt = mark.nextAttemptAt;
-      report.waiting = true;
-      if (mark.lastError) report.error = new Error(mark.lastError);
-      return report;
+      mark = await firstMark(plugin);
+      await save(mark);
     }
 
     /** Sends `rows`; returns the error, if `send` threw. */
@@ -346,7 +497,7 @@ export function createDelivery(deps: Deps) {
     const advance = async (from: DeliveryMark, rows: StoredEvent[], scanned: string | null, now: number) => {
       const next = markSent(from, rows, scanned, now);
       if (Date.now() - savedAt >= SAVE_EVERY) {
-        await saveMark(next);
+        await save(next);
         savedAt = Date.now();
         unsaved = false;
       } else {
@@ -357,6 +508,7 @@ export function createDelivery(deps: Deps) {
 
     try {
       for (let i = 0; i < maxBatches; i++) {
+        await keep();
         const now = Date.now();
         const { rows: batch, scanned } = await nextBatch(plugin.id, mark, size, now);
         if (batch.length === 0) {
@@ -411,7 +563,7 @@ export function createDelivery(deps: Deps) {
             lastError: errorText(error),
             updatedAt: new Date(),
           };
-          await saveMark(mark);
+          await save(mark);
           unsaved = false;
           report.error = error;
           report.retryAt = mark.nextAttemptAt as Date;
@@ -422,20 +574,21 @@ export function createDelivery(deps: Deps) {
             `[opentrail] Sink "${plugin.id}" failed to send ${failed} events (try ${attempts}). Trying again in ${Math.round(wait / 1000)}s.${refusal}`,
             error,
           );
-          return report;
+          return;
         }
         if (batch.length < size) {
           report.caughtUp = true;
           break;
         }
       }
+      if (unsaved) await save(mark);
     } catch (error) {
+      // The mark now belongs to the process that took the sink over: leave it alone.
+      if (error === LOST) throw error;
       // Keep what was sent before the error, if the database still takes it.
-      if (unsaved) await saveMark(mark).catch(() => {});
+      if (unsaved) await save(mark).catch(() => {});
       throw error;
     }
-    if (unsaved) await saveMark(mark);
-    return report;
   }
 
   function chooseSinks(ids: string[] | undefined) {
@@ -497,11 +650,12 @@ export function createDelivery(deps: Deps) {
 
       const loop = async () => {
         while (!stopped) {
-          // A sink that sent maxBatches and has more waiting runs again at once, without waiting \`every\`.
+          // A sink that sent maxBatches and has more waiting runs again at once, without waiting `every`.
+          // One another process is sending to doesn't count: that process is on it.
           let behind = false;
           const run = deliverQueued(opts).then(
             async (report) => {
-              behind = report.sinks.some((s) => !s.caughtUp && s.error === undefined && !s.waiting);
+              behind = report.sinks.some((s) => !s.caughtUp && s.error === undefined && !s.waiting && !s.busy);
               try {
                 await opts.onReport?.(report);
               } catch (error) {

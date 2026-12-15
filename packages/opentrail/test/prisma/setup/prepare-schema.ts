@@ -18,6 +18,8 @@ export const OUTBOX_SCHEMA: OpentrailSchema = {
         nextAttemptAt: { type: "date" },
         lastError: { type: "string" },
         updatedAt: { type: "date", required: true },
+        leaseToken: { type: "string" },
+        leaseUntil: { type: "date" },
       },
     },
   },

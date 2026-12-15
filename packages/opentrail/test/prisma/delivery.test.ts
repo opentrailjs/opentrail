@@ -1,7 +1,8 @@
 import { afterAll, describe, expect, it } from "vitest";
-import { definePlugin, opentrail, opentrailSchema } from "../../src/index";
+import { definePlugin, type OpentrailPlugin, opentrail, opentrailSchema } from "../../src/index";
 import { prismaAdapter } from "../../src/prisma/index";
 import type { AuditEvent } from "../../src/types";
+import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
 import { OUTBOX_SCHEMA } from "./setup/prepare-schema";
 
@@ -58,6 +59,23 @@ for (const target of testDatabases) {
   };
 
   describe(`delivery with Prisma on ${target.name}`, () => {
+    it("updateRow changes a mark only while a field still holds the value", async () => {
+      const { audit } = await setup();
+      await checkUpdateRow(audit.options.database, "outbox_delivery");
+    });
+
+    it("sends each event once when two processes deliver at the same time", async () => {
+      const { prisma } = await setup();
+      const make = (sink: OpentrailPlugin) =>
+        opentrail({
+          database: prismaAdapter(prisma, { tableName: "outbox_event" }),
+          plugins: [region, sink],
+          delivery: { tableName: "outbox_delivery" },
+          logger: { warn: () => {} },
+        });
+      await checkOneSender(make, 10);
+    });
+
     it("stores plugin columns and reads them back", async () => {
       const { audit } = await setup();
       const reviewedAt = new Date("2026-12-01T10:00:00.123Z");

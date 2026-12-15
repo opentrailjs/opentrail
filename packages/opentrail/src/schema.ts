@@ -64,6 +64,10 @@ export function deliveryTable(): TableDef {
       nextAttemptAt: { type: "date" },
       lastError: { type: "string" },
       updatedAt: { type: "date", required: true },
+      /** New on every write by the process sending to this sink, so only one process sends to it at a time. */
+      leaseToken: { type: "string" },
+      /** Until when that process has the sink. Empty when no process has it. */
+      leaseUntil: { type: "date" },
     },
   };
 }

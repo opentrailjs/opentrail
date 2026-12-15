@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, lt, lte, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNull, lt, lte, or, type SQL, sql } from "drizzle-orm";
 import { checkMaxParameters, chunks } from "../adapter";
 import {
   type AdapterOptions,
@@ -195,6 +195,27 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
       const insert = db.insert(t).values(row);
       if (provider === "mysql") await insert.onDuplicateKeyUpdate({ set: rest });
       else await insert.onConflictDoUpdate({ target: t[def.primaryKey], set: rest });
+    },
+    async updateRow(name, key, values, { where }) {
+      const { t, def } = pluginTableFor(name);
+      const update = db
+        .update(t)
+        .set(values)
+        .where(
+          and(
+            eq(t[def.primaryKey], key),
+            where.equals === null ? isNull(t[where.field]) : eq(t[where.field], where.equals),
+          ),
+        );
+      if (provider !== "mysql") {
+        // The rows it changed, read back: every Postgres and SQLite driver returns those the same way.
+        return (await update.returning({ key: t[def.primaryKey] })).length > 0;
+      }
+      const changed = affectedRows(await update, -1);
+      if (changed < 0) {
+        throw new Error("[opentrail] The MySQL driver didn't say how many rows the update changed.");
+      }
+      return changed > 0;
     },
     schema: {
       generate: ({ tableName: name }) => generateDrizzleSchema({ provider, tableName: name, schema }),

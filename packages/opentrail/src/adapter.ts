@@ -7,6 +7,7 @@ import type {
   OpentrailAdapter,
   OpentrailSchema,
   RowReadOptions,
+  RowUpdateOptions,
   StoredEvent,
 } from "./types";
 
@@ -64,6 +65,12 @@ export interface CreateAdapterConfig {
   readRows?(table: string, opts: RowReadOptions): Promise<Record<string, unknown>[]>;
   /** Inserts one row of a plugin table, keeping the stored row when the key is taken. */
   insertRow?(table: string, row: Record<string, unknown>, opts: { tx?: unknown }): Promise<void>;
+  /**
+   * Sets `values` on the row with this key only while `where.field` holds
+   * `where.equals`, in one statement, and returns whether it changed a row.
+   * See `OpentrailAdapter.updateRow`.
+   */
+  updateRow?(table: string, key: string, values: Record<string, unknown>, opts: RowUpdateOptions): Promise<boolean>;
   /** Deletes the events with these ids (at most 500 at a time) and returns how many were deleted. Used by retention. */
   deleteEvents?(ids: string[], opts: { tableName: string }): Promise<number>;
 }
@@ -218,7 +225,7 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
     },
   };
   if (config.schema) adapter.schema = config.schema;
-  const { readAfter, getRow, upsertRow, readRows, insertRow, getByIdempotencyKeys, deleteEvents } = config;
+  const { readAfter, getRow, upsertRow, readRows, insertRow, updateRow, getByIdempotencyKeys, deleteEvents } = config;
   const idBatch = Math.min(ID_BATCH, checkMaxParameters(config.maxParameters, ID_BATCH));
   if (deleteEvents) {
     adapter.deleteEvents = async (ids) => {
@@ -276,6 +283,24 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
   if (insertRow) {
     adapter.insertRow = async (table, row, opts) => {
       await insertRow(table, encodeRow(table, row), { tx: opts?.tx });
+    };
+  }
+  if (updateRow) {
+    adapter.updateRow = async (table, key, values, opts) => {
+      const def = tableDef(table);
+      const where = def.fields[opts.where.field];
+      if (where?.type !== "string" || opts.where.field === def.primaryKey) {
+        throw new Error(
+          `[opentrail] updateRow needs a string field of "${table}" other than its key, not "${opts.where.field}".`,
+        );
+      }
+      const out: Record<string, unknown> = {};
+      for (const [name, value] of Object.entries(values)) {
+        const fd = def.fields[name];
+        if (!fd || name === def.primaryKey) throw new Error(`[opentrail] updateRow can't set "${name}" of "${table}".`);
+        out[name] = encodeValue(fd, value, json, dates);
+      }
+      return updateRow(table, key, out, { where: opts.where });
     };
   }
   return adapter;

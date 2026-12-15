@@ -259,6 +259,19 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       const { [def.primaryKey]: _key, ...update } = data;
       await d.upsert({ where: { [def.primaryKey]: row[def.primaryKey] }, create: data, update });
     },
+    async updateRow(table, key, values, { where }) {
+      const { d, def } = pluginTable(table);
+      const data: Record<string, unknown> = { ...values };
+      // As in upsertRow: a null Json field is left out, so it keeps its value.
+      for (const [field, f] of Object.entries(def.fields)) {
+        if (f.type === "json" && data[field] === null) delete data[field];
+      }
+      const { count } = await d.updateMany({
+        where: { [def.primaryKey]: key, [where.field]: where.equals },
+        data,
+      });
+      return Number(count) > 0;
+    },
     schema: {
       generate: ({ tableName }) => generatePrismaModel({ provider, tableName, modelName: model, schema }),
       model,

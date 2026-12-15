@@ -2,9 +2,10 @@ import { afterAll, describe, expect, it } from "vitest";
 import { pluginTable } from "../../src/drizzle/fields";
 import { drizzleAdapter } from "../../src/drizzle/index";
 import { auditTable } from "../../src/drizzle/schema";
-import { definePlugin, opentrail, opentrailSchema, rejected } from "../../src/index";
+import { definePlugin, type OpentrailPlugin, opentrail, opentrailSchema, rejected } from "../../src/index";
 import { toStoredEvent } from "../../src/stored";
 import type { AuditEvent } from "../../src/types";
+import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
 import { idAt } from "../core/old-events";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
 
@@ -66,6 +67,23 @@ for (const target of testDatabases) {
   };
 
   describe(`delivery with Drizzle on ${target.name}`, () => {
+    it("updateRow changes a mark only while a field still holds the value", async () => {
+      const { audit } = await setup();
+      await checkUpdateRow(audit.options.database, MARKS);
+    });
+
+    it("sends each event once when two processes deliver at the same time", async () => {
+      const { db } = await setup();
+      const make = (sink: OpentrailPlugin) =>
+        opentrail({
+          database: drizzleAdapter(db, { tableName: TABLE }),
+          plugins: [region, sink],
+          delivery: { tableName: MARKS },
+          logger: { warn: () => {} },
+        });
+      await checkOneSender(make, 10);
+    });
+
     it("stores plugin columns and reads them back", async () => {
       const { audit } = await setup();
       const reviewedAt = new Date("2026-12-01T10:00:00.123Z");

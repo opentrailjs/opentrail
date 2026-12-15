@@ -9,6 +9,7 @@ import { definePlugin, type OpentrailSink } from "../../src/plugin";
 import { deliveryTable, opentrailSchema } from "../../src/schema";
 import { toStoredEvent } from "../../src/stored";
 import type { AuditEvent, StoredEvent } from "../../src/types";
+import { checkUpdateRow } from "./lease-checks";
 
 /** An event id made at `ms`, which generateId can't do for a time in the past. */
 function idAt(ms: number): string {
@@ -473,6 +474,150 @@ describe("saving the mark", () => {
     await audit.deliver({ force: true });
     expect(new Set(flaky.ids()).size).toBe(12);
     expect(flaky.ids()).toHaveLength(12);
+  });
+});
+
+describe("several processes", () => {
+  /** Two instances on one database, as two servers would be. Their sinks have one id and one receiver. */
+  function twoProcesses(options: { send?: () => Promise<unknown>; lease?: string } = {}) {
+    const database = memoryAdapter();
+    const received: string[] = [];
+    const make = () => {
+      const logger = { warn: vi.fn() };
+      const plugin = definePlugin({
+        id: "recorder",
+        sink: {
+          batchSize: 3,
+          retry: { base: 0, max: 0 },
+          async send(events) {
+            await options.send?.();
+            received.push(...events.map((e) => e.id));
+          },
+        },
+      });
+      const delivery = options.lease ? { window: "30s", lease: options.lease } : { window: "30s" };
+      return { audit: opentrail({ database, plugins: [plugin], logger, delivery: delivery as never }), logger };
+    };
+    const a = make();
+    const b = make();
+    const log = (n: number) =>
+      Promise.all(
+        Array.from({ length: n }, (_, i) =>
+          a.audit.log({ action: "invoice.updated", target: { type: "invoice", id: `inv_${i}` } }),
+        ),
+      );
+    return { database, received, a, b, log };
+  }
+
+  /** A send that waits, the first time only, until `release()`. */
+  function stuckOnce() {
+    let release = () => {};
+    const stuck = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let first = true;
+    const send = async () => {
+      if (!first) return;
+      first = false;
+      await stuck;
+    };
+    return { send, release: () => release() };
+  }
+
+  it("sends each event once when two processes deliver at the same time", async () => {
+    const { a, b, received, log } = twoProcesses({ send: () => sleep(10) });
+    await log(9);
+    const reports = (await Promise.all([a.audit.deliver(), b.audit.deliver()])).map((r) => r.sinks[0]);
+    expect(received).toHaveLength(9);
+    expect(new Set(received).size).toBe(9);
+    expect(reports.filter((r) => r?.busy)).toEqual([{ id: "recorder", sent: 0, caughtUp: false, busy: true }]);
+    expect(reports.find((r) => !r?.busy)).toMatchObject({ sent: 9, caughtUp: true });
+  });
+
+  it("hands the sink back after each run, so the next run can be in any process", async () => {
+    const { a, b, received, log } = twoProcesses();
+    await log(3);
+    expect((await a.audit.deliver()).sinks[0]).toMatchObject({ sent: 3, caughtUp: true });
+    await log(2);
+    expect((await b.audit.deliver()).sinks[0]).toMatchObject({ sent: 2, caughtUp: true });
+    expect(new Set(received).size).toBe(5);
+    expect(received).toHaveLength(5);
+  });
+
+  it("keeps the sink while a long run goes on, so no other process takes it", async () => {
+    const { a, b, received, log } = twoProcesses({ lease: "150ms", send: () => sleep(30) });
+    await log(24);
+    // Eight batches of 3, at least 30ms each: the run outlasts the first lease.
+    const running = a.audit.deliver();
+    await sleep(190);
+    expect((await b.audit.deliver()).sinks[0]).toMatchObject({ sent: 0, busy: true });
+    expect((await running).sinks[0]).toMatchObject({ sent: 24, caughtUp: true });
+    expect(received).toHaveLength(24);
+  });
+
+  it("takes over from a process that stopped answering, which then stops without saving", async () => {
+    const stuck = stuckOnce();
+    const { a, b, received, log } = twoProcesses({ lease: "100ms", send: stuck.send });
+    await log(6);
+    const running = a.audit.deliver();
+    await sleep(20);
+    expect((await b.audit.deliver()).sinks[0]).toMatchObject({ sent: 0, busy: true });
+    // A can't renew while its send hangs, so its lease runs out.
+    await sleep(120);
+    expect((await b.audit.deliver()).sinks[0]).toMatchObject({ sent: 6, caughtUp: true });
+    stuck.release();
+    // A's batch went out late, a second time. A sees it lost the sink and stops.
+    expect((await running).sinks[0]).toMatchObject({ sent: 3, busy: true });
+    expect(a.logger.warn).toHaveBeenCalledWith(expect.stringMatching(/another process took over/));
+    expect(received).toHaveLength(9);
+    // A didn't save its older mark over B's: nothing goes out again.
+    expect((await b.audit.deliver()).sinks[0]).toMatchObject({ sent: 0, caughtUp: true });
+  });
+
+  it("doesn't count a sink another process is sending as behind", async () => {
+    const stuck = stuckOnce();
+    const { a, b, log } = twoProcesses({ send: stuck.send });
+    await log(3);
+    const running = b.audit.deliver();
+    await sleep(10);
+    const reports: DeliveryReport[] = [];
+    const worker = a.audit.startDelivery({ every: "1h", onReport: (r) => void reports.push(r) });
+    await sleep(30);
+    await worker.stop();
+    stuck.release();
+    await running;
+    expect(reports.map((r) => r.sinks[0])).toEqual([{ id: "recorder", sent: 0, caughtUp: false, busy: true }]);
+  });
+
+  it("warns once when the adapter can't keep other processes off a sink", async () => {
+    const r = recorder();
+    const database = memoryAdapter();
+    delete (database as { updateRow?: unknown }).updateRow;
+    const logger = { warn: vi.fn() };
+    const audit = opentrail({ database, plugins: [r.plugin], logger });
+    await audit.log({ action: "invoice.updated" });
+    await audit.deliver();
+    await audit.deliver();
+    const warnings = logger.warn.mock.calls.filter(([m]) => /updateRow/.test(String(m)));
+    expect(warnings).toHaveLength(1);
+    expect(r.ids()).toHaveLength(1);
+  });
+
+  it("updateRow changes a row only while a field still holds the value", async () => {
+    const { audit } = setup(recorder().plugin);
+    await checkUpdateRow(audit.options.database, "audit_delivery");
+  });
+
+  it("keeps one row per sink in the mark table, which says who is sending", async () => {
+    const { a, b, database, log } = twoProcesses();
+    await log(2);
+    await a.audit.deliver();
+    await b.audit.deliver();
+    const rows = await database.readRows?.("audit_delivery", { limit: 10 });
+    expect(rows?.map((r) => r.sinkId)).toEqual(["recorder"]);
+    // Handed back after the run: no process has it.
+    expect(rows?.[0]).toMatchObject({ leaseUntil: null, attempts: 0 });
+    expect(rows?.[0]?.leaseToken).toEqual(expect.any(String));
   });
 });
 

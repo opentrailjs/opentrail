@@ -754,6 +754,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     plugins,
     tableName: deliveryTable,
     window: deliveryWindow,
+    lease: parseDuration(options.delivery?.lease ?? "1m", "delivery.lease"),
     logger,
     ensureInit,
     toEvents: copies,

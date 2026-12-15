@@ -122,6 +122,12 @@ export function memoryAdapter(): MemoryAdapter {
       }
       t.set(String(row[pk]), structuredClone(row));
     },
+    async updateRow(table, key, values, { where }) {
+      const found = tables.get(table)?.get(key);
+      if (!found || (found[where.field] ?? null) !== where.equals) return false;
+      Object.assign(found, structuredClone(values));
+      return true;
+    },
   });
   return {
     ...base,

@@ -191,10 +191,24 @@ export interface OpentrailAdapter {
    */
   insertRow?(table: string, row: Record<string, unknown>, opts?: { tx?: unknown }): Promise<void>;
   /**
+   * Changes some fields of one row of a plugin table, but only while the
+   * string field `where.field` still holds `where.equals` (`null`: is empty),
+   * in one statement.
+   * Returns `true` when it wrote the row, even with values it already had,
+   * and `false` when no row has that key or the field holds something else. Used by delivery, so that only one
+   * process sends to a sink at a time.
+   */
+  updateRow?(table: string, key: string, values: Record<string, unknown>, opts: RowUpdateOptions): Promise<boolean>;
+  /**
    * Deletes the events with these ids and returns how many were deleted. Used
    * only by retention (`audit.prune()`), never by `log()` or the feed.
    */
   deleteEvents?(ids: string[]): Promise<number>;
+}
+
+/** The condition for `updateRow`: the row changes only while `field` holds `equals`, or is empty when it is `null`. */
+export interface RowUpdateOptions {
+  where: { field: string; equals: string | null };
 }
 
 /** Which rows of a plugin table `readRows` returns. */

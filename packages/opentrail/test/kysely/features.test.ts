@@ -1,9 +1,16 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { appendOnlyGuard } from "../../src/guard";
 import { idTimestamp, minIdAt } from "../../src/id";
-import { definePlugin, type OpentrailOptions, opentrail, type StoredEvent } from "../../src/index";
+import {
+  definePlugin,
+  type OpentrailOptions,
+  type OpentrailPlugin,
+  opentrail,
+  type StoredEvent,
+} from "../../src/index";
 import { kyselyAdapter } from "../../src/kysely/index";
 import type { AuditEvent } from "../../src/types";
+import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
 import { oldEvents } from "../core/old-events";
 import { type KyselyTestDatabase, kyselyDatabases, openKysely } from "./setup/databases";
 
@@ -110,6 +117,30 @@ for (const target of kyselyDatabases) {
         region: "eu-west",
         flagged: false,
       });
+    });
+
+    it("updateRow changes a mark only while a field still holds the value", async () => {
+      const audit = await fresh(
+        { plugins: [region, sinkPlugin().plugin], delivery: { tableName: "k_delivery" }, logger: { warn: () => {} } },
+        "k_event",
+      );
+      await checkUpdateRow(audit.options.database, "k_delivery");
+    });
+
+    it("sends each event once when two processes deliver at the same time", async () => {
+      await fresh(
+        { plugins: [region, sinkPlugin().plugin], delivery: { tableName: "k_delivery" }, logger: { warn: () => {} } },
+        "k_event",
+      );
+      const { db } = await connect();
+      const make = (sink: OpentrailPlugin) =>
+        opentrail({
+          database: kyselyAdapter(db, { tableName: "k_event" }),
+          plugins: [region, sink],
+          delivery: { tableName: "k_delivery" },
+          logger: { warn: () => {} },
+        });
+      await checkOneSender(make, 10);
     });
 
     it("delivers every event once and catches up after a failure", async () => {

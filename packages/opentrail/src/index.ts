@@ -109,6 +109,7 @@ export type {
   Outcome,
   RequestContext,
   RowReadOptions,
+  RowUpdateOptions,
   StoredEvent,
   TableDef,
   Target,
