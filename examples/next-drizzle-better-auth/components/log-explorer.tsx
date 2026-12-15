@@ -138,15 +138,19 @@ export function LogExplorer({ client, showOrganization = false, className, ...op
   const { filters, setFilters, clearFilters, feed, selected } = explorer;
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState(false);
+  // The last file was cut: more events matched than one file holds.
+  const [cut, setCut] = useState<{ count: number; nextCursor: string } | null>(null);
   const narrow = (patch: Partial<ExplorerFilters>) => {
     setFilters(patch);
     explorer.select(null);
   };
-  const download = async () => {
+  const download = async (cursor?: string) => {
     setDownloading(true);
     setDownloadError(false);
+    setCut(null);
     try {
-      await explorer.download("csv");
+      const file = await explorer.download("csv", cursor);
+      if (file.nextCursor) setCut({ count: file.count, nextCursor: file.nextCursor });
     } catch {
       setDownloadError(true);
     } finally {
@@ -234,6 +238,20 @@ export function LogExplorer({ client, showOrganization = false, className, ...op
       {downloadError && (
         <p role="alert" className="text-sm text-destructive">
           Couldn't download the events.
+        </p>
+      )}
+      {cut && (
+        <p role="status" className="text-sm text-muted-foreground">
+          The file has the newest {cut.count.toLocaleString()} events that match. Narrow the filters, or{" "}
+          <button
+            type="button"
+            className="underline underline-offset-4"
+            disabled={downloading}
+            onClick={() => void download(cut.nextCursor)}
+          >
+            download the next part
+          </button>
+          .
         </p>
       )}
       {chips.length > 0 && (

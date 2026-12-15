@@ -73,6 +73,43 @@ export function csvRow(e: AuditEvent): string {
   return `${values.map(csvCell).join(",")}\r\n`;
 }
 
+/** An export read in full: what `GET {basePath}/export` answers with. */
+export interface ExportFile {
+  body: string;
+  /** Events in the file. */
+  count: number;
+  /** Set when more events matched than the file holds: pass it as `cursor` for the next part. */
+  nextCursor?: string;
+}
+
+/**
+ * Reads up to `max` events into one file before anything is sent, so a
+ * database error answers as an error and not as a file cut short, and the
+ * answer can say whether events were left out. Only for a bounded `max`:
+ * `exportStream` writes any number as it reads them.
+ */
+export async function exportFile(
+  format: ExportFormat,
+  max: number,
+  pageSize: number,
+  next: (cursor: string | undefined, limit: number) => Promise<{ events: AuditEvent[]; nextCursor?: string }>,
+): Promise<ExportFile> {
+  if (format !== "csv" && format !== "ndjson") {
+    throw new OpentrailError("INVALID_QUERY", 'format must be "csv" or "ndjson".');
+  }
+  const parts: string[] = format === "csv" ? [`\uFEFF${CSV_COLUMNS.join(",")}\r\n`] : [];
+  let count = 0;
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await next(cursor, Math.min(pageSize, max - count));
+    for (const e of page.events) parts.push(format === "csv" ? csvRow(e) : `${JSON.stringify(e)}\n`);
+    count += page.events.length;
+    cursor = page.nextCursor;
+    if (!cursor || page.events.length === 0) return { body: parts.join(""), count };
+    if (count >= max) return { body: parts.join(""), count, nextCursor: cursor };
+  }
+}
+
 /**
  * Turns pages of events into a byte stream. `next(cursor)` returns one page
  * and the cursor for the one after it. Pages are read as the stream is read.

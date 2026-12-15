@@ -185,12 +185,31 @@ describe("LogExplorer", () => {
     await waitFor(() => expect(result.current.feed.events).toHaveLength(1));
     let file: Blob | undefined;
     await act(async () => {
-      file = await result.current.download("ndjson");
+      file = (await result.current.download("ndjson")).file;
     });
     expect(
       urls(handler).some((u) => u.includes("/export?") && u.includes("outcome=failure") && u.includes("format=ndjson")),
     ).toBe(true);
     expect((await file?.text())?.trim().split("\n")).toHaveLength(1);
+  });
+
+  it("says when a downloaded file was cut, and downloads the next part", async () => {
+    const { client, handler } = await setup();
+    // As if more events matched than one file holds: the server cuts every file at 2 here.
+    const wrapped = handler.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+    handler.mockImplementation((url: string, init?: RequestInit) =>
+      wrapped(url.includes("/export?") ? `${url}&limit=2` : url, init),
+    );
+    render(<LogExplorer client={client} searchDelay={0} />);
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    fireEvent.click(screen.getByRole("button", { name: "Download CSV" }));
+    const note = await screen.findByRole("status");
+    expect(note.textContent).toContain("The file has the newest 2 events that match.");
+    fireEvent.click(within(note).getByRole("button", { name: "download the next part" }));
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+    const exports = urls(handler).filter((u) => u.includes("/export?"));
+    expect(exports).toHaveLength(2);
+    expect(exports[1]).toContain("cursor=");
   });
 
   it("tells the app about filter changes, e.g. to keep them in the URL", async () => {

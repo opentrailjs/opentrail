@@ -321,11 +321,33 @@ describe("createOpentrailClient", () => {
     await audit.log({ action: "invoice.created", actor: abebe, target: invoice, organizationId: "org_a" });
     await audit.log({ action: "invoice.created", actor: abebe, target: invoice, organizationId: "org_b" });
     const csv = await client.download({ action: "invoice.created" });
-    expect(csv.type).toContain("text/csv");
-    expect((await csv.text()).trim().split("\r\n")).toHaveLength(2);
+    expect(csv.file.type).toContain("text/csv");
+    expect(csv.count).toBe(1);
+    expect(csv.nextCursor).toBeUndefined();
+    expect((await csv.file.text()).trim().split("\r\n")).toHaveLength(2);
     const nd = await client.download({}, { format: "ndjson" });
-    expect(JSON.parse((await nd.text()).trim()).organizationId).toBe("org_a");
+    expect(JSON.parse((await nd.file.text()).trim()).organizationId).toBe("org_a");
     const { client: refused } = setup(() => false);
     await expect(refused.download()).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
+  });
+
+  it("downloads a large export in parts, newest first", async () => {
+    const { audit, client } = setup(() => ({ organizationId: "org_a" }));
+    for (let i = 0; i < 3; i++) {
+      await audit.log({
+        action: "invoice.created",
+        actor: abebe,
+        target: { type: "invoice", id: `${i}` },
+        organizationId: "org_a",
+      });
+    }
+    const first = await client.download({ limit: 2 }, { format: "ndjson" });
+    expect(first.count).toBe(2);
+    expect(first.nextCursor).toEqual(expect.any(String));
+    const rest = await client.download({ limit: 2, cursor: first.nextCursor }, { format: "ndjson" });
+    expect(rest).toMatchObject({ count: 1 });
+    expect(rest.nextCursor).toBeUndefined();
+    const lines = [...(await first.file.text()).trim().split("\n"), (await rest.file.text()).trim()];
+    expect(lines.map((l) => JSON.parse(l).target.id)).toEqual(["2", "1", "0"]);
   });
 });

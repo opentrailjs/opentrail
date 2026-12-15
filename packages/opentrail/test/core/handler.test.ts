@@ -517,6 +517,51 @@ describe("explorer filters", () => {
     expect(((await res.json()) as { error: { message: string } }).error.message).toMatch(/^limit/);
   });
 
+  it("says when the export was cut, and goes on from its cursor", async () => {
+    const { audit } = setup({ authorize: () => ({ all: true }) });
+    for (let i = 0; i < 5; i++) await audit.log({ action: "report.generated", target: { type: "report", id: `${i}` } });
+    const ids: string[] = [];
+    let cursor: string | null = null;
+    const counts: string[] = [];
+    for (let part = 0; part < 4; part++) {
+      const res = await audit.handler(
+        get(`/api/audit/export?format=ndjson&limit=2${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`),
+      );
+      expect(res.status).toBe(200);
+      counts.push(res.headers.get("opentrail-export-count") as string);
+      ids.push(
+        ...(await res.text())
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l).target.id),
+      );
+      cursor = res.headers.get("opentrail-next-cursor");
+      if (!cursor) break;
+    }
+    // Newest first, in three parts: the last one has no cursor, because nothing was left out.
+    expect(counts).toEqual(["2", "2", "1"]);
+    expect(ids).toEqual(["4", "3", "2", "1", "0"]);
+    const all = await audit.handler(get("/api/audit/export?format=ndjson"));
+    expect(all.headers.get("opentrail-export-count")).toBe("5");
+    expect(all.headers.get("opentrail-next-cursor")).toBeNull();
+  });
+
+  it("answers 500, not a cut file with 200, when the database fails partway", async () => {
+    const database = memoryAdapter();
+    const audit = opentrail({ database, authorize: () => ({ all: true }), logger: { warn: vi.fn() } });
+    await audit.logMany(Array.from({ length: 150 }, () => ({ action: "report.generated" })));
+    const query = database.query.bind(database);
+    let calls = 0;
+    database.query = async (q) => {
+      if (++calls === 2) throw new Error("connection lost");
+      return query(q);
+    };
+    const res = await audit.handler(get("/api/audit/export?format=ndjson"));
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ error: { code: "INTERNAL_ERROR" } });
+  });
+
   it("starts a CSV with a byte order mark, so spreadsheets read UTF-8 text such as Amharic", async () => {
     const { audit } = setup({ authorize: () => ({ all: true }) });
     await audit.log({ action: "report.generated", actor: { type: "user", id: "u1", name: "አበበ" } });

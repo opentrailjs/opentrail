@@ -36,6 +36,23 @@ export interface FeedParams<A extends string = string> {
   cursor?: string;
 }
 
+/** Filters for `client.download()`: the feed's, with `limit` as the most events in the file. */
+export interface DownloadParams<A extends string = string> extends Omit<FeedParams<A>, "limit"> {
+  /** Most events in the file, up to 10,000, the most one file holds. */
+  limit?: number;
+  /** `nextCursor` of a file that was cut, for the next part. */
+  cursor?: string;
+}
+
+/** What `client.download()` returns. */
+export interface DownloadedFile {
+  file: Blob;
+  /** Events in the file. */
+  count: number;
+  /** Set when more events matched than the file holds: pass it as `cursor` for the next part. */
+  nextCursor?: string;
+}
+
 export interface RequestOptions {
   signal?: AbortSignal;
 }
@@ -61,17 +78,19 @@ export interface OpentrailClient<A extends string = string> {
   /** Every action from `defineActions`, with its wording, for a filter list. `authorize` sees the endpoint `"actions"`. */
   actions(options?: RequestOptions): Promise<ActionMap>;
   /**
-   * The events that match, as a CSV or NDJSON file from `GET {basePath}/export`
-   * (up to 10,000 events). `authorize` sees the endpoint `"export"`.
+   * The events that match, newest first, as a CSV or NDJSON file from
+   * `GET {basePath}/export`. One file holds up to 10,000 events; when more
+   * match, `nextCursor` is set, and passing it as `cursor` gets the next part.
+   * `authorize` sees the endpoint `"export"`.
    *
    * ```ts
-   * const file = await opentrailClient.download({ organizationId }, { format: "csv" });
+   * const { file, count, nextCursor } = await opentrailClient.download({ organizationId }, { format: "csv" });
    * ```
    */
   download(
-    params?: Omit<FeedParams<A>, "cursor" | "limit">,
+    params?: DownloadParams<A>,
     options?: RequestOptions & { format?: "csv" | "ndjson" },
-  ): Promise<Blob>;
+  ): Promise<DownloadedFile>;
   /** Calls a plugin endpoint, e.g. `client.$fetch("/stats")`, and returns its JSON. */
   $fetch<T = unknown>(
     path: string,
@@ -145,13 +164,14 @@ export function createOpentrailClient<F = unknown>(options: OpentrailClientOptio
       search?: URLSearchParams;
       body?: unknown;
       signal?: AbortSignal | undefined;
-      blob?: boolean;
+      /** Return the response itself when it succeeded, for a file. */
+      raw?: boolean;
     },
   ): Promise<T> {
     const doFetch = options.fetch ?? globalThis.fetch;
     const extra = typeof options.headers === "function" ? await options.headers() : options.headers;
     const headers = new Headers(extra);
-    headers.set("accept", init.blob ? "*/*" : "application/json");
+    headers.set("accept", init.raw ? "*/*" : "application/json");
     if (init.body !== undefined) headers.set("content-type", "application/json");
     const qs = init.search?.toString();
     const url = `${baseURL}${path.startsWith("/") ? path : `/${path}`}${qs ? `?${qs}` : ""}`;
@@ -170,7 +190,7 @@ export function createOpentrailClient<F = unknown>(options: OpentrailClientOptio
       throw new OpentrailClientError("Could not reach the audit endpoint.", 0, "NETWORK_ERROR");
     }
 
-    if (init.blob && res.ok) return (await res.blob()) as T;
+    if (init.raw && res.ok) return res as T;
     const text = await res.text();
     let body: unknown;
     try {
@@ -211,10 +231,17 @@ export function createOpentrailClient<F = unknown>(options: OpentrailClientOptio
     async actions(opts) {
       return (await request<ActionsResponse>("/actions", { signal: opts?.signal })).actions ?? {};
     },
-    download(params, opts) {
+    async download(params, opts) {
       const search = feedSearchParams(params as FeedParams | undefined);
       search.set("format", opts?.format ?? "csv");
-      return request<Blob>("/export", { search, signal: opts?.signal, blob: true });
+      const res = await request<Response>("/export", { search, signal: opts?.signal, raw: true });
+      const file: DownloadedFile = {
+        file: await res.blob(),
+        count: Number(res.headers.get("opentrail-export-count") ?? 0),
+      };
+      const next = res.headers.get("opentrail-next-cursor");
+      if (next) file.nextCursor = next;
+      return file;
     },
     $fetch(path, opts) {
       return request(path, {

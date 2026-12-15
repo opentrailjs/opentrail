@@ -894,7 +894,13 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         logger,
         query: async (q) => audit.query(q as QueryInput<ActionName<O>>),
         get: async (id) => audit.get(id),
-        export: async ({ format, max, ...q }) => exportEvents({ ...(q as QueryInput<string>), format, max }),
+        export: async ({ format, max, ...q }) => {
+          const filters = q as QueryInput<string>;
+          normalizeQuery({ ...filters, limit: MAX_LIMIT });
+          return (await import("./export")).exportFile(format, max, MAX_LIMIT, (cursor, limit) =>
+            audit.query({ ...filters, limit, cursor: cursor ?? filters.cursor } as QueryInput<ActionName<O>>),
+          );
+        },
       }),
     ));
 

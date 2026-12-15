@@ -1,5 +1,6 @@
 import type { ActionMap } from "./actions";
 import { OpentrailError } from "./errors";
+import type { ExportFile } from "./export";
 import type { Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
 import type { ActorType, AuditEvent, Outcome } from "./types";
 
@@ -138,11 +139,15 @@ interface HandlerDeps {
   logger: Logger;
   query(q: ScopedQuery): Promise<{ events: AuditEvent[]; nextCursor?: string }>;
   get(id: string): Promise<AuditEvent | null>;
-  /** Streams events for `GET {basePath}/export`. */
-  export?(q: ScopedQuery & { format: "csv" | "ndjson"; max: number }): Promise<ReadableStream<Uint8Array>>;
+  /** Reads the events for `GET {basePath}/export` into one file. */
+  export?(q: ScopedQuery & { format: "csv" | "ndjson"; max: number }): Promise<ExportFile>;
 }
 
-/** Most events one request to `GET {basePath}/export` returns. Export more with `audit.export()` on the server. */
+/**
+ * Most events one request to `GET {basePath}/export` returns. When more
+ * match, the answer has an `opentrail-next-cursor` header for the next part.
+ * Export any number with `audit.export()` on the server.
+ */
 export const MAX_EXPORT_EVENTS = 10_000;
 
 const ACTOR_TYPES: readonly ActorType[] = ["user", "system", "api_key", "agent"];
@@ -454,15 +459,19 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
       const format = query.format ?? "csv";
       const { limit, cursor, ...q } = applyScope(toScopedQuery(query), scope);
       const max = Math.min(limit ?? MAX_EXPORT_EVENTS, MAX_EXPORT_EVENTS);
-      const body = await deps.export({ ...q, ...(cursor !== undefined ? { cursor } : {}), format, max });
+      // Read in full before answering: a database error then answers 500, not a file cut short with 200.
+      const file = await deps.export({ ...q, ...(cursor !== undefined ? { cursor } : {}), format, max });
       const day = new Date().toISOString().slice(0, 10);
-      return new Response(body, {
-        headers: {
-          "content-type": format === "csv" ? "text/csv; charset=utf-8" : "application/x-ndjson; charset=utf-8",
-          "content-disposition": `attachment; filename="audit-events-${day}.${format}"`,
-          "cache-control": "no-store",
-        },
-      });
+      const headers: Record<string, string> = {
+        "content-type": format === "csv" ? "text/csv; charset=utf-8" : "application/x-ndjson; charset=utf-8",
+        "content-disposition": `attachment; filename="audit-events-${day}.${format}"`,
+        "cache-control": "no-store",
+        "opentrail-export-count": String(file.count),
+        "access-control-expose-headers": "opentrail-export-count, opentrail-next-cursor",
+      };
+      // More events matched than one file holds: the next part starts from this cursor.
+      if (file.nextCursor) headers["opentrail-next-cursor"] = file.nextCursor;
+      return new Response(file.body, { headers });
     }
 
     if (sub === "/actions") {

@@ -176,11 +176,18 @@ From the CLI:
 
 ### Let people download their own events
 
-`audit.handler` serves `GET {basePath}/export?format=csv`, with the same query parameters as the feed. `authorize` sees `endpoint: "export"`, and the organization or actor it returns is forced in, as for the feed. One request returns up to 10,000 events.
+`audit.handler` serves `GET {basePath}/export?format=csv`, with the same query parameters as the feed. `authorize` sees `endpoint: "export"`, and the organization or actor it returns is forced in, as for the feed.
+
+One file holds up to 10,000 events, newest first; `limit` asks for fewer. The answer is read in full before it is sent, so a database error answers 500, never a file cut short. Its `opentrail-export-count` header says how many events are in it. When more matched, it also has `opentrail-next-cursor`: pass that as `cursor` for the next part.
 
 ```ts
-const file = await opentrailClient.download({ organizationId }, { format: "csv" });
+const { file, count, nextCursor } = await opentrailClient.download({ organizationId }, { format: "csv" });
+if (nextCursor) {
+  const next = await opentrailClient.download({ organizationId, cursor: nextCursor }, { format: "csv" });
+}
 ```
+
+The [log explorer](/docs/explorer) says when a file was cut and offers the next part. For any number of events in one file, use `audit.export()` on the server.
 
 ## Your own adapter
 

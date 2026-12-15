@@ -1,6 +1,8 @@
 export type { ActionMap, AuditEvent, Changes } from "../index";
 export {
   createOpentrailClient,
+  type DownloadedFile,
+  type DownloadParams,
   type EventResult,
   type FeedPage,
   type FeedParams,

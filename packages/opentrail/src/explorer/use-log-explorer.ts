@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ActionMap, ActorType, AuditEvent, Outcome } from "../index";
-import type { FeedParams, OpentrailClient } from "../react/client";
+import type { DownloadedFile, FeedParams, OpentrailClient } from "../react/client";
 import { humanize } from "../react/format";
 import { type UseActivityResult, useActivity } from "../react/use-activity";
 
@@ -102,8 +102,12 @@ export interface UseLogExplorerResult {
   /** The event open in the detail view. */
   selected: AuditEvent | null;
   select(event: AuditEvent | null): void;
-  /** Downloads the events that match the filters (up to 10,000) as a file. Returns the file too. */
-  download(format?: "csv" | "ndjson"): Promise<Blob>;
+  /**
+   * Saves the events that match the filters as a file, newest first, and
+   * returns it. One file holds up to 10,000 events: when more match, the result
+   * has `nextCursor`, and `download(format, nextCursor)` saves the next part.
+   */
+  download(format?: "csv" | "ndjson", cursor?: string): Promise<DownloadedFile>;
 }
 
 function clean(filters: ExplorerFilters): ExplorerFilters {
@@ -204,10 +208,13 @@ export function useLogExplorer(options: UseLogExplorerOptions): UseLogExplorerRe
   }, [defined, feed.actions, filters.action]);
 
   const download = useCallback(
-    async (format: "csv" | "ndjson" = "csv") => {
-      const blob = await client.download(params, { format });
-      saveFile(blob, `audit-events-${new Date().toISOString().slice(0, 10)}.${format}`);
-      return blob;
+    async (format: "csv" | "ndjson" = "csv", cursor?: string) => {
+      // The page size is for the list, not for the file.
+      const { limit: _limit, ...filters } = params;
+      const result = await client.download(cursor ? { ...filters, cursor } : filters, { format });
+      const part = cursor ? "-next" : "";
+      saveFile(result.file, `audit-events-${new Date().toISOString().slice(0, 10)}${part}.${format}`);
+      return result;
     },
     [client, params],
   );

@@ -177,12 +177,16 @@ export function LogExplorer({
   const { filters, setFilters, clearFilters, feed, selected } = explorer;
   const [downloading, setDownloading] = useState(false);
   const [downloadFailed, setDownloadFailed] = useState(false);
+  // The last file was cut: more events matched than one file holds.
+  const [cut, setCut] = useState<{ format: "csv" | "ndjson"; count: number; nextCursor: string } | null>(null);
 
-  const download = async (format: "csv" | "ndjson") => {
+  const download = async (format: "csv" | "ndjson", cursor?: string) => {
     setDownloading(true);
     setDownloadFailed(false);
+    setCut(null);
     try {
-      await explorer.download(format);
+      const file = await explorer.download(format, cursor);
+      if (file.nextCursor) setCut({ format, count: file.count, nextCursor: file.nextCursor });
     } catch {
       setDownloadFailed(true);
     } finally {
@@ -351,6 +355,20 @@ export function LogExplorer({
       {downloadFailed && (
         <p data-opentrail="explorer-state" data-state="error" role="alert">
           Couldn't download the events.
+        </p>
+      )}
+      {cut && (
+        <p data-opentrail="explorer-state" data-state="cut" role="status">
+          The file has the newest {cut.count.toLocaleString(locale)} events that match. Narrow the filters, or{" "}
+          <button
+            type="button"
+            data-opentrail="explorer-download-next"
+            disabled={downloading}
+            onClick={() => void download(cut.format, cut.nextCursor)}
+          >
+            download the next part
+          </button>
+          .
         </p>
       )}
       {chips.length > 0 && (
