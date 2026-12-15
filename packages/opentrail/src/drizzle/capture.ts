@@ -9,6 +9,7 @@ import {
   is,
   or,
   Param,
+  Placeholder,
   SQL,
   type Table,
 } from "drizzle-orm";
@@ -412,7 +413,64 @@ async function captureChange(
   return result;
 }
 
+// ---------- prepared statements ----------
+
+function placeholderValue(placeholder: Placeholder, values: Record<string, unknown>): unknown {
+  if (!(placeholder.name in values)) throw new Error(`No value for placeholder "${placeholder.name}" was provided`);
+  return values[placeholder.name];
+}
+
+/** A copy of a query part with each `sql.placeholder()` replaced by the value a prepared statement runs with. */
+function fill(value: unknown, values: Record<string, unknown>): unknown {
+  if (is(value, Placeholder)) return new Param(placeholderValue(value, values));
+  if (is(value, Param) && is(value.value, Placeholder)) {
+    return new Param(placeholderValue(value.value, values), value.encoder);
+  }
+  if (is(value, SQL)) {
+    return Object.assign(Object.create(Object.getPrototypeOf(value)), value, {
+      queryChunks: value.queryChunks.map((chunk) => fill(chunk, values)),
+    }) as SQL;
+  }
+  if (Array.isArray(value)) return value.map((v) => fill(v, values));
+  return value;
+}
+
+/** The builder as one run of its prepared statement sees it: placeholders filled in. */
+function withValues(builder: AnyDrizzle, values: Record<string, unknown> = {}): AnyDrizzle {
+  const cfg = builder.config;
+  const config = { ...cfg };
+  if (cfg.where) config.where = fill(cfg.where, values);
+  if (is(cfg.limit, Placeholder)) config.limit = placeholderValue(cfg.limit, values);
+  if (Array.isArray(cfg.values)) {
+    config.values = cfg.values.map((row: Row) =>
+      Object.fromEntries(Object.entries(row).map(([k, v]) => [k, fill(v, values)])),
+    );
+  }
+  return { config, dialect: builder.dialect };
+}
+
+function syncError(info: TableInfo, kind: string, method: string): OpentrailError {
+  return new OpentrailError(
+    "CONFIG",
+    `Opentrail records writes to "${info.name}" only when the query is awaited. ` +
+      `Use \`await db.${kind}(...)\` or \`await prepared.execute()\` instead of .${method}() with a synchronous SQLite driver.`,
+  );
+}
+
 // ---------- insert ----------
+
+/** Fills $defaultFn primary keys now (Drizzle would do it while building the SQL), so we know the ids. */
+function fillDefaultKeys(info: TableInfo, values: Record<string, unknown>[]): void {
+  for (const row of values) {
+    for (const p of info.pk) {
+      const col = p.column as AnyDrizzle;
+      if (row[p.key] === undefined && typeof col.defaultFn === "function") {
+        const v = col.defaultFn();
+        row[p.key] = is(v, SQL) ? v : new Param(v, p.column);
+      }
+    }
+  }
+}
 
 function paramValue(value: unknown): { known: boolean; value?: unknown } {
   if (is(value, Param)) {
@@ -484,16 +542,7 @@ async function captureInsert(
   if (!values || cfg.select || (cfg.withList?.length ?? 0) > 0) return summary("insert from a select or a WITH clause");
   if (values.length > shared.maxRows) return summary(`more than ${shared.maxRows} rows`, values.length);
 
-  // Fill $defaultFn primary keys now (Drizzle would do it while building the SQL), so we know the ids.
-  for (const row of values) {
-    for (const p of info.pk) {
-      const col = p.column as AnyDrizzle;
-      if (row[p.key] === undefined && typeof col.defaultFn === "function") {
-        const v = col.defaultFn();
-        row[p.key] = is(v, SQL) ? v : new Param(v, p.column);
-      }
-    }
-  }
+  fillDefaultKeys(info, values);
   const given = values.map((row) => info.pk.map((p) => paramValue(row[p.key])));
   const allKnown = given.every((k) => k.every((v) => v.known));
   const keys = allKnown ? given.map((k) => k.map((v) => v.value)) : undefined;
@@ -642,14 +691,27 @@ function wrapBuilder(
         }
         if (typeof prop === "string" && EXEC_METHODS.has(prop)) {
           return (...args: unknown[]) => {
-            if (prop !== "execute" && scope.raw.resultKind === "sync") {
-              throw new OpentrailError(
-                "CONFIG",
-                `Opentrail records writes to "${info.name}" only when the query is awaited. ` +
-                  `Use \`await db.${kind}(...)\` instead of .${prop}() with a synchronous SQLite driver.`,
-              );
-            }
+            if (prop !== "execute" && scope.raw.resultKind === "sync") throw syncError(info, kind, prop);
             return capture(target, () => value.apply(target, args));
+          };
+        }
+        if (prop === "prepare") {
+          return (...args: unknown[]) => {
+            // Drizzle builds the SQL now, so default keys are filled first: the statement and its events share them.
+            if (kind === "insert" && Array.isArray(target.config.values)) fillDefaultKeys(info, target.config.values);
+            const prepared = value.apply(target, args) as object;
+            // Each run reads the rows with the placeholder values it was given.
+            return new Proxy(prepared, {
+              get(p: AnyDrizzle, method) {
+                const run = Reflect.get(p, method, p);
+                if (typeof run !== "function") return run;
+                if (typeof method !== "string" || !EXEC_METHODS.has(method)) return run.bind(p);
+                return (values?: Record<string, unknown>, ...rest: unknown[]) => {
+                  if (method !== "execute" && scope.raw.resultKind === "sync") throw syncError(info, kind, method);
+                  return capture(withValues(target, values), () => run.call(p, values, ...rest));
+                };
+              },
+            });
           };
         }
       }
@@ -740,8 +802,11 @@ function wrapWith(shared: Shared, holder: object, scope: Scope): object {
  * transaction (and the rows are locked with `FOR UPDATE` on Postgres and
  * MySQL), so they commit or roll back together.
  *
- * Not recorded: raw SQL (`db.execute`), prepared statements, `db.batch()`,
- * migrations and changes made outside the app.
+ * Prepared statements are recorded too: each run reads the rows with the
+ * placeholder values it was given.
+ *
+ * Not recorded: raw SQL (`db.execute`), `db.batch()`, migrations and
+ * changes made outside the app.
  */
 export function withAudit<TDb extends object>(db: TDb, audit: Opentrail<AnyDrizzle>, options: WithAuditOptions): TDb {
   const maxRows = options.maxRows ?? 100;

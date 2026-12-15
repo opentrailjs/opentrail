@@ -433,6 +433,40 @@ for (const target of testDatabases) {
       expect((await all()).map((e) => e.action)).toEqual(["invoice.created"]);
     });
 
+    it("records writes made with prepared statements", async () => {
+      const insert = db
+        .insert(schema.invoices)
+        .values({ id: sql.placeholder("id"), number: sql.placeholder("number"), customer: "Abebe", amount: 100 })
+        .prepare("insert_invoice");
+      await insert.execute({ id: "inv_p1", number: "INV-P1" });
+      await insert.execute({ id: "inv_p2", number: "INV-P2" });
+      const update = db
+        .update(schema.invoices)
+        .set({ amount: sql.placeholder("amount") })
+        .where(eq(schema.invoices.id, sql.placeholder("id")))
+        .prepare("update_invoice");
+      await update.execute({ id: "inv_p1", amount: 150 });
+      const remove = db
+        .delete(schema.invoices)
+        .where(inArray(schema.invoices.id, [sql.placeholder("id"), "nobody"]))
+        .prepare("delete_invoice");
+      await remove.execute({ id: "inv_p2" });
+      const events = await all();
+      expect(events.map((e) => [e.action, e.target?.id])).toEqual([
+        ["invoice.created", "inv_p1"],
+        ["invoice.created", "inv_p2"],
+        ["invoice.updated", "inv_p1"],
+        ["invoice.deleted", "inv_p2"],
+      ]);
+      expect(events[0]?.changes?.number).toEqual({ before: null, after: "INV-P1" });
+      expect(events[2]?.changes).toEqual({ amount: { before: 100, after: 150 } });
+      expect(events[3]?.changes?.number).toEqual({ before: "INV-P2", after: null });
+      if (target.name.includes("better-sqlite3")) {
+        // A synchronous call can't wait for the event: it says so instead of skipping it.
+        expect(() => update.run({ id: "inv_p1", amount: 1 })).toThrow("only when the query is awaited");
+      }
+    });
+
     it("uses inArray filters and deletes of many rows", async () => {
       await raw.insert(schema.invoices).values([
         { id: "inv_a", ...newInvoice() },
