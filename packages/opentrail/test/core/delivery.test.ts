@@ -442,6 +442,58 @@ describe("a broken delivery mark", () => {
   });
 });
 
+describe("several sinks", () => {
+  it("runs them side by side, so a slow one doesn't hold up the rest", async () => {
+    const order: string[] = [];
+    let fastSent = () => {};
+    const fastCalled = new Promise<void>((resolve) => {
+      fastSent = resolve;
+    });
+    const slow = definePlugin({
+      id: "slow",
+      sink: {
+        async send() {
+          order.push("slow started");
+          // Sent one after the other, the fast sink would only start after this gives up.
+          await Promise.race([fastCalled, new Promise((resolve) => setTimeout(resolve, 500))]);
+          order.push("slow done");
+        },
+      },
+    });
+    const fast = definePlugin({
+      id: "fast",
+      sink: {
+        async send() {
+          order.push("fast sent");
+          fastSent();
+        },
+      },
+    });
+    const { audit, log } = setup(slow as never, fast as never);
+    await log(2);
+    const report = await audit.deliver();
+    expect(order).toEqual(["slow started", "fast sent", "slow done"]);
+    expect(report.sinks.map((s) => [s.id, s.sent])).toEqual([
+      ["slow", 2],
+      ["fast", 2],
+    ]);
+  });
+
+  it("finishes the other sinks when one can't read its mark, then throws", async () => {
+    const r = recorder("fine");
+    const broken = recorder("broken");
+    const { audit, database, log } = setup(broken.plugin, r.plugin);
+    await log(2);
+    const getRow = database.getRow?.bind(database);
+    database.getRow = async (table, key, opts) => {
+      if (key === "broken") throw new Error("the database is down for this row");
+      return (await getRow?.(table, key, opts)) ?? null;
+    };
+    await expect(audit.deliver()).rejects.toThrow(/down for this row/);
+    expect(r.ids()).toHaveLength(2);
+  });
+});
+
 describe("audit.startDelivery()", () => {
   it("delivers on a timer until stopped", async () => {
     const r = recorder();

@@ -430,9 +430,11 @@ export function createDelivery(deps: Deps) {
     if (sinks.length === 0) return { sinks: [] };
     requireAdapter();
     const chosen = chooseSinks(opts.sinks);
-    const reports: SinkReport[] = [];
-    for (const s of chosen) reports.push(await runSink(s, opts));
-    return { sinks: reports };
+    // Side by side, so a slow or failing sink doesn't hold up the others. Each has its own mark.
+    const runs = await Promise.allSettled(chosen.map((s) => runSink(s, opts)));
+    const thrown = runs.find((r): r is PromiseRejectedResult => r.status === "rejected");
+    if (thrown) throw thrown.reason;
+    return { sinks: runs.map((r) => (r as PromiseFulfilledResult<SinkReport>).value) };
   }
 
   /** Runs one delivery at a time in this process; a call made during a run waits for it. */

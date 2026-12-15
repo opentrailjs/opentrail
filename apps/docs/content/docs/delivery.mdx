@@ -55,7 +55,7 @@ export async function GET() {
 
 ## Failures and catch-up
 
-When a sink fails, its mark stays where it was and the run moves on to the next sink. The same batch is sent again on a later run, after a wait that doubles from 1 second up to 5 minutes. Later events wait behind it. When a receiver is down for an hour, nothing is lost: once it is back, the sink sends everything from its mark until it has caught up. [Retention](/docs/retention#events-a-sink-hasnt-sent) waits for it too: `prune()` keeps old events a sink hasn't sent yet. The mark row also keeps the number of failed tries and the last error, for your own alerts.
+Sinks run side by side, each with its own mark, so a slow or failing sink doesn't hold up the others. When a sink fails, its mark stays where it was. The same batch is sent again on a later run, after a wait that doubles from 1 second up to 5 minutes. Later events wait behind it. When a receiver is down for an hour, nothing is lost: once it is back, the sink sends everything from its mark until it has caught up. [Retention](/docs/retention#events-a-sink-hasnt-sent) waits for it too: `prune()` keeps old events a sink hasn't sent yet. The mark row also keeps the number of failed tries and the last error, for your own alerts.
 
 ```ts
 webhookSink({ url, retry: { base: "2s", max: "10m" } });
