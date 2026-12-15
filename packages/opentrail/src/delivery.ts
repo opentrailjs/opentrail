@@ -81,6 +81,8 @@ export const MAX_RECENT = 2000;
 const DEFAULT_BATCH = 100;
 const DEFAULT_MAX_BATCHES = 50;
 const MAX_ERROR_LENGTH = 250;
+/** While a run sends batch after batch, the mark is saved at most this often, and always when the run ends. */
+const SAVE_EVERY = 1000;
 /** The longest wait a sink's `retryAfter` can ask for. */
 const MAX_RETRY_AFTER = 24 * 60 * 60 * 1000;
 
@@ -337,84 +339,102 @@ export function createDelivery(deps: Deps) {
         return error ?? new Error("send failed");
       }
     };
+    // The mark holds up to MAX_RECENT ids, so it isn't written after every batch. A crash
+    // before the next save sends those batches again, which at-least-once allows.
+    let savedAt = Date.now();
+    let unsaved = false;
     const advance = async (from: DeliveryMark, rows: StoredEvent[], scanned: string | null, now: number) => {
       const next = markSent(from, rows, scanned, now);
-      await saveMark(next);
+      if (Date.now() - savedAt >= SAVE_EVERY) {
+        await saveMark(next);
+        savedAt = Date.now();
+        unsaved = false;
+      } else {
+        unsaved = true;
+      }
       return next;
     };
 
-    for (let i = 0; i < maxBatches; i++) {
-      const now = Date.now();
-      const { rows: batch, scanned } = await nextBatch(plugin.id, mark, size, now);
-      if (batch.length === 0) {
-        // Nothing to send, but the position may still move up as events grow older than the window.
-        const moved = markSent(mark, [], scanned, now);
-        if (moved.position !== mark.position || moved.recent.length !== mark.recent.length) {
-          mark = await advance(mark, [], scanned, now);
+    try {
+      for (let i = 0; i < maxBatches; i++) {
+        const now = Date.now();
+        const { rows: batch, scanned } = await nextBatch(plugin.id, mark, size, now);
+        if (batch.length === 0) {
+          // Nothing to send, but the position may still move up as events grow older than the window.
+          const moved = markSent(mark, [], scanned, now);
+          if (moved.position !== mark.position || moved.recent.length !== mark.recent.length) {
+            mark = await advance(mark, [], scanned, now);
+          }
+          report.caughtUp = true;
+          break;
         }
-        report.caughtUp = true;
-        break;
-      }
-      let failed = batch.length;
-      let error = await send(batch, mark.attempts + 1);
-      if (error === undefined) {
-        report.sent += batch.length;
-        mark = await advance(mark, batch, scanned, now);
-      } else if (isRejected(error)) {
-        // The receiver refused something for good. Send the batch again one
-        // event at a time to find which, so one bad event doesn't hold up the rest.
-        const refused = error;
-        error = undefined;
-        for (const [k, row] of batch.entries()) {
-          // Every event below this one was sent already; past the last one, the read got to `scanned`.
-          const upTo = k === batch.length - 1 ? scanned : row.id;
-          const single = batch.length === 1 ? refused : await send([row], mark.attempts + 1);
-          if (single === undefined) {
-            report.sent++;
-            mark = await advance(mark, [row], upTo, now);
-          } else if (skip && isRejected(single)) {
-            report.skipped = (report.skipped ?? 0) + 1;
-            deps.logger.warn(
-              `[opentrail] Sink "${plugin.id}" skipped event ${row.id}: the receiver refused it (${errorText(single)}).`,
-              single,
-            );
-            mark = await advance(mark, [row], upTo, now);
-          } else {
-            error = single;
-            failed = 1;
-            break;
+        let failed = batch.length;
+        let error = await send(batch, mark.attempts + 1);
+        if (error === undefined) {
+          report.sent += batch.length;
+          mark = await advance(mark, batch, scanned, now);
+        } else if (isRejected(error)) {
+          // The receiver refused something for good. Send the batch again one
+          // event at a time to find which, so one bad event doesn't hold up the rest.
+          const refused = error;
+          error = undefined;
+          for (const [k, row] of batch.entries()) {
+            // Every event below this one was sent already; past the last one, the read got to `scanned`.
+            const upTo = k === batch.length - 1 ? scanned : row.id;
+            const single = batch.length === 1 ? refused : await send([row], mark.attempts + 1);
+            if (single === undefined) {
+              report.sent++;
+              mark = await advance(mark, [row], upTo, now);
+            } else if (skip && isRejected(single)) {
+              report.skipped = (report.skipped ?? 0) + 1;
+              deps.logger.warn(
+                `[opentrail] Sink "${plugin.id}" skipped event ${row.id}: the receiver refused it (${errorText(single)}).`,
+                single,
+              );
+              mark = await advance(mark, [row], upTo, now);
+            } else {
+              error = single;
+              failed = 1;
+              break;
+            }
           }
         }
+        if (error !== undefined) {
+          const attempts = mark.attempts + 1;
+          const backoff = Math.min(max, base * 2 ** (attempts - 1));
+          // The receiver may ask for a longer wait, for example with Retry-After.
+          const wait = Math.max(backoff, Math.min(retryAfterOf(error) ?? 0, MAX_RETRY_AFTER));
+          mark = {
+            ...mark,
+            attempts,
+            nextAttemptAt: new Date(Date.now() + wait),
+            lastError: errorText(error),
+            updatedAt: new Date(),
+          };
+          await saveMark(mark);
+          unsaved = false;
+          report.error = error;
+          report.retryAt = mark.nextAttemptAt as Date;
+          const refusal = isRejected(error)
+            ? ' The receiver refused it for good; set onRejected: "skip" to pass over such events.'
+            : "";
+          deps.logger.warn(
+            `[opentrail] Sink "${plugin.id}" failed to send ${failed} events (try ${attempts}). Trying again in ${Math.round(wait / 1000)}s.${refusal}`,
+            error,
+          );
+          return report;
+        }
+        if (batch.length < size) {
+          report.caughtUp = true;
+          break;
+        }
       }
-      if (error !== undefined) {
-        const attempts = mark.attempts + 1;
-        const backoff = Math.min(max, base * 2 ** (attempts - 1));
-        // The receiver may ask for a longer wait, for example with Retry-After.
-        const wait = Math.max(backoff, Math.min(retryAfterOf(error) ?? 0, MAX_RETRY_AFTER));
-        mark = {
-          ...mark,
-          attempts,
-          nextAttemptAt: new Date(Date.now() + wait),
-          lastError: errorText(error),
-          updatedAt: new Date(),
-        };
-        await saveMark(mark);
-        report.error = error;
-        report.retryAt = mark.nextAttemptAt as Date;
-        const refusal = isRejected(error)
-          ? ' The receiver refused it for good; set onRejected: "skip" to pass over such events.'
-          : "";
-        deps.logger.warn(
-          `[opentrail] Sink "${plugin.id}" failed to send ${failed} events (try ${attempts}). Trying again in ${Math.round(wait / 1000)}s.${refusal}`,
-          error,
-        );
-        return report;
-      }
-      if (batch.length < size) {
-        report.caughtUp = true;
-        break;
-      }
+    } catch (error) {
+      // Keep what was sent before the error, if the database still takes it.
+      if (unsaved) await saveMark(mark).catch(() => {});
+      throw error;
     }
+    if (unsaved) await saveMark(mark);
     return report;
   }
 

@@ -111,7 +111,7 @@ Without OpenTelemetry, `startDelivery({ onReport })` gets each run's report, wit
 
 ## At least once
 
-Delivery sends every event at least once. Now and then an event can arrive twice, for example when a request succeeded but the answer was lost. So each receiver should skip event ids it has already seen. The ids are UUIDv7, so they also sort by time.
+Delivery sends every event at least once. Now and then an event can arrive twice, for example when a request succeeded but the answer was lost, or when the process stopped mid-run: while a run sends batch after batch, a sink's mark is saved at most once a second, and always when the run ends, so a crash sends up to a second of batches again. So each receiver should skip event ids it has already seen. The ids are UUIDv7, so they also sort by time.
 
 Events go out oldest first, but not always in strict id order. An event's id comes from the clock of the server that wrote it, and a transaction can commit a little after a later one, so an event can appear below ids a sink has already sent. Delivery is built for that: each sink remembers the events it sent in the last `window`, 30 seconds by default, and every run sends any event in that window it hasn't sent yet. Such a late event arrives after the newer ones, so order by id or `occurredAt` on the receiving side when order matters.
 

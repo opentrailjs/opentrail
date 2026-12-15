@@ -442,6 +442,40 @@ describe("a broken delivery mark", () => {
   });
 });
 
+describe("saving the mark", () => {
+  it("saves at most once a second while a run sends batch after batch, and always at the end", async () => {
+    const r = recorder();
+    const { audit, database, log } = setup(r.plugin);
+    await log(60);
+    const upsertRow = vi.spyOn(database, "upsertRow");
+    // 60 events, 3 a batch: 20 batches in one quick run.
+    const report = await audit.deliver({ maxBatches: 100 });
+    expect(report.sinks[0]).toMatchObject({ sent: 60, caughtUp: true });
+    const saves = upsertRow.mock.calls.filter(([table]) => table === "audit_delivery");
+    expect(saves.length).toBeLessThanOrEqual(3);
+    // What was saved last is where the run ended: a second run sends nothing again.
+    await audit.deliver();
+    expect(r.ids()).toHaveLength(60);
+  });
+
+  it("saves what was sent before a failure", async () => {
+    let calls = 0;
+    const flaky = recorder("flaky");
+    const sink = flaky.plugin.sink as OpentrailSink;
+    const send = sink.send.bind(sink);
+    sink.send = async (events, info) => {
+      if (++calls === 3) throw new Error("receiver is down");
+      return send(events, info);
+    };
+    const { audit, log } = setup(flaky.plugin);
+    await log(12);
+    expect((await audit.deliver({ maxBatches: 100 })).sinks[0]).toMatchObject({ sent: 6 });
+    await audit.deliver({ force: true });
+    expect(new Set(flaky.ids()).size).toBe(12);
+    expect(flaky.ids()).toHaveLength(12);
+  });
+});
+
 describe("several sinks", () => {
   it("runs them side by side, so a slow one doesn't hold up the rest", async () => {
     const order: string[] = [];
