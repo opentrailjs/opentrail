@@ -103,6 +103,40 @@ for (const target of testDatabases) {
       expect(source).toContain(target.provider === "pg" ? "@db.Timestamptz(3)" : '@@map("audit_event")');
     });
 
+    it("reads only the page's rows when a search holds % or _", async () => {
+      const { prisma } = await ready();
+      // Counts the rows Prisma hands back from the events model.
+      let read = 0;
+      const counted = new Proxy(prisma, {
+        get(client, prop) {
+          const value = Reflect.get(client, prop);
+          if (prop !== "teamAudit") return typeof value === "function" ? value.bind(client) : value;
+          return new Proxy(value, {
+            get(d, method) {
+              const fn = Reflect.get(d, method);
+              if (method !== "findMany") return typeof fn === "function" ? fn.bind(d) : fn;
+              return async (...args: unknown[]) => {
+                const rows = await fn.apply(d, args);
+                read += rows.length;
+                return rows;
+              };
+            },
+          });
+        },
+      });
+      const adapter = prismaAdapter(counted, { tableName: "team_audit" });
+      await prisma.teamAudit.deleteMany();
+      const sale = makeEvent({ targetName: "50% off" });
+      const key = makeEvent({ targetId: "a_b" });
+      await adapter.insert([sale, key, ...Array.from({ length: 150 }, () => makeEvent({ targetName: "Plain" }))]);
+      read = 0;
+
+      expect((await adapter.query({ limit: 5, search: "50%" })).events.map((e) => e.id)).toEqual([sale.id]);
+      expect((await adapter.query({ limit: 5, search: "%" })).events.map((e) => e.id)).toEqual([sale.id]);
+      expect((await adapter.query({ limit: 5, search: "a_b" })).events.map((e) => e.id)).toEqual([key.id]);
+      expect(read).toBe(3);
+    });
+
     it("refuses a client without the model, and a bad model name", async () => {
       const { prisma } = await ready();
       expect(() => prismaAdapter(prisma, { model: "Missing" })).toThrow(/no "Missing" model/);

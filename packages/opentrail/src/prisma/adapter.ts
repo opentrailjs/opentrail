@@ -3,6 +3,8 @@ import {
   type AdapterRow,
   createAdapter,
   idTimestamp,
+  minIdAt,
+  type NormalizedQuery,
   type OpentrailAdapter,
   OpentrailError,
   type OpentrailSchema,
@@ -32,6 +34,61 @@ const hasKey = (row: Record<string, unknown>) => row.idempotencyKey !== null && 
 /** Prisma's error for a unique constraint. */
 const isUniqueViolation = (error: unknown) => (error as { code?: unknown } | null)?.code === "P2002";
 const MODEL_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/;
+
+const quoteName = (name: string) => `"${name.replace(/"/g, '""')}"`;
+
+/**
+ * The SQLite query for the ids of one page of a search. Prisma can't add the
+ * `ESCAPE` that makes `%` and `_` plain characters there, so this is SQL.
+ * It pages by id: core keeps `occurredAt` equal to the time in the id, so
+ * the id orders events as `occurredAt` does, and bounds them the same way.
+ * SQLite's `LIKE` ignores the case of ASCII letters, as Prisma's `contains` does.
+ */
+function sqliteSearch(
+  table: string,
+  column: (field: string) => string,
+  q: NormalizedQuery,
+): { sql: string; params: unknown[] } {
+  const where: string[] = [];
+  const params: unknown[] = [];
+  const equal = (field: string, value: string | undefined) => {
+    if (value === undefined) return;
+    where.push(`${column(field)} = ?`);
+    params.push(value);
+  };
+  equal("targetType", q.targetType);
+  equal("targetId", q.targetId);
+  equal("actorType", q.actorType);
+  equal("actorId", q.actorId);
+  equal("organizationId", q.organizationId);
+  equal("traceId", q.traceId);
+  equal("outcome", q.outcome);
+  if (q.actions !== undefined) {
+    where.push(q.actions.length === 0 ? "0 = 1" : `${column("action")} IN (${q.actions.map(() => "?").join(", ")})`);
+    params.push(...q.actions);
+  }
+  const pattern = `%${(q.search as string).replace(/[!%_]/g, "!$&")}%`;
+  where.push(`(${SEARCH_FIELDS.map((f) => `${column(f)} LIKE ? ESCAPE '!'`).join(" OR ")})`);
+  params.push(...SEARCH_FIELDS.map(() => pattern));
+  const id = column("id");
+  if (q.from !== undefined) {
+    where.push(`${id} >= ?`);
+    params.push(minIdAt(q.from.getTime()));
+  }
+  if (q.to !== undefined) {
+    where.push(`${id} < ?`);
+    params.push(minIdAt(q.to.getTime()));
+  }
+  if (q.cursor !== undefined) {
+    where.push(`${id} < ?`);
+    params.push(q.cursor);
+  }
+  params.push(q.limit);
+  return {
+    sql: `SELECT ${id} AS "id" FROM ${table} WHERE ${where.join(" AND ")} ORDER BY ${id} DESC LIMIT ?`,
+    params,
+  };
+}
 
 /** The database the client was generated for: given, or read from the client. */
 function prismaProvider(prisma: AnyPrisma, given: GenerateProvider | undefined): GenerateProvider {
@@ -80,6 +137,23 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
   // Fail at startup, not on the first event.
   delegate(prisma);
   const provider = prismaProvider(prisma, options.provider);
+  /** The events table and a column, as the database names them. */
+  const sqlNames = () => {
+    const m = prisma?._runtimeDataModel?.models?.[model] as
+      | { dbName?: string | null; fields?: { name: string; dbName?: string | null }[] }
+      | undefined;
+    if (!m?.fields) {
+      throw new OpentrailError(
+        "CONFIG",
+        `Couldn't read the column names of the "${model}" model from the Prisma client.`,
+      );
+    }
+    const fields = m.fields;
+    return {
+      table: quoteName(m.dbName ?? model),
+      column: (field: string) => quoteName(fields.find((f) => f.name === field)?.dbName ?? field),
+    };
+  };
 
   let schema: OpentrailSchema = { fields: {}, tables: {} };
   let jsonFields: string[] = [...JSON_FIELDS];
@@ -155,44 +229,35 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       if (q.organizationId !== undefined) and.push({ organizationId: q.organizationId });
       if (q.traceId !== undefined) and.push({ traceId: q.traceId });
       if (q.outcome !== undefined) and.push({ outcome: q.outcome });
-      // Prisma passes % and _ to LIKE as they are. Postgres and MySQL treat a backslash before them
-      // as "this character itself"; SQLite has no such default, so there they match any text and
-      // the rows are checked again below.
-      const recheck = provider === "sqlite" && q.search !== undefined && /[%_]/.test(q.search);
       if (q.search !== undefined) {
-        const text = provider === "sqlite" ? q.search : q.search.replace(/[\\%_]/g, "\\$&");
-        // Postgres compares case by case unless told otherwise; MySQL's and SQLite's LIKE already ignore case.
+        if (provider === "sqlite") {
+          // SQLite's LIKE has no escape character unless the query names one, which Prisma can't.
+          const { table, column } = sqlNames();
+          const { sql, params } = sqliteSearch(table, column, q);
+          const ids = ((await prisma.$queryRawUnsafe(sql, ...params)) as { id: string }[]).map((r) => r.id);
+          if (ids.length === 0) return [];
+          return delegate(prisma).findMany({
+            where: { id: { in: ids } },
+            orderBy: [{ occurredAt: "desc" }, { id: "desc" }],
+          }) as Promise<AdapterRow[]>;
+        }
+        // Prisma passes % and _ to LIKE as they are: Postgres and MySQL read a backslash before them as "this character itself".
+        const text = q.search.replace(/[\\%_]/g, "\\$&");
+        // Postgres compares case by case unless told otherwise; MySQL's LIKE already ignores case.
         const contains = provider === "pg" ? { contains: text, mode: "insensitive" } : { contains: text };
         and.push({ OR: SEARCH_FIELDS.map((f) => ({ [f]: contains })) });
       }
       if (q.from !== undefined) and.push({ occurredAt: { gte: q.from } });
       if (q.to !== undefined) and.push({ occurredAt: { lt: q.to } });
-      const page = (before: string | undefined, take: number) => {
-        const where = [...and];
-        if (before !== undefined) {
-          // The id holds the event time, so this lets the database use the time indexes.
-          where.push({ occurredAt: { lte: new Date(idTimestamp(before)) } }, { id: { lt: before } });
-        }
-        return delegate(prisma).findMany({
-          where: where.length > 0 ? { AND: where } : {},
-          orderBy: [{ occurredAt: "desc" }, { id: "desc" }],
-          take,
-        }) as Promise<AdapterRow[]>;
-      };
-      if (!recheck) return page(q.cursor, q.limit);
-      const search = (q.search as string).toLowerCase();
-      const matches = (row: AdapterRow) =>
-        SEARCH_FIELDS.some((f) => typeof row[f] === "string" && (row[f] as string).toLowerCase().includes(search));
-      const take = Math.max(q.limit, 100);
-      const found: AdapterRow[] = [];
-      let before = q.cursor;
-      for (;;) {
-        const rows = await page(before, take);
-        found.push(...rows.filter(matches));
-        const last = rows[rows.length - 1];
-        if (found.length >= q.limit || rows.length < take || !last) return found.slice(0, q.limit);
-        before = String(last.id);
+      if (q.cursor !== undefined) {
+        // The id holds the event time, so this lets the database use the time indexes.
+        and.push({ occurredAt: { lte: new Date(idTimestamp(q.cursor)) } }, { id: { lt: q.cursor } });
       }
+      return delegate(prisma).findMany({
+        where: and.length > 0 ? { AND: and } : {},
+        orderBy: [{ occurredAt: "desc" }, { id: "desc" }],
+        take: q.limit,
+      }) as Promise<AdapterRow[]>;
     },
     async get(id) {
       return ((await delegate(prisma).findUnique({ where: { id } })) as AdapterRow | null) ?? null;
