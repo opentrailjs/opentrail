@@ -21,7 +21,7 @@ export const audit = opentrail({
 
 Each sink keeps a mark, a row in the `audit_delivery` table that says how far it has sent, keyed by the sink's id. Two sinks can't share an id, and ids that differ only in case, such as `webhook` and `Webhook`, are refused at startup: MySQL and SQL Server may read them as one. Create that table with the CLI. Pass `--config` with the file that exports your `audit`, so the CLI sees your plugins:
 
-<Run command="opentrail generate --provider pg --config lib/audit.ts" />
+<Run command="opentrail generate --config lib/audit.ts" />
 
 The file now has the `audit_delivery` table next to `audit_event`. Run your migration as usual. The app's database role needs `UPDATE` on `audit_delivery`, because each run moves the mark. If Node can't load your TypeScript file, see [CLI](/docs/cli#plugin-columns-and-tables).
 

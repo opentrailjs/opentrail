@@ -12,7 +12,7 @@ import type { Duration } from "../plugin";
 import { generatePrismaModel, prismaMysqlKeyCollation } from "../prisma/generate";
 import { DEFAULT_RETENTION_TABLE } from "../retention-config";
 import { opentrailSchema } from "../schema";
-import type { OpentrailSchema } from "../types";
+import type { OpentrailAdapter, OpentrailSchema } from "../types";
 
 export const HELP = `Usage: opentrail <command> [options]
 
@@ -45,13 +45,16 @@ Commands:
                and the personalData option in it.
 
 Options:
-  --adapter <name>     generate: drizzle, prisma or kysely. Default: drizzle
+  --adapter <name>     generate: drizzle, prisma or kysely. Default: the
+                       adapter in --config, else drizzle
   --provider <name>    generate, guard: pg (or postgresql), mysql or sqlite (also
                        for Turso and Cloudflare D1), and mssql (SQL Server) for
-                       guard and generate --adapter kysely
+                       guard and generate --adapter kysely. Default: the
+                       adapter's database in --config
   --table <name>       Event table name. Default: the adapter's in --config,
                        else audit_event
-  --model <name>       Prisma model name. Default: from the table name (AuditEvent)
+  --model <name>       Prisma model name. Default: the adapter's in --config,
+                       else from the table name (AuditEvent)
   --config <path>      The file that exports your opentrail() instance. Needed by
                        migrate, checkpoint, verify, prune, export, health and
                        erase. For generate and guard it adds the columns and
@@ -129,11 +132,24 @@ export async function run(argv: string[], io: Io): Promise<number> {
 
 type Values = ReturnType<typeof parse>["values"];
 
-function readProvider(values: Values, io: Io): "pg" | "mysql" | "sqlite" | undefined;
-function readProvider(values: Values, io: Io, mssql: true): "pg" | "mysql" | "sqlite" | "mssql" | undefined;
-function readProvider(values: Values, io: Io, mssql = false): "pg" | "mysql" | "sqlite" | "mssql" | undefined {
+type Provider = "pg" | "mysql" | "sqlite" | "mssql";
+
+/**
+ * --provider, or the database of the adapter in --config. A flag that
+ * disagrees with the config would describe a database the app doesn't use.
+ */
+function readProvider(
+  values: Values,
+  io: Io,
+  mssql: false,
+  configured?: Provider,
+): "pg" | "mysql" | "sqlite" | undefined;
+function readProvider(values: Values, io: Io, mssql: true, configured?: Provider): Provider | undefined;
+function readProvider(values: Values, io: Io, mssql: boolean, configured?: Provider): Provider | undefined {
   // Prisma's schema says "postgresql", so take that spelling too.
-  const provider = values.provider === "postgresql" || values.provider === "postgres" ? "pg" : values.provider;
+  const given = values.provider === "postgresql" || values.provider === "postgres" ? "pg" : values.provider;
+  if (differs(io, "provider", given, configured, "is for")) return undefined;
+  const provider = given ?? configured;
   if (mssql && provider === "mssql") return provider;
   if (provider !== "pg" && provider !== "mysql" && provider !== "sqlite") {
     io.err(
@@ -177,8 +193,38 @@ async function writeOutput(source: string, values: Values, fallback: string, io:
   return relative(io.cwd, file);
 }
 
+/** Whether a flag disagrees with the adapter in --config, and says so: the config describes the app's real table. */
+function differs(
+  io: Io,
+  flag: string,
+  given: string | undefined,
+  configured: string | undefined,
+  says: string,
+): boolean {
+  if (given === undefined || configured === undefined || given === configured) return false;
+  io.err(`--${flag} is "${given}", but the adapter in --config ${says} "${configured}". Leave out --${flag}.\n`);
+  return true;
+}
+
+const GENERATES = new Set(["drizzle", "prisma", "kysely"]);
+
 async function generate(values: Values, io: Io): Promise<number> {
-  const adapter = values.adapter ?? "drizzle";
+  let schema: OpentrailSchema | undefined;
+  let database: OpentrailAdapter | undefined;
+  if (values.config !== undefined) {
+    try {
+      const options = (await loadInstance(resolve(io.cwd, values.config))).options;
+      schema = opentrailSchema(options);
+      database = options.database;
+    } catch (error) {
+      io.err(errorText(error));
+      return 1;
+    }
+  }
+  // An adapter the CLI writes tables for; another one (memory, say) leaves the choice to the flags.
+  const own = database && GENERATES.has(database.id) ? database : undefined;
+  if (differs(io, "adapter", values.adapter, own?.id, "is")) return 1;
+  const adapter = values.adapter ?? own?.id ?? "drizzle";
   if (adapter !== "drizzle" && adapter !== "prisma" && adapter !== "kysely") {
     io.err(`Adapter "${adapter}" isn't supported. Use --adapter drizzle, prisma or kysely.\n`);
     return 1;
@@ -187,21 +233,13 @@ async function generate(values: Values, io: Io): Promise<number> {
     io.err("--model only applies to --adapter prisma.\n");
     return 1;
   }
-  const provider = adapter === "kysely" ? readProvider(values, io, true) : readProvider(values, io);
+  if (differs(io, "model", values.model, own?.schema?.model, "uses")) return 1;
+  const provider =
+    adapter === "kysely"
+      ? readProvider(values, io, true, own?.schema?.provider)
+      : readProvider(values, io, false, own?.schema?.provider);
   if (!provider) return 1;
-  let schema: OpentrailSchema | undefined;
-  let configured: string | undefined;
-  if (values.config !== undefined) {
-    try {
-      const options = (await loadInstance(resolve(io.cwd, values.config))).options;
-      schema = opentrailSchema(options);
-      configured = options.database?.tableName;
-    } catch (error) {
-      io.err(errorText(error));
-      return 1;
-    }
-  }
-  const tableName = eventTable(values, configured, io);
+  const tableName = eventTable(values, database?.tableName, io);
   if (!tableName) return 1;
   let source: string;
   try {
@@ -212,7 +250,7 @@ async function generate(values: Values, io: Io): Promise<number> {
           ? generatePrismaModel({
               provider: provider as "pg" | "mysql" | "sqlite",
               tableName,
-              modelName: values.model,
+              modelName: values.model ?? own?.schema?.model,
               schema,
             })
           : generateDrizzleSchema({ provider: provider as "pg" | "mysql" | "sqlite", tableName, schema });
@@ -302,8 +340,6 @@ async function guard(values: Values, io: Io): Promise<number> {
     io.err("guard writes plain SQL: leave out --adapter and --model.\n");
     return 1;
   }
-  const provider = readProvider(values, io, true);
-  if (!provider) return 1;
   let options: OpentrailOptions | undefined;
   if (values.config !== undefined) {
     try {
@@ -313,6 +349,8 @@ async function guard(values: Values, io: Io): Promise<number> {
       return 1;
     }
   }
+  const provider = readProvider(values, io, true, options?.database?.schema?.provider);
+  if (!provider) return 1;
   const tableName = eventTable(values, options?.database?.tableName, io);
   if (!tableName) return 1;
   let source: string;

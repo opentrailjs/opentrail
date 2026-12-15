@@ -24,7 +24,7 @@ export const audit = opentrail({
 
 Checkpoints are stored in an `audit_checkpoint` table. With [retention](/docs/retention) on too, each removal of old events is recorded and signed in an `audit_retention` table, so `verify` can tell events retention removed from events someone deleted. Create the tables with the CLI, then run your migration as usual:
 
-<Run command="opentrail generate --provider pg --config lib/audit.ts" />
+<Run command="opentrail generate --config lib/audit.ts" />
 
 ## Make checkpoints
 
@@ -119,9 +119,9 @@ To change an event without being caught, someone would have to rebuild every che
 
 The guard is a small SQL migration of triggers. Write it with the CLI:
 
-<Run command="opentrail guard --provider pg --config lib/audit.ts" />
+<Run command="opentrail guard --config lib/audit.ts" />
 
-It writes `./audit-guard.sql`. Add it as a migration of its own, for example with `npx drizzle-kit generate --custom` or `npx prisma migrate dev --create-only`, and paste the SQL in. With `--config`, it also covers the checkpoint table and the retention record table, and on MySQL it knows your plugin columns. Use `--provider mysql`, `sqlite` or `mssql` for SQL Server.
+It writes `./audit-guard.sql`. Add it as a migration of its own, for example with `npx drizzle-kit generate --custom` or `npx prisma migrate dev --create-only`, and paste the SQL in. With `--config`, it also covers the checkpoint table and the retention record table, and on MySQL it knows your plugin columns. It writes SQL for the database your adapter uses; without `--config`, pass `--provider pg`, `mysql`, `sqlite` or `mssql` for SQL Server.
 
 After that, every `UPDATE`, `DELETE` and, on Postgres and SQL Server, `TRUNCATE` on the audit tables fails with an error. New events, a repeated `idempotencyKey` and new checkpoints still go through.
 

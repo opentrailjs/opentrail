@@ -219,6 +219,7 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
     },
     schema: {
       generate: ({ tableName: name }) => generateDrizzleSchema({ provider, tableName: name, schema }),
+      provider,
     },
   });
 }

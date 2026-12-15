@@ -25,7 +25,7 @@ export const audit = opentrail({
 
 Retention adds an `audit_hold` table, and with checkpoints on, an `audit_retention` table. Create them with the CLI, then run your migration as usual:
 
-<Run command="opentrail generate --provider pg --config lib/audit.ts" />
+<Run command="opentrail generate --config lib/audit.ts" />
 
 | `retention` option | Default           | Meaning                                                                   |
 | ------------------ | ----------------- | ------------------------------------------------------------------------- |
@@ -143,7 +143,7 @@ Retention and the tamper-proof log are built to work together:
 
 - **The guard** lets `DELETE` through only for events older than `keep`. Newer events, `UPDATE` and `TRUNCATE` stay blocked. This works on Postgres, MySQL, SQLite and SQL Server. Write the guard again with `--config` after turning on retention, and again whenever you change `keep`:
 
-  <Run command="opentrail guard --provider pg --config lib/audit.ts" />
+  <Run command="opentrail guard --config lib/audit.ts" />
 
 - **Checkpoints** come first. `prune()` removes only events a checkpoint covers, a whole checkpoint at a time, except those on legal hold or not yet sent to a sink. Before it removes anything, it checks those events against their checkpoint and refuses if one was changed, so retention never removes the evidence of an edit. It stops there and returns the problem; for a `late` event, which a long transaction causes, [accept it](/docs/tamper-proof#accept-a-late-event) once you've checked it, and the next run goes on.
 - **A signed record** of each removal goes into `audit_retention` before anything is deleted: which events of the checkpoint were kept, with their full hashes. `opentrail verify` uses it to tell events retention removed from events someone deleted, and still checks every held event.

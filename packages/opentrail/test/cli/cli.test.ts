@@ -132,6 +132,58 @@ export const audit = {
       expect(prisma.stdout.join("")).toContain('@@index([region], map: "audit_event_region_idx")');
     });
 
+    it("uses the adapter, database, model and table in --config", async () => {
+      const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+      const adapter = (id: string, provider: string, extra = "") =>
+        `export const audit = { log() {}, options: { database: { id: "${id}", tableName: "team_audit", schema: { provider: "${provider}"${extra}, generate() {} } } } };\n`;
+      writeFileSync(join(cwd, "prisma.mjs"), adapter("prisma", "mysql", ', model: "TeamLog"'));
+      const prisma = io(cwd);
+      expect(await run(["generate", "--config", "prisma.mjs", "-o", "-"], prisma)).toBe(0);
+      const model = prisma.stdout.join("");
+      expect(model).toContain("model TeamLog {");
+      expect(model).toContain('@@map("team_audit")');
+      expect(model).toContain("/// MySQL compares text ignoring case");
+
+      writeFileSync(join(cwd, "kysely.mjs"), adapter("kysely", "mssql"));
+      const kysely = io(cwd);
+      expect(await run(["generate", "--config", "kysely.mjs", "-o", "-"], kysely)).toBe(0);
+      expect(kysely.stdout.join("")).toContain("CREATE TABLE [team_audit]");
+      const guard = io(cwd);
+      expect(await run(["guard", "--config", "kysely.mjs", "-o", "-"], guard)).toBe(0);
+      expect(guard.stdout.join("")).toContain("CREATE OR ALTER TRIGGER [team_audit_append_only]");
+
+      // The same values as flags are fine; different ones are a mistake.
+      const same = io(cwd);
+      expect(
+        await run(
+          [
+            "generate",
+            "--config",
+            "prisma.mjs",
+            "--adapter",
+            "prisma",
+            "--provider",
+            "mysql",
+            "--model",
+            "TeamLog",
+            "-o",
+            "-",
+          ],
+          same,
+        ),
+      ).toBe(0);
+      const wrong = io(cwd);
+      expect(await run(["generate", "--config", "prisma.mjs", "--adapter", "drizzle", "-o", "-"], wrong)).toBe(1);
+      expect(await run(["generate", "--config", "prisma.mjs", "--provider", "pg", "-o", "-"], wrong)).toBe(1);
+      expect(await run(["generate", "--config", "prisma.mjs", "--model", "Audit", "-o", "-"], wrong)).toBe(1);
+      expect(await run(["guard", "--config", "kysely.mjs", "--provider", "pg", "-o", "-"], wrong)).toBe(1);
+      const err = wrong.stderr.join("");
+      expect(err).toContain('--adapter is "drizzle", but the adapter in --config is "prisma". Leave out --adapter.');
+      expect(err).toContain('--provider is "pg", but the adapter in --config is for "mysql". Leave out --provider.');
+      expect(err).toContain('--model is "Audit", but the adapter in --config uses "TeamLog". Leave out --model.');
+      expect(err).toContain('--provider is "pg", but the adapter in --config is for "mssql". Leave out --provider.');
+    });
+
     it("explains a missing file or a file with no instance", async () => {
       const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
       writeFileSync(join(cwd, "empty.mjs"), "export const nothing = 1;\n");

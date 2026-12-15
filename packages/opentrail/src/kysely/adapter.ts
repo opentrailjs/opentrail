@@ -361,6 +361,7 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
     schema: {
       generate: ({ tableName: name }) =>
         generateKyselySchema({ provider, tableName: name, schema: schema as Partial<OpentrailSchema> }),
+      provider,
       migrate: async () => {
         return migrationPlan(db, { provider, tableName, schema, sql });
       },

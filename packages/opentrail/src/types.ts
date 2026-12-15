@@ -165,6 +165,8 @@ export interface OpentrailAdapter {
     generate(opts: { tableName: string }): string;
     /** Prisma only: the model that holds the events, for `opentrail generate --adapter prisma`. */
     model?: string;
+    /** The database the adapter writes to, for `opentrail generate` and `guard` with `--config`. */
+    provider?: "pg" | "mysql" | "sqlite" | "mssql";
     /** What the database is missing (tables, columns), as SQL, and a way to apply it. */
     migrate?(): Promise<{ statements: string[]; notes: string[]; run(): Promise<void> }>;
   };

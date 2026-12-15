@@ -340,6 +340,7 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
     schema: {
       generate: ({ tableName }) => generatePrismaModel({ provider, tableName, modelName: model, schema }),
       model,
+      provider,
     },
   });
 }
