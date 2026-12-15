@@ -97,6 +97,12 @@ const SIGN_IN_PATHS = new Set([
 
 const VERIFY_EMAIL_PATHS = new Set(["/verify-email", "/email-otp/verify-email"]);
 
+/** Plugins whose after hooks decide whether a sign-in finished, so they must run before this one's. */
+const DECIDES_SIGN_IN: Record<string, string> = { "two-factor": "twoFactor()" };
+
+/** Better Auth's two-factor plugin keeps a pending sign-in in this cookie between the password and the code. */
+const TWO_FACTOR_COOKIE = "two_factor";
+
 function isSignInPath(path: unknown): path is string {
   if (typeof path !== "string") return false;
   return (
@@ -183,8 +189,8 @@ function defined<T extends Record<string, unknown>>(obj: T): T | undefined {
  * });
  * ```
  *
- * List it after plugins that change how a sign-in ends, such as `twoFactor()`,
- * so it sees their result.
+ * List it after `twoFactor()`, whose hooks decide whether a sign-in has
+ * finished. Listed before it, Better Auth refuses to start, with an error that says so.
  */
 export function opentrailAudit(options: OpentrailAuditOptions) {
   const { audit } = options;
@@ -193,8 +199,19 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
   // Values read in a before hook for the matching after hook, per request.
   const pending = new WeakMap<
     object,
-    { userId?: string; member?: MemberLike; email?: { userId: string; before: string }; impersonated?: UserLike }
+    {
+      userId?: string;
+      member?: MemberLike;
+      email?: { userId: string; before: string };
+      impersonated?: UserLike;
+      /** Who the request was already signed in as. Renewing their own session isn't a sign-in. */
+      signedInAs?: string;
+      /** Whom a pending two-factor sign-in belongs to, from the two-factor cookie. */
+      signingIn?: UserLike;
+    }
   >();
+  const remember = (ctx: Ctx, values: NonNullable<ReturnType<typeof pending.get>>) =>
+    pending.set(ctx.context, { ...pending.get(ctx.context), ...values });
 
   async function record(
     ctx: Ctx,
@@ -260,13 +277,31 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
     return s?.user && s?.session ? (s as SessionLike) : null;
   }
 
+  /**
+   * The request's session, read from its cookie on a copy of the context: the
+   * read doesn't cache the session for the endpoint, refresh it or set cookies.
+   */
+  async function readSession(ctx: Ctx): Promise<SessionLike | null> {
+    if (!ctx?.headers) return null;
+    const copy = { ...ctx, context: { ...ctx.context, session: null }, responseHeaders: new Headers() };
+    const read = (await getSessionFromCtx(copy, { disableRefresh: true }).catch(() => null)) as SessionLike | null;
+    return read?.user && read.session ? read : null;
+  }
+
   /** Like `currentSession`, reading the session cookie when an endpoint's middleware kept the session to itself. */
   async function resolveSession(ctx: Ctx): Promise<SessionLike | null> {
-    const known = currentSession(ctx);
-    if (known) return known;
-    if (!ctx?.headers) return null;
-    const read = (await getSessionFromCtx(ctx, { disableRefresh: true }).catch(() => null)) as SessionLike | null;
-    return read?.user && read.session ? read : null;
+    return currentSession(ctx) ?? (await readSession(ctx));
+  }
+
+  /** The person a pending two-factor sign-in belongs to, from the two-factor cookie. */
+  async function twoFactorUser(ctx: Ctx): Promise<UserLike | null> {
+    const cookie = ctx.context.createAuthCookie?.(TWO_FACTOR_COOKIE);
+    if (!cookie) return null;
+    const identifier: unknown = await ctx.getSignedCookie(cookie.name, ctx.context.secret).catch(() => null);
+    if (typeof identifier !== "string") return null;
+    const found = await ctx.context.internalAdapter.findVerificationValue(identifier).catch(() => null);
+    if (!found?.value || new Date(found.expiresAt).getTime() <= Date.now()) return null;
+    return ((await ctx.context.internalAdapter.findUserById(found.value).catch(() => null)) as UserLike | null) ?? null;
   }
 
   async function memberEvent(
@@ -294,7 +329,19 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
 
   return {
     id: "opentrail-audit",
-    init() {
+    init(ctx: Ctx) {
+      // After hooks run in the order plugins are listed. Listed before twoFactor(), this
+      // plugin would see the password step's session before two-factor takes it back.
+      const ids: unknown[] = (ctx?.options?.plugins ?? []).map((p: { id?: unknown }) => p?.id);
+      const at = ids.indexOf("opentrail-audit");
+      const later = ids.slice(at + 1).find((id): id is string => typeof id === "string" && id in DECIDES_SIGN_IN);
+      if (at !== -1 && later) {
+        const name = DECIDES_SIGN_IN[later];
+        throw new Error(
+          `[opentrail] List opentrailAudit() after ${name} in Better Auth's plugins. ` +
+            `Listed before it, the password step of a sign-in that still needs a second factor would be recorded as a sign-in.`,
+        );
+      }
       return {
         options: {
           databaseHooks: {
@@ -383,12 +430,8 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
           matcher: (ctx: Ctx) => ctx?.path === "/change-email",
           handler: createAuthMiddleware(async (ctx) => {
             if (!enabled("user.email_changed")) return;
-            const session = (await getSessionFromCtx(ctx, { disableRefresh: true }).catch(
-              () => null,
-            )) as SessionLike | null;
-            if (session?.user.email) {
-              pending.set(ctx.context, { email: { userId: session.user.id, before: session.user.email } });
-            }
+            const session = await readSession(ctx);
+            if (session?.user.email) remember(ctx, { email: { userId: session.user.id, before: session.user.email } });
           }),
         },
         {
@@ -398,7 +441,7 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
             const claims = jwtClaims(ctx.query?.token);
             if (!enabled("user.email_changed") || typeof claims?.updateTo !== "string") return;
             if (typeof claims.userId === "string" && typeof claims.email === "string") {
-              pending.set(ctx.context, { email: { userId: claims.userId, before: claims.email } });
+              remember(ctx, { email: { userId: claims.userId, before: claims.email } });
             }
           }),
         },
@@ -407,10 +450,8 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
           matcher: (ctx: Ctx) => ctx?.path === "/admin/stop-impersonating",
           handler: createAuthMiddleware(async (ctx) => {
             if (!enabled("user.impersonation_stopped")) return;
-            const session = (await getSessionFromCtx(ctx, { disableRefresh: true }).catch(
-              () => null,
-            )) as SessionLike | null;
-            if (session?.session.impersonatedBy) pending.set(ctx.context, { impersonated: session.user });
+            const session = await readSession(ctx);
+            if (session?.session.impersonatedBy) remember(ctx, { impersonated: session.user });
           }),
         },
         {
@@ -419,7 +460,25 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
           handler: createAuthMiddleware(async (ctx) => {
             if (!enabled("organization.member_role_changed")) return;
             const member = await findMember(ctx, (ctx.body as { memberId?: unknown } | undefined)?.memberId);
-            if (member) pending.set(ctx.context, { member });
+            if (member) remember(ctx, { member });
+          }),
+        },
+        {
+          // Confirming an email or turning two-factor on renews the session of someone already
+          // signed in: read who that was before the endpoint replaces the session.
+          matcher: (ctx: Ctx) => typeof ctx?.path === "string" && SIGN_IN_PATHS.has(ctx.path),
+          handler: createAuthMiddleware(async (ctx) => {
+            if (!enabled("user.signed_in")) return;
+            const session = await readSession(ctx);
+            if (session) {
+              remember(ctx, { signedInAs: session.user.id });
+              return;
+            }
+            // The code step of a sign-in: the cookie says whose it is, even when the code is wrong.
+            if (ctx.path.startsWith("/two-factor/")) {
+              const user = await twoFactorUser(ctx);
+              if (user) remember(ctx, { signingIn: user });
+            }
           }),
         },
       ],
@@ -430,12 +489,15 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
             const returned: unknown = ctx.context.returned;
             const failure = failedStatus(returned);
             const method = methodOf(ctx);
+            const before = pending.get(ctx.context);
             if (!failure) {
               const newSession = ctx.context.newSession as SessionLike | null | undefined;
               // With two-factor on, the first step only asks for the second factor.
               const waitingForSecondFactor =
                 typeof returned === "object" && returned !== null && "twoFactorRedirect" in returned;
               if (!newSession?.user || waitingForSecondFactor) return;
+              // Someone already signed in who confirms an email or turns two-factor on gets a renewed session, not a sign-in.
+              if (before?.signedInAs === newSession.user.id) return;
               await record(ctx, "user.signed_in", {
                 actor: sessionActor(newSession),
                 target: userTarget(newSession.user),
@@ -445,10 +507,12 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
             }
             // Only sign-in forms fail in a way worth recording; failed OAuth callbacks redirect.
             if (!ctx.path.startsWith("/sign-in/") && !ctx.path.startsWith("/two-factor/")) return;
+            // A wrong code from someone signed in, turning two-factor on, isn't a failed sign-in.
+            if (before?.signedInAs) return;
             const body = (ctx.body ?? {}) as { email?: unknown };
             const email = typeof body.email === "string" ? body.email : undefined;
-            let user: UserLike | null = null;
-            if (email) {
+            let user: UserLike | null = before?.signingIn ?? null;
+            if (!user && email) {
               const found = await ctx.context.internalAdapter.findUserByEmail(email).catch(() => null);
               user = (found?.user as UserLike | undefined) ?? null;
             }

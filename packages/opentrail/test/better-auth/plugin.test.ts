@@ -1,4 +1,6 @@
-import { organization } from "better-auth/plugins";
+import { betterAuth } from "better-auth";
+import { memoryAdapter as authMemoryAdapter } from "better-auth/adapters/memory";
+import { organization, twoFactor } from "better-auth/plugins";
 import { getTestInstance } from "better-auth/test";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -13,12 +15,35 @@ import { type AuditEvent, defineActions, memoryAdapter, opentrail } from "../../
 
 const PASSWORD = "correct horse battery staple";
 
-async function setup(pluginOptions: Omit<OpentrailAuditOptions, "audit"> = {}) {
+type Setup = {
+  /** Add Better Auth's twoFactor() plugin, listed before Opentrail's plugin (as the docs say) or after it. */
+  twoFactor?: "first" | "last";
+  /** emailVerification.autoSignInAfterVerification */
+  autoSignIn?: boolean;
+  /** user.changeEmail.enabled */
+  changeEmail?: boolean;
+};
+
+async function setup(pluginOptions: Omit<OpentrailAuditOptions, "audit"> = {}, more: Setup = {}) {
   const db = memoryAdapter();
   const logger = { warn: vi.fn() };
   // strictActions proves every event the plugin writes is one it declares.
   const audit = opentrail({ database: db, actions: defineActions({ ...authActions }), strictActions: true, logger });
-  const mail: { resetToken?: string; verifyToken?: string } = {};
+  const mail: { resetToken?: string; verifyToken?: string; otp?: string } = {};
+  const audited = opentrailAudit({ audit, ...pluginOptions });
+  const secondFactor = twoFactor({
+    otpOptions: {
+      sendOTP: async ({ otp }) => {
+        mail.otp = otp;
+      },
+    },
+  });
+  const plugins =
+    more.twoFactor === "first"
+      ? [organization(), secondFactor, audited]
+      : more.twoFactor === "last"
+        ? [organization(), audited, secondFactor]
+        : [organization(), audited];
   const instance = await getTestInstance(
     {
       emailAndPassword: {
@@ -31,9 +56,10 @@ async function setup(pluginOptions: Omit<OpentrailAuditOptions, "audit"> = {}) {
         sendVerificationEmail: async ({ token }) => {
           mail.verifyToken = token;
         },
+        autoSignInAfterVerification: more.autoSignIn,
       },
-      user: { deleteUser: { enabled: true } },
-      plugins: [organization(), opentrailAudit({ audit, ...pluginOptions })],
+      user: { deleteUser: { enabled: true }, changeEmail: { enabled: more.changeEmail ?? false } },
+      plugins,
     },
     { disableTestUser: true },
   );
@@ -231,6 +257,149 @@ describe("account events", () => {
     });
   });
 });
+
+describe("only a real sign-in is a sign-in", () => {
+  it("records confirming a new email as an email change, not a sign-in", async () => {
+    const t = await setup({}, { changeEmail: true });
+    await t.signUp("abebe@example.com", "Abebe");
+    const { user, headers } = await t.signIn("abebe@example.com");
+    await t.auth.api.changeEmail({ body: { newEmail: "abebe@new.example.com" }, headers });
+    await t.auth.api.verifyEmail({ query: { token: t.mail.verifyToken as string }, headers });
+    expect(await t.last("user.email_changed")).toMatchObject({
+      actor: { id: user.id },
+      changes: { email: { before: "abebe@example.com", after: "abebe@new.example.com" } },
+    });
+    expect(t.events("user.signed_in")).toHaveLength(1);
+  });
+
+  it("records the sign-in a verified email starts, and none for someone already signed in", async () => {
+    const t = await setup({}, { autoSignIn: true });
+    const { user } = await t.signUp("abebe@example.com", "Abebe");
+    await t.auth.api.sendVerificationEmail({ body: { email: "abebe@example.com" } });
+    await t.auth.api.verifyEmail({ query: { token: t.mail.verifyToken as string } });
+    expect(t.events("user.signed_in")).toHaveLength(1);
+    expect(await t.last("user.signed_in")).toMatchObject({
+      actor: { id: user.id },
+      metadata: { method: "email-verification" },
+    });
+
+    await t.signUp("selam@example.com", "Selam");
+    const { headers } = await t.signIn("selam@example.com");
+    await t.auth.api.sendVerificationEmail({ body: { email: "selam@example.com" } });
+    await t.auth.api.verifyEmail({ query: { token: t.mail.verifyToken as string }, headers });
+    expect(t.events("user.signed_in")).toHaveLength(2);
+  });
+});
+
+describe("two-factor", () => {
+  /** Turns two-factor on with an authenticator app, the way a person does. */
+  async function enrollTotp(t: Awaited<ReturnType<typeof setup>>, headers: Headers) {
+    const enabled = await t.auth.api.enableTwoFactor({ body: { password: PASSWORD }, headers });
+    if (!("totpURI" in enabled)) throw new Error("Expected a secret for an authenticator app");
+    const secret = base32Text(new URL(enabled.totpURI).searchParams.get("secret") as string);
+    const code = async () => (await t.auth.api.generateTOTP({ body: { secret } })).code;
+    const res = await t.auth.api.verifyTOTP({ body: { code: await code() }, headers, returnHeaders: true });
+    return { code, headers: new Headers({ cookie: cookieFrom(res.headers) }) };
+  }
+
+  /** The password step of a sign-in with two-factor on: no session yet, a two-factor cookie. */
+  async function passwordStep(t: Awaited<ReturnType<typeof setup>>, email: string) {
+    const res = await t.auth.api.signInEmail({ body: { email, password: PASSWORD }, returnHeaders: true });
+    expect(res.response).toMatchObject({ twoFactorRedirect: true });
+    return new Headers({ cookie: cookieFrom(res.headers) });
+  }
+
+  it("records turning two-factor on with an app as that, not as a sign-in", async () => {
+    const t = await setup({}, { twoFactor: "first" });
+    const { user } = await t.signUp("abebe@example.com", "Abebe");
+    const { headers } = await t.signIn("abebe@example.com");
+    await enrollTotp(t, headers);
+    expect(await t.last("user.two_factor_enabled")).toMatchObject({ actor: { id: user.id } });
+    expect(t.events("user.signed_in")).toHaveLength(1);
+  });
+
+  it("records turning two-factor on with an emailed code as that, not as a sign-in", async () => {
+    const t = await setup({}, { twoFactor: "first" });
+    await t.signUp("abebe@example.com", "Abebe");
+    const { headers } = await t.signIn("abebe@example.com");
+    await t.auth.api.sendTwoFactorOTP({ body: {}, headers });
+    await t.auth.api.verifyTwoFactorOTP({ body: { code: t.mail.otp as string }, headers });
+    expect(t.events("user.two_factor_enabled")).toHaveLength(1);
+    expect(t.events("user.signed_in")).toHaveLength(1);
+  });
+
+  it("does not record a wrong code while turning two-factor on as a failed sign-in", async () => {
+    const t = await setup({}, { twoFactor: "first" });
+    await t.signUp("abebe@example.com", "Abebe");
+    const { headers } = await t.signIn("abebe@example.com");
+    await t.auth.api.enableTwoFactor({ body: { password: PASSWORD }, headers });
+    await expect(t.auth.api.verifyTOTP({ body: { code: "000000" }, headers })).rejects.toThrow();
+    expect(t.db.events.filter((e) => e.outcome === "failure")).toHaveLength(0);
+  });
+
+  it("records a sign-in once, when the second step succeeds", async () => {
+    const t = await setup({}, { twoFactor: "first" });
+    const { user } = await t.signUp("abebe@example.com", "Abebe");
+    const { code } = await enrollTotp(t, (await t.signIn("abebe@example.com")).headers);
+    const before = t.events("user.signed_in").length;
+    const pending = await passwordStep(t, "abebe@example.com");
+    expect(t.events("user.signed_in")).toHaveLength(before);
+    await t.auth.api.verifyTOTP({ body: { code: await code() }, headers: pending });
+    expect(t.events("user.signed_in")).toHaveLength(before + 1);
+    expect(await t.last("user.signed_in")).toMatchObject({
+      outcome: "success",
+      actor: { id: user.id },
+      metadata: { method: "two-factor" },
+    });
+  });
+
+  it("records a wrong second-step code against the person signing in", async () => {
+    const t = await setup({}, { twoFactor: "first" });
+    const { user } = await t.signUp("abebe@example.com", "Abebe");
+    await enrollTotp(t, (await t.signIn("abebe@example.com")).headers);
+    const pending = await passwordStep(t, "abebe@example.com");
+    await expect(t.auth.api.verifyTOTP({ body: { code: "000000" }, headers: pending })).rejects.toThrow();
+    await expect(
+      t.auth.api.verifyBackupCode({ body: { code: "not-a-backup-code" }, headers: pending }),
+    ).rejects.toThrow();
+    const { events: failed } = await t.audit.query({ outcome: "failure", limit: 10 });
+    expect(failed).toHaveLength(2);
+    for (const event of failed) {
+      expect(event).toMatchObject({
+        action: "user.signed_in",
+        actor: { type: "user", id: user.id, name: "Abebe" },
+        target: { type: "user", id: user.id },
+      });
+    }
+  });
+
+  it("refuses to start when listed before twoFactor(), which would record the password step as a sign-in", async () => {
+    const audit = opentrail({ database: memoryAdapter() });
+    const auth = betterAuth({
+      database: authMemoryAdapter({}),
+      emailAndPassword: { enabled: true },
+      plugins: [opentrailAudit({ audit }), twoFactor()],
+    });
+    await expect(auth.$context).rejects.toThrow(/List opentrailAudit\(\) after twoFactor\(\)/);
+  });
+});
+
+/** RFC 4648 base32, as in a TOTP URI, to the text it encodes. */
+function base32Text(encoded: string): string {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const bytes: number[] = [];
+  let value = 0;
+  let bits = 0;
+  for (const char of encoded.replace(/=+$/, "").toUpperCase()) {
+    value = (value << 5) | alphabet.indexOf(char);
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  return new TextDecoder().decode(Uint8Array.from(bytes));
+}
 
 describe("organization events", () => {
   async function withOrganization() {
