@@ -39,6 +39,17 @@ export interface OpentrailExtensionOptions {
    * one summary event with the filter's fields and the row count. Default 100.
    */
   maxRows?: number;
+  /**
+   * Outside an interactive `$transaction`, Opentrail runs each update, upsert
+   * and delete it records (and each write whose nested data or foreign keys
+   * reach a captured model) in a transaction of its own. It locks the rows
+   * before reading them, so the event shows that write and nothing else, and
+   * the event commits or rolls back with it. These are its limits, as in
+   * `$transaction(fn, { timeout, maxWait })`, in milliseconds. Default
+   * `{ timeout: 60_000, maxWait: 10_000 }`. `false` turns it off: the rows
+   * aren't locked, and the event is written after the change.
+   */
+  transaction?: false | { timeout?: number; maxWait?: number };
 }
 
 interface ModelInfo {
@@ -81,6 +92,8 @@ interface RuntimeModel {
 
 interface Shared {
   client: AnyPrisma;
+  /** The options of the transaction Opentrail opens outside one, or false. */
+  transaction: false | { timeout: number; maxWait: number };
   audit: Opentrail<AnyPrisma>;
   maxRows: number;
   models: Map<string, ModelInfo>;
@@ -1280,6 +1293,20 @@ async function captureMany(
 
 // ---------- the extension ----------
 
+/** The writes Opentrail reads rows for before it runs them. */
+const READS_FIRST = new Set(["update", "upsert", "delete", "updateMany", "updateManyAndReturn", "deleteMany"]);
+
+function transactionOptions(given: OpentrailExtensionOptions["transaction"]): Shared["transaction"] {
+  if (given === false) return false;
+  const out = { timeout: given?.timeout ?? 60_000, maxWait: given?.maxWait ?? 10_000 };
+  for (const [name, value] of Object.entries(out)) {
+    if (!Number.isInteger(value) || value < 1) {
+      throw new OpentrailError("CONFIG", `transaction.${name} must be a whole number of milliseconds, at least 1.`);
+    }
+  }
+  return out;
+}
+
 interface QueryParams {
   model?: string;
   operation: string;
@@ -1318,10 +1345,11 @@ function scopeFor(shared: Shared, transaction: { kind?: string } | undefined): S
  *
  * Prisma doesn't give old values, so for updates and deletes Opentrail first
  * reads the rows with the same `where`, and afterwards reads them again by
- * id. Inside an interactive `prisma.$transaction(async (tx) => ...)` both
- * reads, the change and the event share the transaction, so they commit or
- * roll back together, and on Postgres and MySQL the rows are locked
- * (`SELECT ... FOR UPDATE`) before they are read.
+ * id. Both reads, the change and the event share a transaction, so they
+ * commit or roll back together: the app's interactive
+ * `prisma.$transaction(async (tx) => ...)`, or outside one, a transaction
+ * Opentrail opens (see `transaction`). On Postgres and MySQL the rows are
+ * locked (`SELECT ... FOR UPDATE`) before they are read.
  *
  * Nested writes (`data: { lines: { create: [...] } }`) are recorded for
  * the captured models they reach, from any model: Opentrail reads the related
@@ -1342,10 +1370,12 @@ export function opentrailExtension(audit: Opentrail<AnyPrisma>, options: Opentra
   if (!options.models || Object.keys(options.models).length === 0) {
     throw new OpentrailError("CONFIG", "opentrailExtension needs at least one model in `models`.");
   }
+  const transaction = transactionOptions(options.transaction);
   return Prisma.defineExtension((client) => {
     const schema = readSchema(client);
     const shared: Shared = {
       client,
+      transaction,
       audit,
       maxRows,
       models: describeModels(client, audit, options),
@@ -1372,13 +1402,28 @@ export function opentrailExtension(audit: Opentrail<AnyPrisma>, options: Opentra
             const follows = !info && kind !== undefined && reaches(shared, model, kind);
             const nested = NESTED.has(operation) ? nestedLevels(shared, model, operation, a) : undefined;
             if (!info && !follows && !nested) return query(args);
-            const scope = scopeFor(shared, __internalParams?.transaction);
-            const one = (x: Row): Promise<unknown> => {
-              if (info) return captureOne(shared, scope, info, operation, x, query);
-              return follows ? followOnly(shared, scope, otherModel(model), operation, x, query) : query(x);
+            const capture = (scope: Scope, run: Run): Promise<unknown> => {
+              const one = (x: Row): Promise<unknown> => {
+                if (info) return captureOne(shared, scope, info, operation, x, run);
+                return follows ? followOnly(shared, scope, otherModel(model), operation, x, run) : run(x);
+              };
+              if (!nested) return one(a);
+              return captureNested(shared, scope, model, operation, a, nested.levels, nested.followed, one);
             };
-            if (!nested) return one(a);
-            return captureNested(shared, scope, model, operation, a, nested.levels, nested.followed, one);
+            const transaction = __internalParams?.transaction;
+            if (transaction || !shared.transaction || !(READS_FIRST.has(operation) || nested)) {
+              return capture(scopeFor(shared, transaction), query);
+            }
+            // Outside a transaction: open one, on the client under this extension, so the extensions
+            // before it still run. The rows are locked before they are read, and the event commits with the change.
+            return shared.client.$transaction(
+              (tx: AnyPrisma) => capture({ reader: tx, tx }, (x: Row) => tx[delegateName(model)][operation](x)),
+              {
+                ...shared.transaction,
+                // MySQL's REPEATABLE READ would read a snapshot from before the lock.
+                ...(shared.provider === "mysql" ? { isolationLevel: "ReadCommitted" } : {}),
+              },
+            );
           },
         },
       },

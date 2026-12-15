@@ -51,7 +51,7 @@ Events hold names, IP addresses and user agents, which are personal data in many
 
 - Events are never updated. They are only deleted by `prune()` under your [retention](/docs/retention) policy, which logs what it removed and, with checkpoints on, leaves a signed record of it.
 - Give the app's database role only `INSERT` and `SELECT` on the event table, not `UPDATE`, so a bug or an attacker in the app can't rewrite history. Only the role that runs `prune()` needs `DELETE` on it. The delivery, legal-hold and subject-key tables, if you use those features, also need `UPDATE`.
-- Write events in the same transaction as the change (`{ tx }`, or `withAudit` and `opentrailExtension` inside a transaction) if every change must have its event. Outside a transaction, a failed audit write logs a warning and the change goes through.
+- Write events in the same transaction as the change (`{ tx }`, or `withAudit` and `opentrailExtension` inside a transaction) if every change must have its event. Outside a transaction, a failed audit write logs a warning and the change goes through (`onError: "warn"`), with one exception: `opentrailExtension` runs each update and delete it records in a transaction of its own, so those roll back with their event.
 - Add the [append-only guard](/docs/tamper-proof#the-append-only-guard), so the database itself refuses edits and deletes, and turn on [checkpoints](/docs/tamper-proof), so `opentrail verify` catches any change made by someone who got past it. Keep the checkpoint secret out of the database, and a copy of the newest checkpoint hash outside it.
 
 ## IP addresses behind proxies
