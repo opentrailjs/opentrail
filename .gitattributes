@@ -1,0 +1,4 @@
+# Every text file uses LF, on every platform, so `biome check` and the
+# formatter agree on Windows checkouts too (core.autocrlf=true would turn
+# them into CRLF).
+* text=auto eol=lf
