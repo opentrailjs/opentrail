@@ -667,6 +667,129 @@ for (const target of testDatabases) {
         expect(events[0]?.metadata).toMatchObject({ summary: true, model: "Member" });
       });
     });
+
+    // SQLite and PGlite have one connection: no other transaction can write at the same time.
+    describe.skipIf(/SQLite|PGlite/.test(target.name))("writes at the same time", () => {
+      const READS = new Set(["findUnique", "findUniqueOrThrow", "findFirst", "findFirstOrThrow", "findMany"]);
+      const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+      /**
+       * A client under Opentrail's extension: right after Opentrail first reads `model`,
+       * another connection runs `write`. `blocked` says whether that write had to wait.
+       */
+      const interleave = (model: string, write: () => Promise<unknown>) => {
+        const state: { blocked?: boolean; other?: Promise<unknown> } = {};
+        const client = raw.$extends({
+          query: {
+            $allModels: {
+              async $allOperations({ model: m, operation, args, query }: Any) {
+                const result = await query(args);
+                if (m === model && READS.has(operation) && !state.other) {
+                  state.other = write().then(
+                    () => "done",
+                    (error: unknown) => error,
+                  );
+                  state.blocked = (await Promise.race([state.other, sleep(400).then(() => "waiting")])) === "waiting";
+                }
+                return result;
+              },
+            },
+          },
+        });
+        return {
+          state,
+          extend: (options: Parameters<typeof opentrailExtension>[1]) =>
+            client.$extends(opentrailExtension(audit, options)),
+        };
+      };
+      const invoices = { Invoice: { ignore: ["updatedAt"] } };
+      const newInvoice = () => raw.invoice.create({ data: { number: "INV-7", customer: "Abebe", amount: 100 } });
+
+      it("locks the row an update reads in a transaction, so another write waits", async () => {
+        const inv = await newInvoice();
+        const race = interleave("Invoice", () =>
+          raw.invoice.update({ where: { id: inv.id }, data: { customer: "Sara" } }),
+        );
+        const cdb = race.extend({ models: invoices });
+        await cdb.$transaction(async (tx: Any) => {
+          await tx.invoice.update({ where: { id: inv.id }, data: { amount: 120 } });
+        });
+        expect(await race.state.other).toBe("done");
+        expect(race.state.blocked).toBe(true);
+        expect((await all()).map((e) => e.changes)).toEqual([{ amount: { before: 100, after: 120 } }]);
+        expect(await raw.invoice.findUnique({ where: { id: inv.id } })).toMatchObject({
+          customer: "Sara",
+          amount: 120,
+        });
+      });
+
+      it("locks the row a delete reads in a transaction", async () => {
+        const inv = await newInvoice();
+        const race = interleave("Invoice", () =>
+          raw.invoice.update({ where: { id: inv.id }, data: { customer: "Sara" } }),
+        );
+        const cdb = race.extend({ models: invoices });
+        await cdb.$transaction(async (tx: Any) => {
+          await tx.invoice.delete({ where: { id: inv.id } });
+        });
+        // The other write waited for the delete. Then Postgres finds no row; on MySQL, Prisma had found
+        // it before waiting and reports the update done, though it changed nothing.
+        await race.state.other;
+        expect(race.state.blocked).toBe(true);
+        expect(await raw.invoice.findUnique({ where: { id: inv.id } })).toBeNull();
+        expect((await all())[0]?.changes?.customer).toEqual({ before: "Abebe", after: null });
+      });
+
+      it("reads the rows of an updateMany again once they are locked", async () => {
+        const inv = await newInvoice();
+        // The other write lands between Opentrail's first read and its lock.
+        const race = interleave("Invoice", () =>
+          raw.invoice.update({ where: { id: inv.id }, data: { status: "sent" } }),
+        );
+        const cdb = race.extend({ models: invoices });
+        await cdb.$transaction(
+          async (tx: Any) => {
+            await tx.invoice.updateMany({ where: { customer: "Abebe" }, data: { amount: 120 } });
+          },
+          // MySQL's REPEATABLE READ would keep reading the transaction's first snapshot.
+          provider === "mysql" ? { isolationLevel: "ReadCommitted" } : undefined,
+        );
+        expect(await race.state.other).toBe("done");
+        expect((await all()).map((e) => e.changes)).toEqual([{ amount: { before: 100, after: 120 } }]);
+      });
+
+      it("reads the rows of a nested write again once they are locked", async () => {
+        await seedTeams();
+        const race = interleave("Badge", () => raw.badge.update({ where: { id: "b1" }, data: { label: "Chief" } }));
+        const cdb = race.extend({ models: { Badge: true } });
+        await cdb.$transaction(
+          async (tx: Any) => {
+            await tx.member.update({
+              where: { id: "m1" },
+              data: { badges: { update: { where: { id: "b1" }, data: { label: "Captain" } } } },
+            });
+          },
+          provider === "mysql" ? { isolationLevel: "ReadCommitted" } : undefined,
+        );
+        expect(await race.state.other).toBe("done");
+        expect((await all()).map((e) => e.changes)).toEqual([{ label: { before: "Chief", after: "Captain" } }]);
+      });
+
+      it("reads the rows a foreign key deletes again once they are locked", async () => {
+        await seedTeams();
+        const race = interleave("Member", () => raw.member.update({ where: { id: "m1" }, data: { name: "Abebe K." } }));
+        const cdb = race.extend({ models: { Team: true, Member: true } });
+        await cdb.$transaction(
+          async (tx: Any) => {
+            await tx.team.delete({ where: { id: "t1" } });
+          },
+          provider === "mysql" ? { isolationLevel: "ReadCommitted" } : undefined,
+        );
+        expect(await race.state.other).toBe("done");
+        const member = (await all()).find((e) => e.target?.id === "m1");
+        expect(member?.changes?.name).toEqual({ before: "Abebe K.", after: null });
+      });
+    });
   });
 }
 
