@@ -337,7 +337,7 @@ export const audit = opentrail({ database, retention: { keep: "365d", maxEvents:
     await audit.holds.place({ reason: "Case", target: { type: "invoice", id: "inv_0" } });
 
     const pruned = io(cwd);
-    expect(await run(["prune", "--config", "audit.mjs"], pruned)).toBe(0);
+    expect(await run(["prune", "--config", "audit.mjs", "--yes"], pruned)).toBe(0);
     expect(pruned.stdout.join("")).toMatch(/Removed 4 events from before .*\nKept 1 old event on legal hold\./);
 
     const csv = io(cwd);
@@ -386,6 +386,22 @@ export const audit = opentrail({ database, retention: { keep: "365d", maxEvents:
     expect(database.events).toHaveLength(3);
     const yes = io(cwd);
     expect(await run(["prune", "--config", "audit.mjs", "--yes"], { ...yes, confirm: no.confirm })).toBe(0);
+    expect(yes.stdout.join("")).toMatch(/^Removed 3 events/);
+  });
+
+  it("needs --yes to prune without a terminal, as in a cron job", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const file = join(cwd, "audit.mjs");
+    writeFileSync(file, config);
+    const { database } = await import(file);
+    const { oldEvents } = await import("../core/old-events");
+    await database.insert(oldEvents(3, 400));
+    const t = io(cwd);
+    expect(await run(["prune", "--config", "audit.mjs"], t)).toBe(1);
+    expect(t.stderr.join("")).toContain("Pass --yes to prune without asking");
+    expect(database.events).toHaveLength(3);
+    const yes = io(cwd);
+    expect(await run(["prune", "--config", "audit.mjs", "-y"], yes)).toBe(0);
     expect(yes.stdout.join("")).toMatch(/^Removed 3 events/);
   });
 

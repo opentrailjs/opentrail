@@ -48,7 +48,7 @@ export async function GET() {
 }
 ```
 
-Or from a terminal or a cron job. The CLI keeps calling `prune()` until nothing old is left. In a terminal it asks first; `--yes` skips the question:
+Or from a terminal or a cron job. The CLI keeps calling `prune()` until nothing old is left. It asks first; `--yes` skips the question, and a cron job, which has no terminal to ask in, must pass it:
 
 <Run command="opentrail prune --config lib/audit.ts" />
 

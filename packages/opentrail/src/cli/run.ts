@@ -64,7 +64,8 @@ Options:
                        ./audit-schema.sql (Kysely), ./audit-guard.sql (guard),
                        ./audit-export.csv (export). For migrate, writes the SQL
                        there instead of running it.
-  -y, --yes            migrate, prune, erase: go ahead without asking
+  -y, --yes            migrate, prune, erase: go ahead without asking. Needed
+                       without a terminal, as in a cron job
   --dry-run            prune: count what would be removed, and remove nothing
   --format <name>      export: csv or ndjson. Default: csv
   --organization <id>  export: only this organization's events
@@ -500,8 +501,12 @@ async function prune(values: Values, io: Io): Promise<number> {
   const audit = await requireInstance(values, io, "prune", "retention");
   if (!audit) return 1;
   const dryRun = values["dry-run"] === true;
-  // Asks in a terminal; a cron job has none, so it runs as before. A dry run removes nothing, so it never asks.
-  if (!dryRun && !values.yes && io.confirm) {
+  // A dry run removes nothing, so it never asks. Without a terminal, as in a cron job, --yes says to go ahead.
+  if (!dryRun && !values.yes) {
+    if (!io.confirm) {
+      io.err("Pruning can't be undone. Pass --yes to prune without asking, as a cron job must.\n");
+      return 1;
+    }
     const keep = audit.options.retention?.keep;
     if (
       !(await io.confirm(

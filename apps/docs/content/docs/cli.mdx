@@ -47,7 +47,7 @@ Run the command again after adding a plugin, then create a migration.
 | `opentrail checkpoint` | Makes checkpoints over the events written since the last one |
 | `opentrail verify`     | Checks every checkpoint and the events they cover. Exits with 1 when something doesn't match |
 | `opentrail accept-late <id...>` | Covers events `verify` reports as late, with a signed revision of their checkpoint. Needs `--reason` |
-| `opentrail prune`      | Removes events older than `retention.keep`, except those on legal hold or not yet sent to a sink, until none are left. In a terminal it asks first; `-y, --yes` skips the question. `--dry-run` shows what would be removed and removes nothing |
+| `opentrail prune`      | Removes events older than `retention.keep`, except those on legal hold or not yet sent to a sink, until none are left. It asks first; `-y, --yes` skips the question, and is needed without a terminal, as in a cron job. `--dry-run` shows what would be removed and removes nothing |
 | `opentrail export`     | Writes events to `./audit-export.csv`. Takes `--format csv` or `ndjson`, `--organization`, `--from`, `--to`, `-o, --output` and `--force` |
 | `opentrail health`     | Shows each sink's delivery lag, waiting events and failed tries, and exits with 1 when one is failing or behind. Takes `--behind-after` and `--json` |
 | `opentrail erase <id>` | Erases one person's details by deleting their key. Asks first. Takes `--reason`, `--ignore-holds` and `-y, --yes`. Needs `personalData` in the config |
