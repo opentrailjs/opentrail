@@ -167,16 +167,20 @@ export function useLogExplorer(options: UseLogExplorerOptions): UseLogExplorerRe
     enabled,
   });
 
+  // The client may be made during render: ask again when its server changes, not when the object does.
+  const clientRef = useRef(client);
+  clientRef.current = client;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `client.baseURL` stands for the client.
   useEffect(() => {
     if (!enabled) return;
     const ac = new AbortController();
-    client.actions({ signal: ac.signal }).then(
+    clientRef.current.actions({ signal: ac.signal }).then(
       (actions) => setDefined(actions),
       // An older server without the endpoint: the actions on loaded pages still fill the list.
       () => {},
     );
     return () => ac.abort();
-  }, [client, enabled]);
+  }, [client.baseURL, enabled]);
 
   // The latest filters, so a change and the callback that reports it see the same value.
   const current = useRef(filters);

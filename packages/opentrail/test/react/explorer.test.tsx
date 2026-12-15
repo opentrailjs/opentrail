@@ -222,4 +222,22 @@ describe("LogExplorer", () => {
     expect(onFiltersChange).toHaveBeenLastCalledWith({});
     expect(result.current.activeFilters).toBe(0);
   });
+
+  it("fetches once when the client is made during render", async () => {
+    const { handler } = await setup();
+    const { result } = renderHook(() =>
+      useLogExplorer({
+        client: createOpentrailClient({
+          baseURL: "https://app.example/api/audit",
+          fetch: handler as unknown as typeof fetch,
+        }),
+      }),
+    );
+    await waitFor(() => expect(result.current.feed.status).toBe("success"));
+    await waitFor(() => expect(result.current.actionOptions.length).toBeGreaterThan(0));
+    // Renders that follow must not ask again.
+    await new Promise((r) => setTimeout(r, 100));
+    expect(urls(handler).filter((u) => u.includes("/actions"))).toHaveLength(1);
+    expect(urls(handler).filter((u) => !u.includes("/actions"))).toHaveLength(1);
+  });
 });
