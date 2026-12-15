@@ -76,7 +76,7 @@ await db.invoice.update({ where: { id: "inv_1" }, data: { amount: 120, status: "
 
 - Only the models you list are recorded, by Prisma model name. The target type is the model name in snake case (`LineItem` becomes `line_item`), or set `target`.
 - Actions are `<target>.created`, `<target>.updated` and `<target>.deleted`, one event per row. Upserts record `created` or `updated`.
-- Rows are named by the model's `@id` or `@@id` (joined with `:`), or failing those its first unique field. Set `id: ["field"]` to choose.
+- Rows are named by the model's `@id` or `@@id` (joined with `:`), or failing those its first unique field, as the database stored it. Set `id: ["field"]` to choose. When the database stores a key in another form than the one you gave, such as a `@db.Uuid` in lower case on Postgres or a `@db.Char` without its trailing spaces on MySQL, Opentrail asks the database for that key alone and names the row as stored. A row it can't read back, for example behind row-level security, gets a summary event and a warning, never nothing.
 - Prisma doesn't return old values, so Opentrail reads the rows first with the same `where`. Inside an interactive `$transaction`, that read and the event write happen in the same transaction. Outside one, and in batch `$transaction([...])`, events are written after the change.
 - More than `maxRows` rows (default 100) in one call records one summary event.
 - What the call returns is unchanged, `select` and `omit` included.

@@ -167,6 +167,24 @@ async function rowsByKey(scope: Scope, info: ModelInfo, keys: unknown[][]): Prom
 }
 
 /**
+ * The row for each key the app gave, by that key's text. The database may
+ * store a key in another form: Postgres writes a uuid in lower case, MySQL
+ * drops the trailing spaces of a CHAR. A key with no row of the same text is
+ * looked up alone, so the database pairs it with its row by its own rules.
+ */
+async function rowsForKeys(scope: Scope, info: ModelInfo, keys: unknown[][]): Promise<Map<string, Row>> {
+  const stored = await rowsByKey(scope, info, keys);
+  const map = new Map<string, Row>();
+  for (const key of keys) {
+    const id = keyString(key);
+    if (map.has(id)) continue;
+    const row = stored.get(id) ?? [...(await rowsByKey(scope, info, [key])).values()][0];
+    if (row) map.set(id, row);
+  }
+  return map;
+}
+
+/**
  * Makes sure the operation returns the key fields, so Opentrail can find the row
  * again. Returns the fields it added, to take back out of the result.
  */
@@ -277,7 +295,8 @@ async function captureCreateMany(
   const given = data.map((row) => keyOf(info, row));
   const known = given.every((k) => k !== undefined) ? (given as unknown[][]) : undefined;
   // With skipDuplicates, rows that were already there are skipped, not created.
-  const existing = known && args.skipDuplicates ? await rowsByKey(scope, info, known) : new Map<string, Row>();
+  const existing = known && args.skipDuplicates ? await rowsForKeys(scope, info, known) : new Map<string, Row>();
+  const existed = new Set([...existing.values()].map((row) => keyString(keyOf(info, row) as unknown[])));
 
   const k = returning ? withKeys(info, args) : { args, added: [] };
   const result = await run(k.args);
@@ -294,15 +313,28 @@ async function captureCreateMany(
     ]);
     return result;
   }
-  const after = await rowsByKey(scope, info, found);
+  const after = await rowsForKeys(scope, info, found);
   const events: Event[] = [];
   const seen = new Set<string>();
+  let missing = 0;
   for (const key of found) {
-    const id = keyString(key);
-    if (seen.has(id) || existing.has(id)) continue;
+    const row = after.get(keyString(key));
+    if (!row) {
+      missing++;
+      continue;
+    }
+    // By the key as stored: a given "tk1  " and the stored "tk1" are the same row.
+    const id = keyString(keyOf(info, row) as unknown[]);
+    if (seen.has(id) || existed.has(id)) continue;
     seen.add(id);
-    const row = after.get(id);
-    if (row) events.push(rowEvent(info, "created", row, null, row));
+    events.push(rowEvent(info, "created", row, null, row));
+  }
+  if (missing > 0) {
+    // Created, but not readable back, for example behind row-level security: never drop them silently.
+    (shared.audit.options.logger ?? console).warn(
+      `[opentrail] ${missing} row(s) created in "${info.model}" couldn't be read back, so a summary event was recorded for them.`,
+    );
+    events.push(summaryEvent(info, "created", missing, undefined, "inserted rows not read back"));
   }
   await write(shared, scope, info, events);
   return result;

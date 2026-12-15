@@ -259,6 +259,25 @@ async function rowsByPk(shared: Shared, scope: Scope, info: TableInfo, keys: unk
   return map;
 }
 
+/**
+ * The row for each key the app gave, by that key's text. The database may
+ * store a key in another form: Postgres writes a uuid in lower case, every
+ * database stores "007" in an integer column as 7, MySQL drops the trailing
+ * spaces of a CHAR. A key with no row of the same text is looked up alone, so
+ * the database pairs it with its row by its own rules.
+ */
+async function rowsForKeys(shared: Shared, scope: Scope, info: TableInfo, keys: unknown[][]) {
+  const stored = await rowsByPk(shared, scope, info, keys);
+  const map = new Map<string, Row>();
+  for (const key of keys) {
+    const id = pkString(key);
+    if (map.has(id)) continue;
+    const row = stored.get(id) ?? (await selectRows(shared, scope, info, pkFilter(info, [key]), { limit: 1 }))[0];
+    if (row) map.set(id, row);
+  }
+  return map;
+}
+
 // ---------- events ----------
 
 type Verb = "created" | "updated" | "deleted";
@@ -502,7 +521,7 @@ async function captureInsert(
     // RETURNING names the rows the upsert wrote; without it, look at the new keys and the rows found before.
     const returnedKeys = keysFromReturning(info, cfg, result);
     const touched = returnedKeys ?? [...(keys ?? []), ...beforeRows.map((r) => pkValues(info, r))];
-    const after = await rowsByPk(shared, scope, info, touched);
+    const after = await rowsForKeys(shared, scope, info, touched);
     const fresh = new Set((keys ?? []).map(pkString));
     const events: LogInput<AnyDrizzle, string>[] = [];
     const seen = new Set<string>();
@@ -510,11 +529,13 @@ async function captureInsert(
     let unknown = 0;
     for (const key of touched) {
       const id = pkString(key);
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const b = before.get(id);
       const a = after.get(id);
       if (!a) continue;
+      // By the key as stored: a given "007" and the row 7 found before are the same row.
+      const storedId = pkString(pkValues(info, a));
+      if (seen.has(storedId)) continue;
+      seen.add(storedId);
+      const b = before.get(storedId);
       if (b) {
         const changes = diff(info, b, a);
         if (Object.keys(changes).length > 0) events.push(rowEvent(info, "updated", a, changes));
@@ -549,11 +570,20 @@ async function captureInsert(
     ]);
     return result;
   }
-  const after = await rowsByPk(shared, scope, info, found);
+  const after = await rowsForKeys(shared, scope, info, found);
   const events: LogInput<AnyDrizzle, string>[] = [];
+  let missing = 0;
   for (const key of found) {
     const row = after.get(pkString(key));
     if (row) events.push(rowEvent(info, "created", row, diff(info, null, row)));
+    else missing++;
+  }
+  if (missing > 0) {
+    // Inserted, but not readable back, for example behind row-level security: never drop them silently.
+    (shared.audit.options.logger ?? console).warn(
+      `[opentrail] ${missing} row(s) inserted into "${info.name}" couldn't be read back, so a summary event was recorded for them.`,
+    );
+    events.push(summaryEvent(info, "created", missing, undefined, "inserted rows not read back"));
   }
   await writeEvents(shared, scope, info, events);
   return result;

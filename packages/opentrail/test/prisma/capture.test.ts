@@ -281,6 +281,26 @@ for (const target of testDatabases) {
       expect((await all()).map((e) => `${e.action} ${e.target?.id}`)).toEqual(["invoice.created inv_b"]);
     });
 
+    it.runIf(provider !== "sqlite")("records created rows whose key the database stores in another form", async () => {
+      // Postgres writes a uuid in lower case; MySQL drops the trailing spaces of a CHAR.
+      const given = (n: number) =>
+        provider === "pg" ? `0198c2a4-0000-7000-8000-00000000000${n}`.toUpperCase() : `tk${n}  `;
+      const stored = (n: number) => (provider === "pg" ? given(n).toLowerCase() : `tk${n}`);
+      const tokens = extend(audit, { models: { Token: true } });
+      await tokens.token.createMany({ data: [1, 2].map((n) => ({ id: given(n), label: `key ${n}` })) });
+      expect((await all()).map((e) => `${e.action} ${e.target?.id}`)).toEqual([
+        `token.created ${stored(1)}`,
+        `token.created ${stored(2)}`,
+      ]);
+      // A row that was already there, given again in the other form, is skipped, not created.
+      await tokens.token.createMany({
+        data: [1, 3].map((n) => ({ id: given(n), label: `key ${n}` })),
+        skipDuplicates: true,
+      });
+      expect((await all()).map((e) => e.target?.id)).toEqual([stored(1), stored(2), stored(3)]);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
     describe("transactions", () => {
       it("commits the change and its event together", async () => {
         await db.$transaction(async (tx: Any) => {

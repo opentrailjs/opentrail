@@ -24,6 +24,10 @@ const DATASOURCE: Record<GenerateProvider, { provider: string; url: string }> = 
 
 function appModels(provider: GenerateProvider): string {
   const money = provider === "sqlite" ? "Decimal?" : "Decimal? @db.Decimal(10, 2)";
+  // A key the database stores in another form than the one given: Postgres writes a uuid in
+  // lower case, MySQL drops a CHAR's trailing spaces. SQLite keeps text as it is.
+  const tokenId =
+    provider === "pg" ? "String @id @db.Uuid" : provider === "mysql" ? "String @id @db.Char(8)" : "String @id";
   return `
 model Invoice {
   id        String   @id @default(cuid())
@@ -70,6 +74,13 @@ model Note {
   body String
 
   @@map("notes")
+}
+
+model Token {
+  id    ${tokenId}
+  label String
+
+  @@map("tokens")
 }
 `;
 }

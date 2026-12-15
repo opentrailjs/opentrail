@@ -1,4 +1,5 @@
 import { eq, inArray, sql } from "drizzle-orm";
+import * as pg from "drizzle-orm/pg-core";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { drizzleAdapter, withAudit } from "../../src/drizzle/index";
 import { auditTable } from "../../src/drizzle/schema";
@@ -104,6 +105,49 @@ for (const target of testDatabases) {
       expect(event?.changes?.amount).toEqual({ before: 100, after: null });
       expect(event?.changes?.updatedAt).toBeUndefined();
       expect(await raw.select().from(schema.invoices)).toEqual([]);
+    });
+
+    it("records a created row whose key the database stores in another form", async () => {
+      // An integer key given as text: every database stores "007" as 7.
+      await db.insert(schema.products).values({ id: "007" as never, name: "Pen", price: 5 });
+      await db.insert(schema.products).values([
+        { id: "010" as never, name: "Ink", price: 3 },
+        { id: 11, name: "Pad", price: 2 },
+      ]);
+      expect((await all()).map((e) => [e.action, e.target?.id])).toEqual([
+        ["product.created", "7"],
+        ["product.created", "10"],
+        ["product.created", "11"],
+      ]);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it.runIf(provider === "pg")("records a row whose uuid Postgres stores in lower case", async () => {
+      const tokens = pg.pgTable("tokens", { id: pg.uuid("id").primaryKey(), label: pg.text("label").notNull() });
+      await tdb.createTables({ tokens });
+      const tokenDb = withAudit(raw, audit, { tables: { tokens: true } });
+      const id = crypto.randomUUID().toUpperCase();
+      await tokenDb.insert(tokens).values({ id, label: "deploy key" });
+      const [event] = await all();
+      expect(event?.action).toBe("token.created");
+      expect(event?.target?.id).toBe(id.toLowerCase());
+      expect(event?.changes?.label).toEqual({ before: null, after: "deploy key" });
+    });
+
+    it.runIf(provider === "pg")("records a summary, with a warning, for a row it can't read back", async () => {
+      const codes = pg.pgTable("codes", { id: pg.text("id").primaryKey(), label: pg.text("label").notNull() });
+      await tdb.createTables({ codes });
+      // A trigger that makes its own id: the row is stored, but not under the key the app gave.
+      await tdb.exec(
+        "CREATE OR REPLACE FUNCTION codes_prefix() RETURNS trigger AS $$ BEGIN NEW.id := 'c_' || NEW.id; RETURN NEW; END $$ LANGUAGE plpgsql",
+      );
+      await tdb.exec("CREATE TRIGGER codes_prefix BEFORE INSERT ON codes FOR EACH ROW EXECUTE FUNCTION codes_prefix()");
+      const codeDb = withAudit(raw, audit, { tables: { codes: true } });
+      await codeDb.insert(codes).values({ id: "a1", label: "launch" });
+      const [event] = await all();
+      expect(event?.action).toBe("code.created");
+      expect(event?.metadata).toMatchObject({ summary: true, rows: 1, reason: "inserted rows not read back" });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("couldn't be read back"));
     });
 
     it("records one event per row for a bulk update", async () => {
