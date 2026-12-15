@@ -147,10 +147,17 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
     return out;
   };
 
-  /** The select list: each column as its field name, dates as UTC text on MySQL and SQL Server. */
+  /**
+   * The select list: each column as its field name, dates as UTC text on
+   * MySQL and SQL Server, and JSON as text on Postgres and MySQL. Drivers
+   * parse JSON or not (MariaDB's hands it back as text), and a JSON string
+   * that looks like JSON would be parsed twice: `createAdapter` parses the text once.
+   */
   const selection = (columns: [string, string, FieldDef["type"] | undefined][]) => {
     return columns.map(([field, col, type]) => {
       const ref = sql.ref(col);
+      if (type === "json" && provider === "pg") return sql`${ref}::text`.as(field);
+      if (type === "json" && provider === "mysql") return sql`CAST(${ref} AS CHAR)`.as(field);
       if (type === "date" && provider === "mysql") return sql`CAST(${ref} AS CHAR)`.as(field);
       if (type === "date" && provider === "mssql") return sql`CONVERT(varchar(23), ${ref}, 126)`.as(field);
       return ref.as(field);
@@ -228,6 +235,7 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
     tableName,
     maxParameters,
     supportsJSON: jsonType,
+    readsJSONAsText: true,
     async insert(rows, { tx }) {
       if (tx !== undefined) return insertEvents(tx, rows);
       const width = eventColumns().length;

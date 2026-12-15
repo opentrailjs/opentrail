@@ -3,6 +3,7 @@ import { definePlugin, type OpentrailPlugin, opentrail, opentrailSchema } from "
 import { prismaAdapter } from "../../src/prisma/index";
 import type { AuditEvent } from "../../src/types";
 import { checkDeadLetters, skippingSink } from "../core/dead-letter-checks";
+import { checkJsonValues } from "../core/json-checks";
 import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
 import { OUTBOX_SCHEMA } from "./setup/prepare-schema";
@@ -79,6 +80,11 @@ for (const target of testDatabases) {
     it("updateRow changes a mark only while a field still holds the value", async () => {
       const { audit } = await setup();
       await checkUpdateRow(audit.options.database, "outbox_delivery");
+    });
+
+    it("keeps JSON values as they went in, strings that look like JSON too", async () => {
+      const { audit } = await setup();
+      await checkJsonValues(audit.options.database, "outbox_delivery");
     });
 
     it("sends each event once when two processes deliver at the same time", async () => {

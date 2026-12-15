@@ -3,6 +3,7 @@ import { checkMaxParameters, chunks } from "../adapter";
 import {
   type AdapterOptions,
   createAdapter,
+  type FieldDef,
   idTimestamp,
   type OpentrailAdapter,
   OpentrailError,
@@ -74,8 +75,26 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
     return { t, def };
   };
 
+  /**
+   * Every column of a table, with its plugin JSON columns as text on Postgres
+   * and MySQL. Drivers parse JSON or not (MariaDB's hands it back as text), and
+   * Drizzle's Postgres JSON columns parse a string again, so a JSON string that
+   * looks like JSON would change: `createAdapter` parses the text once.
+   */
+  const columnsOf = (t: AnyDrizzle, fields: Record<string, FieldDef>) => {
+    const columns: Record<string, unknown> = { ...getTableColumns(t) };
+    if (provider === "sqlite") return columns;
+    for (const [name, def] of Object.entries(fields)) {
+      if (def.type !== "json") continue;
+      columns[name] = provider === "pg" ? sql`${t[name]}::text` : sql`CAST(${t[name]} AS CHAR)`;
+    }
+    return columns;
+  };
+  const events = () => columnsOf(table, schema.fields);
+
   return createAdapter({
     id: "drizzle",
+    readsJSONAsText: provider !== "sqlite",
     tableName,
     maxParameters,
     async insert(rows, { tx }) {
@@ -108,7 +127,7 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
       }
     },
     async getByIdempotencyKeys(keys, { tx }) {
-      return (tx ?? db).select().from(table).where(inArray(table.idempotencyKey, keys));
+      return (tx ?? db).select(events()).from(table).where(inArray(table.idempotencyKey, keys));
     },
     async query(q) {
       const where: (SQL | undefined)[] = [];
@@ -132,14 +151,14 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
         where.push(lt(table.id, q.cursor));
       }
       return db
-        .select()
+        .select(events())
         .from(table)
         .where(and(...where))
         .orderBy(desc(table.occurredAt), desc(table.id))
         .limit(q.limit);
     },
     async get(id) {
-      const rows = await db.select().from(table).where(eq(table.id, id)).limit(1);
+      const rows = await db.select(events()).from(table).where(eq(table.id, id)).limit(1);
       return rows[0] ?? null;
     },
     async deleteEvents(ids) {
@@ -159,7 +178,7 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
         where.push(gt(table.id, after));
       }
       return db
-        .select()
+        .select(events())
         .from(table)
         .where(where.length > 0 ? and(...where) : undefined)
         .orderBy(asc(table.id))
@@ -167,7 +186,7 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
     },
     async getRow(name, key, { tx }) {
       const { t, def } = pluginTableFor(name);
-      const rows = await (tx ?? db).select().from(t).where(eq(t[def.primaryKey], key)).limit(1);
+      const rows = await (tx ?? db).select(columnsOf(t, def.fields)).from(t).where(eq(t[def.primaryKey], key)).limit(1);
       return rows[0] ?? null;
     },
     async readRows(name, { after, limit, order }) {
@@ -175,7 +194,7 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
       const key = t[def.primaryKey];
       const newestFirst = order === "desc";
       return db
-        .select()
+        .select(columnsOf(t, def.fields))
         .from(t)
         .where(after === undefined ? undefined : newestFirst ? lt(key, after) : gt(key, after))
         .orderBy(newestFirst ? desc(key) : asc(key))

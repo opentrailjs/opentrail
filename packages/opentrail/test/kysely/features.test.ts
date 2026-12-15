@@ -11,6 +11,7 @@ import {
 import { kyselyAdapter } from "../../src/kysely/index";
 import type { AuditEvent } from "../../src/types";
 import { checkDeadLetters, skippingSink } from "../core/dead-letter-checks";
+import { checkJsonValues } from "../core/json-checks";
 import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
 import { oldEvents } from "../core/old-events";
 import { type KyselyTestDatabase, kyselyDatabases, openKysely } from "./setup/databases";
@@ -140,6 +141,18 @@ for (const target of kyselyDatabases) {
         "k_event",
       );
       await checkUpdateRow(audit.options.database, "k_delivery");
+    });
+
+    it("keeps JSON values as they went in, strings that look like JSON too", async () => {
+      const audit = await fresh(
+        { plugins: [region, sinkPlugin().plugin], delivery: { tableName: "k_delivery" }, logger: { warn: () => {} } },
+        "k_event",
+      );
+      await checkJsonValues(audit.options.database, "k_delivery");
+      for (const tags of ["[1]", '{"a":1}', ["a", { b: 1 }]]) {
+        const logged = await audit.log({ action: "invoice.updated", fields: { tags } });
+        expect((await audit.get(logged?.id as string))?.fields?.tags).toEqual(tags);
+      }
     });
 
     it("sends each event once when two processes deliver at the same time", async () => {

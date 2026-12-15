@@ -45,6 +45,14 @@ export interface CreateAdapterConfig {
   supportsJSON?: boolean;
   /** Set to `false` when the database has no date type. Dates are then stored as ISO text. */
   supportsDates?: boolean;
+  /**
+   * Set when the plugin JSON columns this adapter reads come back as JSON
+   * text, for `createAdapter` to parse. Without it, where the database has a
+   * JSON type, a value read back as a string is a JSON string and stays one.
+   * Select the columns as text when the driver might parse them or not
+   * (MariaDB hands JSON back as text, MySQL doesn't).
+   */
+  readsJSONAsText?: boolean;
   /** Insert the rows. Skip, without an error, a row whose `idempotencyKey` is already stored or comes twice. */
   insert(rows: AdapterRow[], opts: { tx?: unknown; tableName: string }): Promise<void>;
   /** Return at most `q.limit` rows matching the query, newest first (by `id`, descending). */
@@ -111,22 +119,15 @@ function encodeValue(def: FieldDef, value: unknown, json: boolean, dates: boolea
   return value;
 }
 
-/** A plugin value as the database handed it back. */
-function decodeValue(def: FieldDef, value: unknown, json: boolean): FieldValue {
+/**
+ * A plugin value as the database handed it back. `jsonText` says JSON comes
+ * back as text; otherwise it comes back parsed, and a string is a JSON string.
+ */
+function decodeValue(def: FieldDef, value: unknown, jsonText: boolean): FieldValue {
   if (value === null || value === undefined) return null;
   switch (def.type) {
     case "json":
-      if (typeof value !== "string") return value as FieldValue;
-      if (!json) return JSON.parse(value) as FieldValue;
-      // Some drivers hand JSON back as text even where the database has a JSON type (MariaDB through mysql2).
-      if (/^\s*[[{]/.test(value)) {
-        try {
-          return JSON.parse(value) as FieldValue;
-        } catch {
-          return value;
-        }
-      }
-      return value;
+      return (typeof value === "string" && jsonText ? JSON.parse(value) : value) as FieldValue;
     case "date":
       return parseDate(value as Date | string | number);
     case "number":
@@ -147,6 +148,7 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
   const tableName = config.tableName ?? "audit_event";
   const json = config.supportsJSON ?? true;
   const dates = config.supportsDates ?? true;
+  const jsonText = !json || config.readsJSONAsText === true;
   let schema: OpentrailSchema = { fields: {}, tables: {} };
   const fieldEntries = () => Object.entries(schema.fields);
 
@@ -168,7 +170,7 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
     const entries = fieldEntries();
     if (entries.length > 0) {
       const fields: Record<string, FieldValue> = {};
-      for (const [name, def] of entries) fields[name] = decodeValue(def, r[name], json);
+      for (const [name, def] of entries) fields[name] = decodeValue(def, r[name], jsonText);
       event.fields = fields;
     }
     return event;
@@ -251,7 +253,7 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
   }
   const decodeRow = (table: string, row: Record<string, unknown>) => {
     const out: Record<string, unknown> = {};
-    for (const [name, fd] of Object.entries(tableDef(table).fields)) out[name] = decodeValue(fd, row[name], json);
+    for (const [name, fd] of Object.entries(tableDef(table).fields)) out[name] = decodeValue(fd, row[name], jsonText);
     return out;
   };
   const encodeRow = (table: string, row: Record<string, unknown>) => {
