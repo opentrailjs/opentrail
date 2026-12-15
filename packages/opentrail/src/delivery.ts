@@ -23,6 +23,52 @@ export interface DeliveryOptions {
    * the sink to another after this long. Default `"1m"`.
    */
   lease?: Duration;
+  /** The table of events a sink passed over, with `onRejected: "skip"`. Default `audit_dead_letter`. */
+  deadLetterTableName?: string;
+}
+
+/** An event a sink passed over because its receiver refused it for good. */
+export interface DeadLetter {
+  /** The sink's plugin id. */
+  sink: string;
+  eventId: string;
+  /** Why the receiver refused it. */
+  error: string;
+  skippedAt: Date;
+  /** When `redeliver()` last sent it, or `null`. */
+  resentAt: Date | null;
+}
+
+export interface DeadLettersOptions {
+  /** Only this sink's. */
+  sink?: string;
+  /** Most dead letters on one page. Default 100, at most 1000. */
+  limit?: number;
+  /** `nextCursor` from the page before. */
+  cursor?: string;
+}
+
+/** Dead letters by sink, then oldest event first. */
+export interface DeadLetterPage {
+  letters: DeadLetter[];
+  /** Pass as `cursor` for the next page. Only when there is one. */
+  nextCursor?: string;
+}
+
+export interface RedeliverRequest {
+  /** The sink to send to, by plugin id. */
+  sink: string;
+  /** The ids of stored events to send to it again, at most 1000. */
+  events: readonly string[];
+}
+
+export interface RedeliverReport {
+  /** Events sent. */
+  sent: number;
+  /** Ids not in the event table, for example because retention removed them. */
+  missing: string[];
+  /** The error from `send`, when a batch failed. The batches before it were sent. */
+  error?: unknown;
 }
 
 export interface DeliverOptions {
@@ -131,6 +177,8 @@ interface Deps {
   window: number;
   /** How long a process keeps a sink without renewing. */
   lease: number;
+  /** The dead letter table. */
+  deadLetterTable: string;
   logger: Logger;
   ensureInit(): Promise<void>;
   /** Turns stored rows into the events a sink gets. Default: `fromStoredEvent`. */
@@ -194,6 +242,8 @@ function errorText(error: unknown): string {
 export function createDelivery(deps: Deps) {
   const sinks = deps.plugins.filter((p): p is OpentrailPlugin & { sink: OpentrailSink } => Boolean(p.sink));
   if (!(deps.lease > 0)) throw new OpentrailError("CONFIG", "delivery.lease must be longer than 0.");
+  /** Whether any sink passes over refused events, and so keeps dead letters. */
+  const skipping = sinks.some((s) => s.sink.onRejected === "skip");
   let queue: Promise<unknown> = Promise.resolve();
 
   function requireAdapter() {
@@ -538,6 +588,8 @@ export function createDelivery(deps: Deps) {
               report.sent++;
               mark = await advance(mark, [row], upTo, now);
             } else if (skip && isRejected(single)) {
+              // Kept before the mark moves past the event, so a crash in between doesn't lose it.
+              await recordDeadLetter(plugin.id, row.id, single);
               report.skipped = (report.skipped ?? 0) + 1;
               deps.logger.warn(
                 `[opentrail] Sink "${plugin.id}" skipped event ${row.id}: the receiver refused it (${errorText(single)}).`,
@@ -591,6 +643,121 @@ export function createDelivery(deps: Deps) {
     }
   }
 
+  /** The adapter, when it can keep dead letters. */
+  function deadLetterAdapter() {
+    const { adapter } = deps;
+    if (!adapter.insertRow || !adapter.readRows || !adapter.getRow || !adapter.upsertRow) {
+      throw new OpentrailError(
+        "CONFIG",
+        `The ${adapter.id} adapter can't keep dead letters for sinks with onRejected: "skip": it needs insertRow, readRows, getRow and upsertRow.`,
+      );
+    }
+    return adapter as Required<Pick<OpentrailAdapter, "insertRow" | "readRows" | "getRow" | "upsertRow">>;
+  }
+
+  async function recordDeadLetter(sinkId: string, eventId: string, error: unknown): Promise<void> {
+    await deadLetterAdapter().insertRow(deps.deadLetterTable, {
+      id: `${sinkId}:${eventId}`,
+      sinkId,
+      eventId,
+      error: errorText(error),
+      skippedAt: new Date(),
+      resentAt: null,
+    });
+  }
+
+  function toDeadLetter(row: Record<string, unknown>): DeadLetter {
+    const date = (v: unknown) => (v instanceof Date ? v : new Date(v as string));
+    return {
+      sink: String(row.sinkId),
+      eventId: String(row.eventId),
+      error: String(row.error ?? ""),
+      skippedAt: date(row.skippedAt),
+      resentAt: row.resentAt === null || row.resentAt === undefined ? null : date(row.resentAt),
+    };
+  }
+
+  /** The dead letters, by sink and then oldest event first. */
+  async function deadLetters(opts: DeadLettersOptions = {}): Promise<DeadLetterPage> {
+    await deps.ensureInit();
+    if (opts.sink !== undefined) chooseSinks([opts.sink]);
+    const limit = Math.min(1000, Math.max(1, Math.floor(opts.limit ?? 100)));
+    if (opts.cursor !== undefined && (typeof opts.cursor !== "string" || opts.cursor === "")) {
+      throw new OpentrailError("INVALID_CURSOR", "deadLetters() cursor must be the nextCursor of a page before.");
+    }
+    if (!skipping) return { letters: [] };
+    const adapter = deadLetterAdapter();
+    // Keys are `<sink id>:<event id>`, so one sink's letters are together, oldest event first.
+    const prefix = opts.sink === undefined ? "" : `${opts.sink}:`;
+    const found: Record<string, unknown>[] = [];
+    let after = opts.cursor ?? (prefix || undefined);
+    const page = Math.min(1000, limit + 1);
+    for (;;) {
+      const rows = await adapter.readRows(
+        deps.deadLetterTable,
+        after === undefined ? { limit: page } : { after, limit: page },
+      );
+      for (const row of rows) {
+        if (!String(row.id).startsWith(prefix)) return pageOf(found, limit);
+        if (opts.sink !== undefined && row.sinkId !== opts.sink) continue;
+        found.push(row);
+        if (found.length > limit) return pageOf(found, limit);
+      }
+      const last = rows[rows.length - 1];
+      if (!last || rows.length < page) return pageOf(found, limit);
+      after = String(last.id);
+    }
+  }
+
+  function pageOf(rows: Record<string, unknown>[], limit: number): DeadLetterPage {
+    const letters = rows.slice(0, limit).map(toDeadLetter);
+    if (rows.length <= limit) return { letters };
+    return { letters, nextCursor: String(rows[limit - 1]?.id) };
+  }
+
+  /** Sends stored events to one sink again, outside its mark, and notes it on their dead letters. */
+  async function redeliver(req: RedeliverRequest): Promise<RedeliverReport> {
+    await deps.ensureInit();
+    const [plugin] = chooseSinks([req.sink]);
+    const ids = [...new Set(req.events ?? [])];
+    if (ids.length === 0) throw new OpentrailError("VALIDATION", "redeliver() needs at least one event id.");
+    if (ids.length > 1000)
+      throw new OpentrailError("VALIDATION", "redeliver() takes at most 1000 event ids at a time.");
+    if (ids.some((id) => typeof id !== "string" || id === "")) {
+      throw new OpentrailError("VALIDATION", "redeliver() event ids must be non-empty strings.");
+    }
+    const sink = (plugin as OpentrailPlugin & { sink: OpentrailSink }).sink;
+    const rows: StoredEvent[] = [];
+    const missing: string[] = [];
+    for (const id of ids) {
+      const row = await deps.adapter.get(id);
+      if (row) rows.push(row);
+      else missing.push(id);
+    }
+    rows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const size = Math.max(1, Math.floor(sink.batchSize ?? DEFAULT_BATCH));
+    const report: RedeliverReport = { sent: 0, missing };
+    for (let i = 0; i < rows.length; i += size) {
+      const batch = rows.slice(i, i + size);
+      try {
+        const events = deps.toEvents ? await deps.toEvents(batch) : batch.map((e) => fromStoredEvent(e));
+        await sink.send(events, { attempt: 1 });
+      } catch (error) {
+        report.error = error ?? new Error("send failed");
+        return report;
+      }
+      report.sent += batch.length;
+      if (skipping) {
+        const adapter = deadLetterAdapter();
+        for (const e of batch) {
+          const letter = await adapter.getRow(deps.deadLetterTable, `${req.sink}:${e.id}`);
+          if (letter) await adapter.upsertRow(deps.deadLetterTable, { ...letter, resentAt: new Date() });
+        }
+      }
+    }
+    return report;
+  }
+
   function chooseSinks(ids: string[] | undefined) {
     if (!ids) return sinks;
     const unknown = ids.filter((id) => !sinks.some((s) => s.id === id));
@@ -603,6 +770,7 @@ export function createDelivery(deps: Deps) {
     if (sinks.length === 0) return { sinks: [] };
     requireAdapter();
     const chosen = chooseSinks(opts.sinks);
+    if (chosen.some((s) => s.sink.onRejected === "skip")) deadLetterAdapter();
     // Side by side, so a slow or failing sink doesn't hold up the others. Each has its own mark.
     const runs = await Promise.allSettled(chosen.map((s) => runSink(s, opts)));
     const thrown = runs.find((r): r is PromiseRejectedResult => r.status === "rejected");
@@ -639,6 +807,8 @@ export function createDelivery(deps: Deps) {
     sinkCount: sinks.length,
     deliver: deliverQueued,
     health,
+    deadLetters,
+    redeliver,
     start(opts: StartDeliveryOptions = {}): DeliveryWorker {
       const every = parseDuration(opts.every ?? "5s", "startDelivery every");
       if (sinks.length === 0) throw new OpentrailError("CONFIG", "startDelivery() needs at least one sink plugin.");

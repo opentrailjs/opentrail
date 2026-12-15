@@ -299,6 +299,19 @@ describe("opentrail/metrics", () => {
     expect(m.callbacks).toHaveLength(0);
   });
 
+  it("counts the events a sink passed over", () => {
+    const m = fakeMeter();
+    const metrics = deliveryMetrics(
+      { deliveryHealth: async () => ({ ok: true, checkedAt: new Date(), sinks: [] }) },
+      {
+        meter: m.meter,
+      },
+    );
+    metrics.record({ sinks: [{ id: "siem", sent: 4, skipped: 2, caughtUp: true }] });
+    metrics.record({ sinks: [{ id: "siem", sent: 1, caughtUp: true }] });
+    expect(m.counters.get("opentrail.delivery.skipped")).toEqual([{ value: 2, attributes: { sink: "siem" } }]);
+  });
+
   it("takes a prefix and health options", async () => {
     const r = recorder();
     const { audit, logOld } = setup(r.plugin);

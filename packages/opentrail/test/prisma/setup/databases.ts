@@ -23,6 +23,7 @@ export const MODELS = [
   "teamAudit",
   "outboxEvent",
   "outboxDelivery",
+  "outboxDeadLetter",
 ] as const;
 /** The checkpoint tests' tables. Left out of MODELS: their guard blocks deleteMany, so they are recreated instead. */
 const PROOF_TABLES = ["proof_event", "proof_checkpoint"];
@@ -39,6 +40,7 @@ const TABLES = [
   "team_audit",
   "outbox_event",
   "outbox_delivery",
+  "outbox_dead_letter",
   ...PROOF_TABLES,
   ...KEPT_TABLES,
 ];

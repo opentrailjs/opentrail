@@ -106,6 +106,7 @@ audit.startDelivery({ onReport: delivery.record });
 | `opentrail.delivery.failures`   | gauge   | Failed tries in a row                   |
 | `opentrail.delivery.sent`       | counter | Events sent, from `record`              |
 | `opentrail.delivery.errors`     | counter | Failed tries, from `record`             |
+| `opentrail.delivery.skipped`    | counter | Events a sink passed over, from `record` |
 
 Without OpenTelemetry, `startDelivery({ onReport })` gets each run's report, with what every sink sent and whether it failed. Send those numbers wherever you keep yours.
 
@@ -220,7 +221,23 @@ export const warehouseSink = definePlugin({
 ```
 
 - Throw `rejected(message)` when the receiver refused the events for good, so sending them again won't help. Delivery then sends the batch one event at a time to find the refused one.
-- `onRejected` says what happens to that event. `"stop"`, the default, keeps trying it and the sink waits on it. `"skip"` logs a warning, goes past it and counts it in the report's `skipped`.
+- `onRejected` says what happens to that event. `"stop"`, the default, keeps trying it and the sink waits on it. `"skip"` logs a warning, keeps a [dead letter](#dead-letters), goes past it and counts it in the report's `skipped`.
 - Set `retryAfter` (milliseconds) on any other error you throw to wait at least that long before the next try.
+
+### Dead letters
+
+With `onRejected: "skip"`, each event a sink passes over gets a row in the dead letter table, `audit_dead_letter`: the sink, the event id, why the receiver refused it and when. The table is there only when a sink skips, so add it with `opentrail generate` or `opentrail migrate` when you turn `"skip"` on. It holds the event id, not a copy of the event: sending it again reads the event as it is then, so [erased personal data](/docs/personal-data) stays erased, and an event retention removed can't be sent again. The refusal is kept as the receiver wrote it, cut to 250 characters.
+
+Read them by sink, oldest event first, and once the receiver is fixed, send them again:
+
+```ts
+const { letters, nextCursor } = await audit.deadLetters({ sink: "warehouse" });
+// [{ sink: "warehouse", eventId: "0193…", error: "The warehouse refused the batch.", skippedAt, resentAt: null }]
+
+const report = await audit.redeliver({ sink: "warehouse", events: letters.map((l) => l.eventId) });
+// { sent: 12, missing: [] }
+```
+
+`redeliver` sends the events as delivery would, in the sink's batches, without moving its mark, and sets `resentAt` on their dead letters. When a batch fails, the report has its `error`, and the batches before it were sent. `missing` lists ids no longer in the event table. Take `nextCursor` to the next page with `deadLetters({ cursor })`, and `deliveryMetrics` counts skipped events in `opentrail.delivery.skipped`. Set `delivery: { deadLetterTableName }` to name the table yourself.
 
 Every adapter that ships with Opentrail can deliver: memory, Drizzle, Prisma and Kysely. A custom adapter needs `readAfter`, `getRow` and `upsertRow`. See [Adapters](/docs/adapters).

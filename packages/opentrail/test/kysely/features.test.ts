@@ -10,6 +10,7 @@ import {
 } from "../../src/index";
 import { kyselyAdapter } from "../../src/kysely/index";
 import type { AuditEvent } from "../../src/types";
+import { checkDeadLetters, skippingSink } from "../core/dead-letter-checks";
 import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
 import { oldEvents } from "../core/old-events";
 import { type KyselyTestDatabase, kyselyDatabases, openKysely } from "./setup/databases";
@@ -61,6 +62,7 @@ const TABLES = [
   "team_audit",
   "k_event",
   "k_delivery",
+  "k_dead_letter",
   "k_checkpoint",
   "k_retention",
   "k_hold",
@@ -117,6 +119,19 @@ for (const target of kyselyDatabases) {
         region: "eu-west",
         flagged: false,
       });
+    });
+
+    it("keeps a dead letter for a refused event and sends it again", async () => {
+      const sink = skippingSink();
+      const audit = await fresh(
+        {
+          plugins: [region, sink.plugin],
+          delivery: { tableName: "k_delivery", deadLetterTableName: "k_dead_letter" },
+          logger: { warn: () => {} },
+        },
+        "k_event",
+      );
+      await checkDeadLetters(audit, sink);
     });
 
     it("updateRow changes a mark only while a field still holds the value", async () => {

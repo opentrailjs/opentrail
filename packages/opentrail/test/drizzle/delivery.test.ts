@@ -5,6 +5,7 @@ import { auditTable } from "../../src/drizzle/schema";
 import { definePlugin, type OpentrailPlugin, opentrail, opentrailSchema, rejected } from "../../src/index";
 import { toStoredEvent } from "../../src/stored";
 import type { AuditEvent } from "../../src/types";
+import { checkDeadLetters, skippingSink } from "../core/dead-letter-checks";
 import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
 import { idAt } from "../core/old-events";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
@@ -39,19 +40,24 @@ const region = definePlugin({
 
 const TABLE = "outbox_event";
 const MARKS = "outbox_delivery";
+const LETTERS = "outbox_dead_letter";
 
 for (const target of testDatabases) {
-  const schema = opentrailSchema({ plugins: [region, sinkPlugin().plugin], delivery: { tableName: MARKS } });
+  const schema = opentrailSchema({
+    plugins: [region, sinkPlugin().plugin, skippingSink().plugin],
+    delivery: { tableName: MARKS, deadLetterTableName: LETTERS },
+  });
   const events = auditTable(target.provider, TABLE, schema.fields);
   const marks = pluginTable(target.provider, MARKS, schema.tables[MARKS] as never);
+  const letters = pluginTable(target.provider, LETTERS, schema.tables[LETTERS] as never);
   let tdb: TestDatabase | undefined;
   const ready = async () => {
     if (!tdb) {
       tdb = await openDatabase(target);
       open.push(tdb);
-      await tdb.createTables({ events, marks });
+      await tdb.createTables({ events, marks, letters });
     }
-    await tdb.truncate([events, marks]);
+    await tdb.truncate([events, marks, letters]);
     return tdb;
   };
   const setup = async () => {
@@ -67,6 +73,18 @@ for (const target of testDatabases) {
   };
 
   describe(`delivery with Drizzle on ${target.name}`, () => {
+    it("keeps a dead letter for a refused event and sends it again", async () => {
+      const { db } = await setup();
+      const sink = skippingSink();
+      const audit = opentrail({
+        database: drizzleAdapter(db, { tableName: TABLE }),
+        plugins: [region, sink.plugin],
+        delivery: { tableName: MARKS, deadLetterTableName: LETTERS },
+        logger: { warn: () => {} },
+      });
+      await checkDeadLetters(audit, sink);
+    });
+
     it("updateRow changes a mark only while a field still holds the value", async () => {
       const { audit } = await setup();
       await checkUpdateRow(audit.options.database, MARKS);
@@ -150,7 +168,7 @@ for (const target of testDatabases) {
       const audit = opentrail({
         database,
         plugins: [region, plugin],
-        delivery: { tableName: MARKS, window: "3s" },
+        delivery: { tableName: MARKS, deadLetterTableName: LETTERS, window: "3s" },
         logger: { warn: () => {} },
       });
       const first = toStoredEvent((await audit.log({ action: "invoice.updated" })) as AuditEvent);

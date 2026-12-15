@@ -7,6 +7,7 @@ import type { FieldDef, FieldValue, OpentrailSchema, TableDef } from "./types";
 
 /** The delivery mark table's name when `delivery.tableName` isn't set. */
 export const DEFAULT_DELIVERY_TABLE = "audit_delivery";
+export const DEFAULT_DEAD_LETTER_TABLE = "audit_dead_letter";
 
 const TABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const FIELD_NAME_PATTERN = /^[a-z][A-Za-z0-9]*$/;
@@ -72,6 +73,28 @@ export function deliveryTable(): TableDef {
   };
 }
 
+/**
+ * The dead letter table: one row for each event a sink passed over because
+ * its receiver refused it for good, with `onRejected: "skip"`. It holds the
+ * event id, not the event, so erasing a person's data reaches it too.
+ */
+export function deadLetterTable(): TableDef {
+  return {
+    primaryKey: "id",
+    fields: {
+      /** `<sink id>:<event id>`. */
+      id: { type: "string", required: true },
+      sinkId: { type: "string", required: true },
+      eventId: { type: "string", required: true },
+      /** Why the receiver refused the event. */
+      error: { type: "string", required: true },
+      skippedAt: { type: "date", required: true },
+      /** When `redeliver()` last sent the event. */
+      resentAt: { type: "date" },
+    },
+  };
+}
+
 function checkField(owner: string, name: string, def: FieldDef): void {
   if (!FIELD_NAME_PATTERN.test(name)) {
     throw new OpentrailError(
@@ -86,7 +109,8 @@ function checkField(owner: string, name: string, def: FieldDef): void {
 
 export interface SchemaOptions {
   plugins?: readonly OpentrailPlugin[];
-  delivery?: { tableName?: string };
+  /** The delivery mark table, and the dead letter table when a sink has `onRejected: "skip"`. */
+  delivery?: { tableName?: string; deadLetterTableName?: string };
   /** Adds the checkpoint table. */
   checkpoints?: { tableName?: string };
   /** Adds the legal hold table, and with checkpoints on, the retention record table. */
@@ -98,7 +122,7 @@ export interface SchemaOptions {
 /**
  * Everything the plugins add to the database: extra event columns from
  * `schema`, tables from `tables`, the delivery mark table when a plugin
- * has a `sink`, the checkpoint table when `checkpoints` is set, and the legal
+ * has a `sink`, the dead letter table when a sink has `onRejected: "skip"`, the checkpoint table when `checkpoints` is set, and the legal
  * hold and retention record tables when `retention` is set, and the personal
  * data key table when `personalData` is set. The CLI writes
  * these; adapters get them through `configure`.
@@ -128,6 +152,7 @@ export function opentrailSchema(options: SchemaOptions): OpentrailSchema {
   // delivery table's keys ignoring case, and two such sinks would share one mark.
   const ids = new Map<string, string>();
   let sinks = 0;
+  let skipping = 0;
   for (const p of options.plugins ?? []) {
     const owner = `Plugin "${p.id}"`;
     for (const [name, def] of Object.entries(p.schema ?? {})) {
@@ -152,9 +177,13 @@ export function opentrailSchema(options: SchemaOptions): OpentrailSchema {
       }
       ids.set(p.id.toLowerCase(), p.id);
       sinks++;
+      if (p.sink.onRejected === "skip") skipping++;
     }
   }
   if (sinks > 0) addTable("Delivery", options.delivery?.tableName ?? DEFAULT_DELIVERY_TABLE, deliveryTable());
+  if (skipping > 0) {
+    addTable("Delivery", options.delivery?.deadLetterTableName ?? DEFAULT_DEAD_LETTER_TABLE, deadLetterTable());
+  }
   if (options.checkpoints) {
     addTable("Checkpoints", options.checkpoints.tableName ?? DEFAULT_CHECKPOINT_TABLE, checkpointTable());
   }

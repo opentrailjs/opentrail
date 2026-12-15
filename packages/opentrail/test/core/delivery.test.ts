@@ -345,6 +345,8 @@ describe("refused events", () => {
   function picky(id: string, options: Partial<OpentrailSink> = {}) {
     const received: string[] = [];
     let calls = 0;
+    // Set to false once the receiver is fixed and takes the event it refused.
+    const state = { strict: true };
     const plugin = definePlugin({
       id,
       sink: {
@@ -353,12 +355,14 @@ describe("refused events", () => {
         ...options,
         async send(events) {
           calls++;
-          if (events.some((e) => e.action === "bad.event")) throw rejected("400 Bad Request: event too large");
+          if (state.strict && events.some((e) => e.action === "bad.event")) {
+            throw rejected("400 Bad Request: event too large");
+          }
           for (const e of events) received.push(e.id);
         },
       },
     });
-    return { plugin, received, calls: () => calls };
+    return { plugin, received, state, calls: () => calls };
   }
 
   async function logWithBad(audit: ReturnType<typeof setup>["audit"]) {
@@ -405,6 +409,76 @@ describe("refused events", () => {
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(`skipped event ${ids[2]}`), expect.any(Error));
     expect((await audit.deliveryHealth()).sinks[0]).toMatchObject({ status: "ok", pending: 0 });
     expect((await audit.deliver()).sinks[0]).toEqual({ id: "skip", sent: 0, caughtUp: true });
+  });
+
+  it("keeps a dead letter for each event it passed over", async () => {
+    const s = picky("skip", { onRejected: "skip" });
+    const { audit } = setup(s.plugin as never);
+    const ids = await logWithBad(audit);
+    await audit.deliver();
+    expect(await audit.deadLetters()).toEqual({
+      letters: [
+        {
+          sink: "skip",
+          eventId: ids[2],
+          error: "400 Bad Request: event too large",
+          skippedAt: expect.any(Date),
+          resentAt: null,
+        },
+      ],
+    });
+    // The table is there only with a sink that skips.
+    expect(Object.keys(opentrailSchema({ plugins: [s.plugin] }).tables)).toEqual([
+      "audit_delivery",
+      "audit_dead_letter",
+    ]);
+    expect(Object.keys(opentrailSchema({ plugins: [picky("stop").plugin] }).tables)).toEqual(["audit_delivery"]);
+  });
+
+  it("sends dead letters again once the receiver takes them", async () => {
+    const s = picky("skip", { onRejected: "skip" });
+    const { audit } = setup(s.plugin as never);
+    const ids = await logWithBad(audit);
+    await audit.deliver();
+    const bad = ids[2] as string;
+    // Still refused: nothing is marked as sent again.
+    const refused = await audit.redeliver({ sink: "skip", events: [bad] });
+    expect(refused).toMatchObject({ sent: 0, missing: [] });
+    expect(isRejected(refused.error)).toBe(true);
+    expect((await audit.deadLetters()).letters[0]?.resentAt).toBeNull();
+    s.state.strict = false;
+    const missing = generateId().id;
+    expect(await audit.redeliver({ sink: "skip", events: [bad, missing] })).toEqual({ sent: 1, missing: [missing] });
+    expect(s.received.at(-1)).toBe(bad);
+    expect((await audit.deadLetters()).letters[0]?.resentAt).toBeInstanceOf(Date);
+    await expect(audit.redeliver({ sink: "nope", events: [bad] })).rejects.toThrow(/No sink plugin with the id "nope"/);
+    await expect(audit.redeliver({ sink: "skip", events: [] })).rejects.toThrow(/at least one event id/);
+  });
+
+  it("lists dead letters by sink, a page at a time", async () => {
+    const a = picky("a", { onRejected: "skip" });
+    const b = picky("b", { onRejected: "skip" });
+    const { audit } = setup(a.plugin as never, b.plugin as never);
+    const bad: string[] = [];
+    for (let i = 0; i < 3; i++) bad.push(((await audit.log({ action: "bad.event" })) as AuditEvent).id);
+    await audit.deliver();
+    expect((await audit.deadLetters()).letters).toHaveLength(6);
+    const first = await audit.deadLetters({ sink: "b", limit: 2 });
+    expect(first.letters.map((l) => [l.sink, l.eventId])).toEqual([
+      ["b", bad[0]],
+      ["b", bad[1]],
+    ]);
+    const second = await audit.deadLetters({ sink: "b", limit: 2, cursor: first.nextCursor });
+    expect(second).toEqual({ letters: [expect.objectContaining({ sink: "b", eventId: bad[2] })] });
+    await expect(audit.deadLetters({ sink: "nope" })).rejects.toThrow(/No sink plugin/);
+  });
+
+  it("has no dead letters without a sink that skips", async () => {
+    const s = picky("stop");
+    const { audit } = setup(s.plugin as never);
+    await logWithBad(audit);
+    await audit.deliver();
+    expect(await audit.deadLetters()).toEqual({ letters: [] });
   });
 
   it("still retries other errors, waiting at least the retryAfter the sink gives", async () => {

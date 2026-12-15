@@ -14,10 +14,15 @@ export { type CheckpointOptions, checkpointTable, DEFAULT_CHECKPOINT_TABLE } fro
 export { mergeContext } from "./context";
 export { decodeCursor, encodeCursor } from "./cursor";
 export type {
+  DeadLetter,
+  DeadLetterPage,
+  DeadLettersOptions,
   DeliverOptions,
   DeliveryOptions,
   DeliveryReport,
   DeliveryWorker,
+  RedeliverReport,
+  RedeliverRequest,
   SinkReport,
   StartDeliveryOptions,
 } from "./delivery";
@@ -88,7 +93,15 @@ export {
   type RetentionOptions,
   retentionTable,
 } from "./retention-config";
-export { camelName, columnName, DEFAULT_DELIVERY_TABLE, deliveryTable, opentrailSchema } from "./schema";
+export {
+  camelName,
+  columnName,
+  DEFAULT_DEAD_LETTER_TABLE,
+  DEFAULT_DELIVERY_TABLE,
+  deadLetterTable,
+  deliveryTable,
+  opentrailSchema,
+} from "./schema";
 export { MAX_SEARCH_LENGTH, SEARCH_FIELDS, searchPattern } from "./search";
 export { fromStoredEvent, toStoredEvent } from "./stored";
 export type {

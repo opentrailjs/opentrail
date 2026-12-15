@@ -14,10 +14,14 @@ import { createContextStore } from "./context";
 import { decodeCursor, encodeCursor } from "./cursor";
 import {
   createDelivery,
+  type DeadLetterPage,
+  type DeadLettersOptions,
   type DeliverOptions,
   type DeliveryOptions,
   type DeliveryReport,
   type DeliveryWorker,
+  type RedeliverReport,
+  type RedeliverRequest,
   type StartDeliveryOptions,
 } from "./delivery";
 import type { DeliveryHealth, DeliveryHealthOptions } from "./delivery-health";
@@ -43,7 +47,7 @@ import { createRedactor, type RedactOptions } from "./redact";
 import { truncateIp } from "./request";
 import type { Holds, PruneOptions, PruneReport } from "./retention";
 import { isRetentionAction, type RetentionOptions, resolveRetentionOptions } from "./retention-config";
-import { checkFieldValues, DEFAULT_DELIVERY_TABLE, opentrailSchema } from "./schema";
+import { checkFieldValues, DEFAULT_DEAD_LETTER_TABLE, DEFAULT_DELIVERY_TABLE, opentrailSchema } from "./schema";
 import { MAX_SEARCH_LENGTH } from "./search";
 import { fromStoredEvent, toStoredEvent } from "./stored";
 import type {
@@ -292,6 +296,27 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
    * ```
    */
   deliveryHealth(opts?: DeliveryHealthOptions): Promise<DeliveryHealth>;
+  /**
+   * The events sinks passed over because their receiver refused them for good,
+   * with `onRejected: "skip"`: by sink, then oldest event first. Each one
+   * says why it was refused, and when `redeliver()` last sent it.
+   *
+   * ```ts
+   * const { letters, nextCursor } = await audit.deadLetters({ sink: "siem" });
+   * ```
+   */
+  deadLetters(opts?: DeadLettersOptions): Promise<DeadLetterPage>;
+  /**
+   * Sends stored events to one sink again, for example dead letters once the
+   * receiver is fixed. The sink's mark doesn't move. A failed batch comes back
+   * as `error` in the report, with the batches before it sent.
+   *
+   * ```ts
+   * const { letters } = await audit.deadLetters({ sink: "siem" });
+   * await audit.redeliver({ sink: "siem", events: letters.map((l) => l.eventId) });
+   * ```
+   */
+  redeliver(req: RedeliverRequest): Promise<RedeliverReport>;
   /**
    * Hashes the events written since the last checkpoint together with that
    * checkpoint's hash, signs the result with `checkpoints.secret` and stores
@@ -755,6 +780,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     tableName: deliveryTable,
     window: deliveryWindow,
     lease: parseDuration(options.delivery?.lease ?? "1m", "delivery.lease"),
+    deadLetterTable: options.delivery?.deadLetterTableName ?? DEFAULT_DEAD_LETTER_TABLE,
     logger,
     ensureInit,
     toEvents: copies,
@@ -942,6 +968,8 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     deliver: (opts) => delivery.deliver(opts),
     startDelivery: (opts) => delivery.start(opts),
     deliveryHealth: (opts) => delivery.health(opts),
+    deadLetters: (opts) => delivery.deadLetters(opts),
+    redeliver: (req) => delivery.redeliver(req),
     checkpoint: async (opts) => (await requireCheckpoints("checkpoint()")).checkpoint(opts),
     verify: async () => (await requireCheckpoints("verify()")).verify(),
     acceptLate: async (req) => (await requireCheckpoints("acceptLate()")).acceptLate(req),

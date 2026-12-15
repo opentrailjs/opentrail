@@ -22,6 +22,17 @@ export const OUTBOX_SCHEMA: OpentrailSchema = {
         leaseUntil: { type: "date" },
       },
     },
+    outbox_dead_letter: {
+      primaryKey: "id",
+      fields: {
+        id: { type: "string", required: true },
+        sinkId: { type: "string", required: true },
+        eventId: { type: "string", required: true },
+        error: { type: "string", required: true },
+        skippedAt: { type: "date", required: true },
+        resentAt: { type: "date" },
+      },
+    },
   },
 };
 

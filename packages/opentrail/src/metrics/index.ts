@@ -33,7 +33,7 @@ export interface DeliveryMetricsOptions extends DeliveryHealthOptions {
 }
 
 export interface DeliveryMetrics {
-  /** Pass to `startDelivery({ onReport })`, or call with a `deliver()` report, to count sends and failures. */
+  /** Pass to `startDelivery({ onReport })`, or call with a `deliver()` report, to count sends, failures and skips. */
   record(report: DeliveryReport): void;
   /** Stops reading delivery health when metrics are collected. */
   stop(): void;
@@ -47,6 +47,7 @@ export interface DeliveryMetrics {
  * - `opentrail.delivery.failures` (gauge): failed tries in a row.
  * - `opentrail.delivery.sent` (counter): events sent, from `record`.
  * - `opentrail.delivery.errors` (counter): failed tries, from `record`.
+ * - `opentrail.delivery.skipped` (counter): events a sink passed over, with `onRejected: "skip"`, from `record`.
  *
  * The gauges read `audit.deliveryHealth()` each time metrics are collected,
  * so any process can export them, not only the one that delivers.
@@ -82,6 +83,11 @@ export function deliveryMetrics(
     unit: "{try}",
   });
 
+  const skipped = meter.createCounter(`${prefix}.skipped`, {
+    description: "Audit events a sink passed over because the receiver refused them for good",
+    unit: "{event}",
+  });
+
   const gauges = [lag, pending, failures];
   const callback: BatchCallback = async (result) => {
     const health = await audit.deliveryHealth(healthOptions);
@@ -100,6 +106,7 @@ export function deliveryMetrics(
         if (s.sent > 0) sent.add(s.sent, { sink: s.id });
         // A sink still waiting for its next try reports its last error, but made no new try.
         if (s.error !== undefined && !s.waiting) errors.add(1, { sink: s.id });
+        if (s.skipped) skipped.add(s.skipped, { sink: s.id });
       }
     },
     stop() {

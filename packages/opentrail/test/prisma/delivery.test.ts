@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { definePlugin, type OpentrailPlugin, opentrail, opentrailSchema } from "../../src/index";
 import { prismaAdapter } from "../../src/prisma/index";
 import type { AuditEvent } from "../../src/types";
+import { checkDeadLetters, skippingSink } from "../core/dead-letter-checks";
 import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
 import { OUTBOX_SCHEMA } from "./setup/prepare-schema";
@@ -25,6 +26,7 @@ function sinkPlugin() {
     sink: {
       batchSize: 4,
       retry: { base: 0 },
+      onRejected: "skip",
       async send(events) {
         if (state.fail) throw new Error("down");
         received.push(...events);
@@ -36,7 +38,10 @@ function sinkPlugin() {
 
 it("the test schema matches what the plugins ask for", () => {
   expect(
-    opentrailSchema({ plugins: [region, sinkPlugin().plugin], delivery: { tableName: "outbox_delivery" } }),
+    opentrailSchema({
+      plugins: [region, sinkPlugin().plugin],
+      delivery: { tableName: "outbox_delivery", deadLetterTableName: "outbox_dead_letter" },
+    }),
   ).toEqual(OUTBOX_SCHEMA);
 });
 
@@ -52,13 +57,25 @@ for (const target of testDatabases) {
     const audit = opentrail({
       database: prismaAdapter(tdb.prisma, { tableName: "outbox_event" }),
       plugins: [region, sink.plugin],
-      delivery: { tableName: "outbox_delivery" },
+      delivery: { tableName: "outbox_delivery", deadLetterTableName: "outbox_dead_letter" },
       logger: { warn: () => {} },
     });
     return { prisma: tdb.prisma, audit, ...sink };
   };
 
   describe(`delivery with Prisma on ${target.name}`, () => {
+    it("keeps a dead letter for a refused event and sends it again", async () => {
+      const { prisma } = await setup();
+      const sink = skippingSink();
+      const audit = opentrail({
+        database: prismaAdapter(prisma, { tableName: "outbox_event" }),
+        plugins: [region, sink.plugin],
+        delivery: { tableName: "outbox_delivery", deadLetterTableName: "outbox_dead_letter" },
+        logger: { warn: () => {} },
+      });
+      await checkDeadLetters(audit, sink);
+    });
+
     it("updateRow changes a mark only while a field still holds the value", async () => {
       const { audit } = await setup();
       await checkUpdateRow(audit.options.database, "outbox_delivery");
@@ -70,7 +87,7 @@ for (const target of testDatabases) {
         opentrail({
           database: prismaAdapter(prisma, { tableName: "outbox_event" }),
           plugins: [region, sink],
-          delivery: { tableName: "outbox_delivery" },
+          delivery: { tableName: "outbox_delivery", deadLetterTableName: "outbox_dead_letter" },
           logger: { warn: () => {} },
         });
       await checkOneSender(make, 10);
