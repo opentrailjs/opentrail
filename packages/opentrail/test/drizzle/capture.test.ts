@@ -6,6 +6,7 @@ import { auditTable } from "../../src/drizzle/schema";
 import { type AuditEvent, defineActions, opentrail } from "../../src/index";
 import { accountsWithoutUnique, appSchema, cascadeSchema } from "./setup/app-schema";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
+import { type RacingDb, racingDb } from "./setup/race";
 
 // biome-ignore lint/suspicious/noExplicitAny: the tests run the same code against every Drizzle dialect.
 type Any = any;
@@ -393,6 +394,51 @@ for (const target of testDatabases) {
         expect(await raw.select().from(schema.invoices)).toEqual([]);
       });
 
+      it("rolls back an update or delete outside a transaction when its event can't be written", async ({ skip }) => {
+        // better-sqlite3 has no transaction that can wait for the event: its writes stay as they were.
+        if (tdb.syncTransactions) skip();
+        await raw.insert(schema.invoices).values({ id: "inv_a", ...newInvoice() });
+        const strict = makeAudit({
+          actions: defineActions({ "product.created": { target: "product" } }),
+          strictActions: true,
+        });
+        const byId = eq(schema.invoices.id, "inv_a");
+        const strictDb = withAudit(raw, strict, { tables: { invoices: true } });
+        await expect(strictDb.update(schema.invoices).set({ amount: 999 }).where(byId)).rejects.toThrow(/not declared/);
+        await expect(strictDb.delete(schema.invoices).where(byId)).rejects.toThrow(/not declared/);
+        expect((await raw.select().from(schema.invoices))[0]).toMatchObject({ amount: 100 });
+        // Without its own transaction, the change stays and only the event is lost.
+        const loose = withAudit(raw, strict, { tables: { invoices: true }, transaction: false });
+        await expect(loose.update(schema.invoices).set({ amount: 999 }).where(byId)).rejects.toThrow(/not declared/);
+        expect((await raw.select().from(schema.invoices))[0]).toMatchObject({ amount: 999 });
+      });
+
+      it("records as before, with one warning, on a driver without transactions", async ({ skip }) => {
+        if (tdb.syncTransactions) skip();
+        await raw.insert(schema.invoices).values({ id: "inv_a", ...newInvoice() });
+        // Like neon-http and D1, whose transaction() throws.
+        const noTx = new Proxy(raw, {
+          get(t, prop) {
+            if (prop === "transaction") {
+              return () => {
+                throw new Error("No transactions support in this driver");
+              };
+            }
+            const value = Reflect.get(t, prop, t);
+            return typeof value === "function" ? value.bind(t) : value;
+          },
+        });
+        const cdb = withAudit(noTx, audit, { tables: { invoices: true } });
+        const byId = eq(schema.invoices.id, "inv_a");
+        await cdb.update(schema.invoices).set({ amount: 110 }).where(byId);
+        await cdb.update(schema.invoices).set({ amount: 120 }).where(byId);
+        expect((await all()).map((e) => e.changes?.amount)).toEqual([
+          { before: 100, after: 110 },
+          { before: 110, after: 120 },
+        ]);
+        expect(warn.mock.calls.filter(([m]) => String(m).includes("no transactions"))).toHaveLength(1);
+      });
+
       it("captures writes in nested transactions", async ({ skip }) => {
         if (tdb.syncTransactions) skip();
         await db.transaction(async (tx: Any) => {
@@ -607,6 +653,96 @@ for (const target of testDatabases) {
         await cdb.delete(c.teams).where(eq(c.teams.id, "t2"));
         expect(warn.mock.calls.filter(([m]) => String(m).includes("schema"))).toHaveLength(1);
         expect(list(await all()).sort()).toEqual(["team.deleted t1", "team.deleted t2"]);
+      });
+    });
+
+    describe("writes at the same time", () => {
+      let rdb: RacingDb | undefined;
+      beforeAll(async () => {
+        rdb = await racingDb(target.name);
+      });
+      afterAll(async () => {
+        await rdb?.close();
+      });
+      const invoices = { invoices: { ignore: ["updatedAt"] } };
+      const byId = eq(schema.invoices.id, "inv_r");
+      const read = async () => (await raw.select().from(schema.invoices).where(byId))[0];
+      const setCustomer = () => raw.update(schema.invoices).set({ customer: "Sara" }).where(byId);
+      /** The racing db, after adding the invoice; skips where no pool can be wrapped. */
+      const ready = async (skip: () => void): Promise<RacingDb> => {
+        if (!rdb) skip();
+        await raw.insert(schema.invoices).values({ id: "inv_r", ...newInvoice() });
+        return rdb as RacingDb;
+      };
+
+      // Each case runs inside the app's transaction, and outside one, where Opentrail opens its own.
+      for (const inApp of [true, false]) {
+        const where = inApp ? "in the app's transaction" : "outside a transaction";
+        const within = (cdb: Any, fn: (c: Any) => Promise<unknown>) => (inApp ? cdb.transaction(fn) : fn(cdb));
+
+        it(`locks the row an update reads, so another write waits (${where})`, async ({ skip }) => {
+          const r = await ready(skip);
+          const race = r.arm("invoices", setCustomer);
+          await within(withAudit(r.db, audit, { tables: invoices }), (c) =>
+            c.update(schema.invoices).set({ amount: 120 }).where(byId),
+          );
+          expect(await race.other).toBe("done");
+          expect(race.blocked).toBe(true);
+          expect((await all()).map((e) => e.changes)).toEqual([{ amount: { before: 100, after: 120 } }]);
+          expect(await read()).toMatchObject({ customer: "Sara", amount: 120 });
+        });
+
+        it(`locks the row a delete reads (${where})`, async ({ skip }) => {
+          const r = await ready(skip);
+          const race = r.arm("invoices", setCustomer);
+          await within(withAudit(r.db, audit, { tables: invoices }), (c) => c.delete(schema.invoices).where(byId));
+          // The other write waited for the delete, then found no row.
+          expect(await race.other).toBe("done");
+          expect(race.blocked).toBe(true);
+          expect(await read()).toBeUndefined();
+          expect((await all())[0]?.changes?.customer).toEqual({ before: "Abebe", after: null });
+        });
+
+        it(`locks the rows an update finds by a filter (${where})`, async ({ skip }) => {
+          const r = await ready(skip);
+          const race = r.arm("invoices", () => raw.update(schema.invoices).set({ status: "sent" }).where(byId));
+          await within(withAudit(r.db, audit, { tables: invoices }), (c) =>
+            c.update(schema.invoices).set({ amount: 120 }).where(eq(schema.invoices.customer, "Abebe")),
+          );
+          expect(await race.other).toBe("done");
+          expect(race.blocked).toBe(true);
+          expect((await all()).map((e) => e.changes)).toEqual([{ amount: { before: 100, after: 120 } }]);
+          expect(await read()).toMatchObject({ status: "sent", amount: 120 });
+        });
+      }
+
+      it("locks the row a prepared update reads, outside a transaction", async ({ skip }) => {
+        const r = await ready(skip);
+        const prepared = withAudit(r.db, audit, { tables: invoices })
+          .update(schema.invoices)
+          .set({ amount: sql.placeholder("amount") })
+          .where(eq(schema.invoices.id, sql.placeholder("id")))
+          .prepare("opentrail_race_update");
+        const race = r.arm("invoices", setCustomer);
+        await prepared.execute({ amount: 120, id: "inv_r" });
+        expect(await race.other).toBe("done");
+        expect(race.blocked).toBe(true);
+        expect((await all()).map((e) => e.changes)).toEqual([{ amount: { before: 100, after: 120 } }]);
+      });
+
+      it("opens no transaction of its own with transaction: false", async ({ skip }) => {
+        const r = await ready(skip);
+        const race = r.arm("invoices", setCustomer);
+        await withAudit(r.db, audit, { tables: invoices, transaction: false })
+          .update(schema.invoices)
+          .set({ amount: 120 })
+          .where(byId);
+        // Nothing held the row: the other write went through between the read and the update.
+        expect(race.blocked).toBe(false);
+        expect((await all())[0]?.changes).toEqual({
+          amount: { before: 100, after: 120 },
+          customer: { before: "Abebe", after: "Sara" },
+        });
       });
     });
   });

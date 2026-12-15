@@ -53,6 +53,16 @@ export interface WithAuditOptions {
    * isn't captured. Taken from the db when it was made with `{ schema }`.
    */
   schema?: Record<string, unknown>;
+  /**
+   * Outside `db.transaction()`, Opentrail runs each update, delete and upsert
+   * it records in a transaction of its own. It locks the rows before reading
+   * them (`FOR UPDATE` on Postgres and MySQL), so the event shows that
+   * statement and nothing else, and the event commits or rolls back with it.
+   * Default true. `false` turns it off: the rows aren't locked, and the event
+   * is written after the change. Drivers without interactive transactions
+   * (better-sqlite3, bun:sqlite, neon-http, D1) always record without one.
+   */
+  transaction?: boolean;
 }
 
 /** What a foreign key does to its rows when the row it points at is deleted, or its key changes. */
@@ -105,6 +115,7 @@ interface Shared {
   /** Whether a write to a table can change rows in captured tables through foreign keys, by kind and name. */
   reaches: Map<string, boolean>;
   warnedNoSchema: boolean;
+  warnedNoTransaction: boolean;
 }
 
 const CAPTURED = Symbol.for("opentrail.captured");
@@ -774,7 +785,10 @@ function fill(value: unknown, values: Record<string, unknown>): unknown {
   return value;
 }
 
-/** The builder as one run of its prepared statement sees it: placeholders filled in. */
+/**
+ * The builder as one run of its prepared statement sees it: a copy with its
+ * placeholders filled in, which can be read from, or run on a transaction.
+ */
 function withValues(builder: AnyDrizzle, values: Record<string, unknown> = {}): AnyDrizzle {
   const cfg = builder.config;
   const config = { ...cfg };
@@ -785,7 +799,11 @@ function withValues(builder: AnyDrizzle, values: Record<string, unknown> = {}): 
       Object.fromEntries(Object.entries(row).map(([k, v]) => [k, fill(v, values)])),
     );
   }
-  return { config, dialect: builder.dialect };
+  if (cfg.set && typeof cfg.set === "object") {
+    config.set = Object.fromEntries(Object.entries(cfg.set as Row).map(([k, v]) => [k, fill(v, values)]));
+  }
+  if (cfg.onConflict) config.onConflict = fill(cfg.onConflict, values);
+  return Object.assign(Object.create(Object.getPrototypeOf(builder)), builder, { config });
 }
 
 function syncError(info: TableInfo, kind: string, method: string): OpentrailError {
@@ -978,6 +996,86 @@ async function captureInsert(
   return result;
 }
 
+// ---------- a transaction of its own ----------
+
+/** Whether an insert is an upsert, which reads the rows it may update first. */
+function isUpsert(shared: Shared, cfg: AnyDrizzle): boolean {
+  if (shared.provider === "mysql") return Boolean(cfg.onConflict) || Boolean(cfg.ignore);
+  return Array.isArray(cfg.onConflict) ? cfg.onConflict.length > 0 : Boolean(cfg.onConflict);
+}
+
+/**
+ * Whether Opentrail runs this statement in a transaction of its own: an
+ * update, delete or upsert outside `db.transaction()`, on a driver whose
+ * transactions can wait for the reads and the event.
+ */
+function ownsTransaction(
+  shared: Shared,
+  scope: Scope,
+  kind: "insert" | "update" | "delete",
+  target: AnyDrizzle,
+): boolean {
+  if (scope.inTx || shared.options.transaction === false) return false;
+  if (scope.raw.resultKind === "sync" || typeof scope.raw.transaction !== "function") return false;
+  return kind !== "insert" || isUpsert(shared, target.config ?? {});
+}
+
+/** The same query builder, on `tx`: Drizzle binds a builder to the session it was made on. */
+function onSession(builder: AnyDrizzle, tx: AnyDrizzle): AnyDrizzle {
+  return Object.assign(Object.create(Object.getPrototypeOf(builder)), builder, { session: tx.session });
+}
+
+/**
+ * Runs a builder moved onto a transaction, as `method` would: awaited,
+ * `execute`, or SQLite's `run`, `all`, `get` and `values`. Those are arrow
+ * functions bound to the original builder, so they would run outside the
+ * transaction; this prepares the moved one instead, which is all they do.
+ */
+function runMoved(shared: Shared, moved: AnyDrizzle, method: string): Promise<unknown> {
+  const prepared = typeof moved._prepare === "function" ? moved._prepare() : moved.prepare();
+  if (shared.provider === "sqlite") {
+    const run = method === "then" || method === "execute" ? (moved.config.returning ? "all" : "run") : method;
+    return Promise.resolve(prepared[run]());
+  }
+  return Promise.resolve(prepared.execute(undefined, moved.authToken));
+}
+
+/**
+ * Runs `fn` in a transaction of its own. A driver without interactive
+ * transactions throws before `fn` starts: then `fallback` runs, as before,
+ * with one warning.
+ */
+async function inOwnTransaction<T>(
+  shared: Shared,
+  scope: Scope,
+  fn: (tx: AnyDrizzle) => Promise<T>,
+  fallback: () => Promise<T>,
+): Promise<T> {
+  let started = false;
+  try {
+    return await scope.raw.transaction(
+      (tx: AnyDrizzle) => {
+        started = true;
+        return fn(tx);
+      },
+      // MySQL's REPEATABLE READ would read a snapshot from before the lock.
+      shared.provider === "mysql" ? { isolationLevel: "read committed" } : undefined,
+    );
+  } catch (error) {
+    if (started) throw error;
+    if (!shared.warnedNoTransaction) {
+      shared.warnedNoTransaction = true;
+      (shared.audit.options.logger ?? console).warn(
+        "[opentrail] This Drizzle driver has no transactions withAudit can open, so it records updates and deletes " +
+          "without locking their rows, and writes their events after the change. Pass transaction: false to " +
+          "withAudit to stop it trying.",
+        error,
+      );
+    }
+    return fallback();
+  }
+}
+
 // ---------- proxies ----------
 
 function isDrizzleObject(value: unknown): value is object {
@@ -996,11 +1094,26 @@ function wrapBuilder(
   kind: "insert" | "update" | "delete",
   builder: object,
 ): object {
-  const capture = (target: AnyDrizzle, run: () => unknown) => {
+  const record = (s: Scope, target: AnyDrizzle, go: () => Promise<unknown>) =>
+    kind === "insert" ? captureInsert(shared, s, info, target, go) : captureChange(shared, s, info, kind, target, go);
+  /**
+   * Records the statement `target` that `run` executes. In a transaction of
+   * its own, the builder runs on that transaction instead, by `method`:
+   * awaited (`then`), or `execute`, `all`... with no arguments, its
+   * placeholders filled.
+   */
+  const capture = (target: AnyDrizzle, run: () => unknown, method = "then") => {
     const go = () => Promise.resolve(run());
-    return kind === "insert"
-      ? captureInsert(shared, scope, info, target, go)
-      : captureChange(shared, scope, info, kind, target, go);
+    if (!ownsTransaction(shared, scope, kind, target)) return record(scope, target, go);
+    return inOwnTransaction(
+      shared,
+      scope,
+      (tx) => {
+        const moved = onSession(target, tx);
+        return record({ raw: tx, inTx: true }, moved, () => runMoved(shared, moved, method));
+      },
+      () => record(scope, target, go),
+    );
   };
   const proxy: object = new Proxy(builder, {
     get(target: AnyDrizzle, prop, receiver) {
@@ -1032,7 +1145,7 @@ function wrapBuilder(
         if (typeof prop === "string" && EXEC_METHODS.has(prop)) {
           return (...args: unknown[]) => {
             if (prop !== "execute" && scope.raw.resultKind === "sync") throw syncError(info, kind, prop);
-            return capture(target, () => value.apply(target, args));
+            return capture(target, () => value.apply(target, args), prop);
           };
         }
         if (prop === "prepare") {
@@ -1048,7 +1161,7 @@ function wrapBuilder(
                 if (typeof method !== "string" || !EXEC_METHODS.has(method)) return run.bind(p);
                 return (values?: Record<string, unknown>, ...rest: unknown[]) => {
                   if (method !== "execute" && scope.raw.resultKind === "sync") throw syncError(info, kind, method);
-                  return capture(withValues(target, values), () => run.call(p, values, ...rest));
+                  return capture(withValues(target, values), () => run.call(p, values, ...rest), method);
                 };
               },
             });
@@ -1137,10 +1250,11 @@ function wrapWith(shared: Shared, holder: object, scope: Scope): object {
  * ```
  *
  * For updates and deletes Opentrail first reads the affected rows with the same
- * filter, and afterwards reads them again by primary key. Inside
- * `db.transaction()` both reads, the change and the event share the
- * transaction (and the rows are locked with `FOR UPDATE` on Postgres and
- * MySQL), so they commit or roll back together.
+ * filter, and afterwards reads them again by primary key. Both reads, the
+ * change and the event share a transaction, so they commit or roll back
+ * together: the app's `db.transaction()`, or outside one, a transaction
+ * Opentrail opens (see `transaction`). On Postgres and MySQL the rows are
+ * locked with `FOR UPDATE` as they are read.
  *
  * Prepared statements are recorded too: each run reads the rows with the
  * placeholder values it was given.
@@ -1170,6 +1284,7 @@ export function withAudit<TDb extends object>(db: TDb, audit: Opentrail<AnyDrizz
     references: readReferences(provider, options.schema ?? (db as AnyDrizzle)._?.fullSchema),
     reaches: new Map(),
     warnedNoSchema: false,
+    warnedNoTransaction: false,
   };
   return wrapSource(shared, db, false);
 }
