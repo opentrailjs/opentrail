@@ -714,19 +714,36 @@ async function followOnly(shared: Shared, scope: Scope, info: ModelInfo, operati
   const kind = FOLLOWED[operation] as "update" | "delete";
   const refs = followed(shared, info.model, kind, operation === "upsert" ? args.update : args.data);
   if (refs.length === 0) return run(args);
-  const before: Row[] =
-    operation === "delete" || operation === "update" || operation === "upsert"
-      ? [await findUnique(scope, info, args.where)].filter((r): r is Row => Boolean(r))
-      : await delegate(scope.reader, info).findMany({ where: args.where ?? {}, take: shared.maxRows + 1 });
+  const single = operation === "delete" || operation === "update" || operation === "upsert";
+  // Locked, so no other transaction adds a row that points at them before the write.
+  let before: Row[] = single
+    ? [await findLocked(shared, scope, info, args.where)].filter((r): r is Row => Boolean(r))
+    : await delegate(scope.reader, info).findMany({ where: args.where ?? {}, take: shared.maxRows + 1 });
   if (before.length > shared.maxRows) {
     const result = await run(args);
     await writeCascade(shared, scope, info.model, kind, sumAll(shared, kind, refs));
     return result;
   }
+  if (!single) before = await relock(shared, scope, info, before);
   const cascade = before.length > 0 ? await readCascade(shared, scope, kind, before, refs) : undefined;
   const result = await run(args);
   if (cascade) await writeCascade(shared, scope, info.model, kind, cascade);
+  if (!single && unreadRows(countOf(result), before.length) > 0) {
+    await writeCascade(shared, scope, info.model, kind, sumAll(shared, kind, refs));
+  }
   return result;
+}
+
+/**
+ * Why rows get a summary when the database reports more rows changed than
+ * Opentrail read first: another transaction added them while the statement
+ * ran. Locks hold the rows read, not rows that don't exist yet.
+ */
+const UNREAD = "changed, but not there when Opentrail read the rows first: another transaction added them meanwhile";
+
+/** How many rows the statement changed beyond those Opentrail read first, when the database says. */
+function unreadRows(changed: number | undefined, read: number): number {
+  return changed !== undefined && changed > read ? changed - read : 0;
 }
 
 // ---------- nested writes ----------
@@ -1263,7 +1280,17 @@ async function captureMany(
   const k = returning ? withKeys(info, args) : { args, added: [] };
   const result = await run(k.args);
   strip(result, k.added);
-  if (before.length === 0) return result;
+  const unread = unreadRows(countOf(result), before.length);
+  /** One summary for the rows it changed but didn't read, and one for each model their foreign keys reach. */
+  const sumUnread = async () => {
+    if (unread === 0) return;
+    await write(shared, scope, info, [summaryEvent(info, verb, unread, filterShape(args.where), UNREAD)]);
+    if (refs.length > 0) await writeCascade(shared, scope, info.model, kind, sumAll(shared, kind, refs));
+  };
+  if (before.length === 0) {
+    await sumUnread();
+    return result;
+  }
 
   const keys = before.map((r) => keyOf(info, r) as unknown[]);
   const now = await rowsByKey(scope, info, keys);
@@ -1288,6 +1315,7 @@ async function captureMany(
   }
   await write(shared, scope, info, events);
   if (cascade) await writeCascade(shared, scope, info.model, kind, cascade);
+  await sumUnread();
   return result;
 }
 
@@ -1405,7 +1433,15 @@ export function opentrailExtension(audit: Opentrail<AnyPrisma>, options: Opentra
             const capture = (scope: Scope, run: Run): Promise<unknown> => {
               const one = (x: Row): Promise<unknown> => {
                 if (info) return captureOne(shared, scope, info, operation, x, run);
-                return follows ? followOnly(shared, scope, otherModel(model), operation, x, run) : run(x);
+                if (!follows) return run(x);
+                return followOnly(
+                  shared,
+                  scope,
+                  { ...otherModel(model), id: keyFieldsOf(shared, model) },
+                  operation,
+                  x,
+                  run,
+                );
               };
               if (!nested) return one(a);
               return captureNested(shared, scope, model, operation, a, nested.levels, nested.followed, one);

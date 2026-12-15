@@ -813,6 +813,40 @@ for (const target of testDatabases) {
           const member = (await all()).find((e) => e.target?.id === "m1");
           expect(member?.changes?.name).toEqual({ before: "Abebe K.", after: null });
         });
+
+        it(`locks the rows of a model it doesn't capture, so no row is added under them (${where})`, async () => {
+          await seedTeams();
+          const race = interleave("Task", () =>
+            raw.task.create({ data: { id: "k9", projectId: "p1", title: "Late" } }),
+          );
+          await within(
+            race.extend({ models: { Task: true } }),
+            (c) => c.project.deleteMany({ where: { teamId: "t1" } }),
+            true,
+          );
+          // The other insert waited for the project, then found it gone.
+          expect(race.state.blocked).toBe(true);
+          expect(await race.state.other).toBeInstanceOf(Error);
+          expect((await all()).map((e) => `${e.action} ${e.target?.id}`)).toEqual(["task.deleted k1"]);
+        });
+
+        it(`records a summary for rows another transaction adds while an updateMany runs (${where})`, async () => {
+          const inv = await newInvoice();
+          const race = interleave("Invoice", () =>
+            raw.invoice.create({ data: { number: "INV-8", customer: "Abebe", amount: 100 } }),
+          );
+          await within(
+            race.extend({ models: invoices }),
+            (c) => c.invoice.updateMany({ where: { customer: "Abebe" }, data: { amount: 120 } }),
+            true,
+          );
+          expect(await race.state.other).toBe("done");
+          // The update changed both rows, but Opentrail read only the first.
+          expect((await raw.invoice.findMany()).map((row: Any) => row.amount)).toEqual([120, 120]);
+          const events = await all();
+          expect(events.map((e) => e.target?.id ?? "summary")).toEqual([inv.id, "summary"]);
+          expect(events[1]?.metadata).toMatchObject({ summary: true, rows: 1 });
+        });
       }
 
       it("opens no transaction of its own with transaction: false", async () => {

@@ -678,7 +678,11 @@ for (const target of testDatabases) {
       // Each case runs inside the app's transaction, and outside one, where Opentrail opens its own.
       for (const inApp of [true, false]) {
         const where = inApp ? "in the app's transaction" : "outside a transaction";
-        const within = (cdb: Any, fn: (c: Any) => Promise<unknown>) => (inApp ? cdb.transaction(fn) : fn(cdb));
+        // MySQL's REPEATABLE READ locks the gaps between rows too, so no other transaction could add one.
+        const within = (cdb: Any, fn: (c: Any) => Promise<unknown>) =>
+          inApp
+            ? cdb.transaction(fn, provider === "mysql" ? { isolationLevel: "read committed" } : undefined)
+            : fn(cdb);
 
         it(`locks the row an update reads, so another write waits (${where})`, async ({ skip }) => {
           const r = await ready(skip);
@@ -713,6 +717,22 @@ for (const target of testDatabases) {
           expect(race.blocked).toBe(true);
           expect((await all()).map((e) => e.changes)).toEqual([{ amount: { before: 100, after: 120 } }]);
           expect(await read()).toMatchObject({ status: "sent", amount: 120 });
+        });
+
+        it(`records a summary for rows another transaction adds while an update runs (${where})`, async ({ skip }) => {
+          const r = await ready(skip);
+          const race = r.arm("invoices", () =>
+            raw.insert(schema.invoices).values({ id: "inv_p", ...newInvoice({ number: "INV-002" }) }),
+          );
+          await within(withAudit(r.db, audit, { tables: invoices }), (c) =>
+            c.update(schema.invoices).set({ amount: 120 }).where(eq(schema.invoices.customer, "Abebe")),
+          );
+          expect(await race.other).toBe("done");
+          // The update changed both rows, but Opentrail read only the first.
+          expect((await raw.select().from(schema.invoices)).map((row: Any) => row.amount)).toEqual([120, 120]);
+          const events = await all();
+          expect(events.map((e) => e.target?.id ?? "summary")).toEqual(["inv_r", "summary"]);
+          expect(events[1]?.metadata).toMatchObject({ summary: true, rows: 1 });
         });
       }
 

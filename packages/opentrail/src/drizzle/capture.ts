@@ -717,9 +717,18 @@ async function captureChange(
   const cascade =
     before.length > 0 && refs.length > 0 ? await readCascade(shared, scope, kind, before, refs) : undefined;
   const result = await run();
-  if (before.length === 0) return result;
-  if (!info.captured) {
+  const unread = unreadRows(affectedRows(result), before.length);
+  /** One summary for the rows it changed but didn't read, and one for each table their foreign keys reach. */
+  const sumUnread = async () => {
+    if (unread === 0) return;
+    if (info.captured) {
+      await writeEvents(shared, scope, info, [summaryEvent(info, verb, unread, filterText(builder, where), UNREAD)]);
+    }
+    if (refs.length > 0) await writeCascade(shared, scope, info.name, kind, sumAll(shared, kind, refs));
+  };
+  if (before.length === 0 || !info.captured) {
     if (cascade) await writeCascade(shared, scope, info.name, kind, cascade);
+    await sumUnread();
     return result;
   }
 
@@ -760,6 +769,7 @@ async function captureChange(
   }
   await writeEvents(shared, scope, info, events);
   if (cascade) await writeCascade(shared, scope, info.name, kind, cascade);
+  await sumUnread();
   return result;
 }
 
@@ -994,6 +1004,18 @@ async function captureInsert(
   }
   await writeEvents(shared, scope, info, events);
   return result;
+}
+
+/**
+ * Why rows get a summary when the database reports more rows changed than
+ * Opentrail read first: another transaction added them while the statement
+ * ran. Locks hold the rows read, not rows that don't exist yet.
+ */
+const UNREAD = "changed, but not there when Opentrail read the rows first: another transaction added them meanwhile";
+
+/** How many rows the statement changed beyond those Opentrail read first, when the database says. */
+function unreadRows(changed: number | undefined, read: number): number {
+  return changed !== undefined && changed > read ? changed - read : 0;
 }
 
 // ---------- a transaction of its own ----------
