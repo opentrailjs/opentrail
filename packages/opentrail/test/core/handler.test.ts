@@ -656,6 +656,97 @@ describe("export record", () => {
   });
 });
 
+describe("hidden fields", () => {
+  async function seeded(hide: unknown) {
+    const plugin: OpentrailPlugin = {
+      id: "peek",
+      endpoints: {
+        peek: {
+          path: "/peek",
+          async handler({ queryEvents, scope }) {
+            const { events } = await queryEvents({ limit: 10 });
+            return { events, hide: scope.hide ?? null };
+          },
+        },
+      },
+    };
+    const logger = { warn: vi.fn() };
+    const audit = opentrail({
+      database: memoryAdapter(),
+      actions,
+      logger,
+      plugins: [plugin],
+      authorize: () => ({ organizationId: "org_a", hide }) as never,
+    });
+    const logged = await audit.log({
+      action: "invoice.updated",
+      actor: { type: "user", id: "u_alice", name: "Alice" },
+      target: { type: "invoice", id: "1", name: "INV-1" },
+      organizationId: "org_a",
+      changes: { salary: { before: 100, after: 200 }, title: { before: "Clerk", after: "Lead" } },
+      metadata: { reason: "promotion" },
+      context: { ip: "10.0.0.7", userAgent: "Firefox", traceId: "trace_1" },
+    });
+    return { audit, logger, id: logged?.id as string };
+  }
+
+  const hide = ["ip", "userAgent", "changes.salary", "metadata"];
+
+  it("leaves out what authorize hides, on the feed, one event and plugin routes", async () => {
+    const { audit, id } = await seeded(hide);
+    const feed = (await (await audit.handler(get("/api/audit/feed"))).json()) as FeedResponse;
+    const one = (await (await audit.handler(get(`/api/audit/events/${id}`))).json()) as { event: unknown };
+    const peek = (await (await audit.handler(get("/api/audit/peek"))).json()) as { events: unknown[]; hide: unknown };
+    for (const event of [feed.events[0], one.event, peek.events[0]]) {
+      expect(event).toMatchObject({
+        actor: { name: "Alice" },
+        target: { name: "INV-1" },
+        changes: { title: { before: "Clerk", after: "Lead" } },
+        context: { traceId: "trace_1" },
+      });
+      const e = event as { changes: object; context: object; metadata?: unknown };
+      expect(e.changes).not.toHaveProperty("salary");
+      expect(e.context).not.toHaveProperty("ip");
+      expect(e.context).not.toHaveProperty("userAgent");
+      expect(e.metadata).toBeUndefined();
+    }
+    expect(peek.hide).toEqual(hide);
+    // What is stored is untouched.
+    expect((await audit.get(id))?.context?.ip).toBe("10.0.0.7");
+  });
+
+  it("leaves it out of exports too, and the export record says what was hidden", async () => {
+    const { audit } = await seeded(hide);
+    const csv = await (await audit.handler(get("/api/audit/export?format=csv&action=invoice.updated"))).text();
+    const [header, row] = csv.replace("\uFEFF", "").trim().split("\r\n");
+    const cells = Object.fromEntries(
+      (header as string).split(",").map((name, i) => [name, (row as string).match(/("([^"]|"")*"|[^,]*)(,|$)/g)?.[i]]),
+    );
+    expect(cells.ip).toBe(",");
+    expect(cells.user_agent).toBe(",");
+    expect(row).not.toContain("salary");
+    expect(row).not.toContain("promotion");
+    expect(row).toContain("Lead");
+    const nd = await (await audit.handler(get("/api/audit/export?format=ndjson&action=invoice.updated"))).text();
+    const event = JSON.parse(nd.trim());
+    expect(event.context).toEqual({ traceId: "trace_1" });
+    expect(event.changes).toEqual({ title: { before: "Clerk", after: "Lead" } });
+    const [record] = (await audit.query({ action: "audit_log.exported" })).events;
+    expect(record?.metadata).toMatchObject({ hidden: hide });
+  });
+
+  it("refuses a hide it doesn't know, so a typo never shows a field", async () => {
+    for (const bad of [["ipAddress"], "ip", ["changes."], [42]]) {
+      const { audit, logger } = await seeded(bad);
+      expect((await audit.handler(get("/api/audit/feed"))).status).toBe(500);
+      expect(logger.warn).toHaveBeenCalledWith(
+        "[opentrail] audit.handler failed.",
+        expect.objectContaining({ message: expect.stringContaining("authorize returned a hide") }),
+      );
+    }
+  });
+});
+
 describe("GET /actions", () => {
   it("lists every defined action once authorize allows it", async () => {
     const authorize = vi.fn<Authorize>(() => ({ organizationId: "org_a" }));

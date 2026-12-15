@@ -196,7 +196,7 @@ Each download logs an `audit_log.exported` event, so you can see who took a copy
 | `actor`          | The `viewer` that `authorize` returns, else the request's [context](/docs/concepts#context) actor, else `system` |
 | `organizationId` | The organization `authorize` limited the read to                                              |
 | `context`        | The request's IP, user agent and ids                                                          |
-| `metadata`       | `format`, `count`, `cut` (more events matched than the file holds) and the `filters` it was read with |
+| `metadata`       | `format`, `count`, `cut` (more events matched than the file holds), the `filters` it was read with, and `hidden`: what `authorize` [hid](/docs/feed#hiding-fields-from-some-readers) from it, when it hid anything |
 
 It works with `strictActions` without being declared. Like any event, a write that fails follows `onError`: with `"warn"` the file is still sent, and with `"throw"` the download answers 500. `audit.export()` and the CLI's `opentrail export` run in your own code, so they don't log one: log your own if your policy asks for it.
 

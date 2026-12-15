@@ -43,6 +43,7 @@ export type {
   ScopedQuery,
   WireEvent,
 } from "./handler";
+export { type HiddenField, hideFields } from "./hide";
 export { generateId, idTimestamp, isEventId, minIdAt } from "./id";
 export {
   type ActionName,

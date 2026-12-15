@@ -52,12 +52,39 @@ opentrail({
 | anything else, such as a session object     | 403                                                                       |
 | an object with other keys                   | 500, and a warning is logged, so a typo never widens a read               |
 | `{ all: true }` with an id                  | 500, and a warning is logged                                              |
-| any of these with `viewer`                  | The same. `viewer` names who is reading; see below                        |
+| any of these with `viewer` or `hide`        | The same. `viewer` names who is reading, `hide` what they don't see       |
+| `hide` with a name it doesn't know          | 500, and a warning is logged, so a typo never shows a field               |
 | throws                                      | 500, with no details in the response                                      |
 
 `authorize` runs before anything else, so a refused caller gets 403 even when its query is bad, and only an allowed caller learns why a query is bad. Numeric ids are read as text.
 
 `viewer` is never a limit. It is the person reading, as an actor: `{ id, type?, name?, onBehalfOf? }`, with `type` `"user"` when left out. Each download from `/export` logs an `audit_log.exported` event with the viewer as its actor. See [downloads](/docs/retention#let-people-download-their-own-events).
+
+## Hiding fields from some readers
+
+Not every reader needs every detail. `hide` leaves parts of each event out of what one reader gets, such as IP addresses for a support team, or salary changes for everyone but HR:
+
+```ts
+authorize: async (request) => {
+  const session = await auth.api.getSession({ headers: request.headers });
+  if (!session?.session.activeOrganizationId) return false;
+  const hr = session.user.role === "hr";
+  return {
+    organizationId: session.session.activeOrganizationId,
+    hide: hr ? ["ip", "userAgent"] : ["ip", "userAgent", "changes.salary"],
+  };
+},
+```
+
+| `hide` takes                                   | Leaves out                                   |
+| ---------------------------------------------- | -------------------------------------------- |
+| `"ip"`, `"userAgent"`                          | That part of the request's context           |
+| `"changes"`, `"metadata"`, `"fields"`          | All of it                                    |
+| `"changes.salary"`, `"metadata.reason"`, ...   | One key. Everything after the first dot is the key |
+
+Every route leaves them out: the feed, one event, CSV and NDJSON downloads, and `queryEvents` in [plugin](/docs/plugins) routes. What is stored is untouched. A part that hiding leaves empty is dropped, so the explorer shows nothing for it. The download's `audit_log.exported` event lists what was hidden.
+
+Names can't be hidden: `search` matches actor and target names, so a reader could still find them out. To keep names from some readers, turn on [personal data](/docs/personal-data) instead.
 
 Asking for one event by id outside those limits returns 404, the same as an id that doesn't exist. The limits also apply to every route that [plugins](/docs/plugins) add.
 

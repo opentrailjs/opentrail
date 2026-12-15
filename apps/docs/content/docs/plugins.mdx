@@ -33,12 +33,14 @@ opentrail({ database, plugins: [region("eu-west")] });
 | `init(ctx)`    | Runs once, before the first event is written                                    |
 | `hooks.before` | Runs before the write, in list order. Return a changed event, or `null` to drop |
 | `hooks.after`  | Runs after the write with the stored events                                     |
-| `endpoints`    | Extra routes served by `audit.handler`. Each one passes `authorize` first       |
+| `endpoints`    | Extra routes served by `audit.handler`. Each one passes `authorize` first, and its `queryEvents` leaves out what `authorize` [hides](/docs/feed#hiding-fields-from-some-readers) |
 | `schema`       | Extra columns on the event table. Set them in `event.fields`                    |
 | `tables`       | Tables of the plugin's own, created by the CLI                                  |
 | `sink`         | Sends events somewhere after they commit. See [Sinks and delivery](/docs/delivery) |
 
 Redaction runs after every `before` hook, so a plugin can't put a secret back into an event.
+
+A route that reads events some other way than `queryEvents` should pass each one through `hideFields(event, scope.hide)`, exported from `opentrail`, before it sends them.
 
 ## Columns and tables
 

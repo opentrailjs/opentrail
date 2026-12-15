@@ -30,6 +30,7 @@ import { OpentrailError } from "./errors";
 import { withExactQuery } from "./exact";
 import type { ExportFormat } from "./export";
 import type { Authorize } from "./handler";
+import { hideFields } from "./hide";
 import { generateId, idTimestamp, isEventId } from "./id";
 import type { EraseOptions, EraseResult } from "./personal-data";
 import { ERASE_ACTION, type PersonalDataOptions, resolvePersonalDataOptions } from "./personal-data-config";
@@ -897,22 +898,31 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         logger,
         query: async (q) => audit.query(q as QueryInput<ActionName<O>>),
         get: async (id) => audit.get(id),
-        recordExport: async (request, scope, { format, count, cut, filters }) => {
+        recordExport: async (request, scope, { format, count, cut, filters, hidden }) => {
           await audit.log({
             action: EXPORT_ACTION,
             ...(scope.viewer ? { actor: scope.viewer } : {}),
             ...(scope.organizationId !== undefined ? { organizationId: scope.organizationId } : {}),
             context: requestContext(request),
             // Dates as ISO text, and nothing undefined: metadata is plain JSON.
-            metadata: { format, count, cut, filters: JSON.parse(JSON.stringify(filters)) },
+            metadata: {
+              format,
+              count,
+              cut,
+              filters: JSON.parse(JSON.stringify(filters)),
+              ...(hidden ? { hidden } : {}),
+            },
           } as unknown as LogInput<O, ActionName<O>>);
         },
-        export: async ({ format, max, ...q }) => {
+        export: async ({ format, max, hide, ...q }) => {
           const filters = q as QueryInput<string>;
           normalizeQuery({ ...filters, limit: MAX_LIMIT });
-          return (await import("./export")).exportFile(format, max, MAX_LIMIT, (cursor, limit) =>
-            audit.query({ ...filters, limit, cursor: cursor ?? filters.cursor } as QueryInput<ActionName<O>>),
-          );
+          return (await import("./export")).exportFile(format, max, MAX_LIMIT, async (cursor, limit) => {
+            const page = await audit.query({ ...filters, limit, cursor: cursor ?? filters.cursor } as QueryInput<
+              ActionName<O>
+            >);
+            return { ...page, events: page.events.map((e) => hideFields(e, hide)) };
+          });
         },
       }),
     ));

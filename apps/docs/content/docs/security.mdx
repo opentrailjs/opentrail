@@ -42,6 +42,7 @@ For values that should be hidden but still show that they changed, use `{ key, m
 Events hold names, IP addresses and user agents, which are personal data in many places.
 
 - `ip: "truncate"` keeps only the network part of an address, and `ip: "off"` keeps none.
+- `hide` in `authorize` keeps IP addresses, user agents, changes or metadata from readers who don't need them. See [hiding fields](/docs/feed#hiding-fields-from-some-readers).
 - Failed sign-ins for unknown emails are stored without the email.
 - Events are kept until you delete them. Set [retention](/docs/retention) to remove old ones on a schedule, and use export to give people a copy of their own events.
 - For which SOC 2, ISO 27001, HIPAA and GDPR controls these features help with, see [Compliance](/docs/compliance).

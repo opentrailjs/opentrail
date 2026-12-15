@@ -1,6 +1,7 @@
 import type { ActionMap } from "./actions";
 import { OpentrailError } from "./errors";
 import type { ExportFile } from "./export";
+import { type HiddenField, hideFields, toHide } from "./hide";
 import type { Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
 import type { Actor, ActorType, AuditEvent, Outcome } from "./types";
 
@@ -67,6 +68,13 @@ export type AuthorizeResult =
        * Without it, that event has the request's context actor.
        */
       viewer?: { type?: ActorType; id: string | number; name?: string; onBehalfOf?: string | number } | undefined;
+      /**
+       * Parts of each event this reader doesn't see, such as
+       * `["ip", "userAgent", "changes.salary"]`. Every route leaves them out:
+       * the feed, one event, exports and `queryEvents` in plugin routes.
+       * What is stored is untouched.
+       */
+      hide?: readonly HiddenField[] | undefined;
     }
   | null
   | undefined;
@@ -85,6 +93,8 @@ export interface AccessScope {
   actor?: { id: string; type?: ActorType };
   /** Who is reading, when `authorize` said. */
   viewer?: Actor;
+  /** Parts of each event this reader doesn't see. `hideFields(event, scope.hide)` leaves them out. */
+  hide?: HiddenField[];
 }
 
 /** A query a plugin endpoint runs. The scope from `authorize` is applied for it. */
@@ -107,7 +117,7 @@ export interface EndpointContext {
   params: Record<string, string>;
   query: HandlerQuery;
   scope: AccessScope;
-  /** Reads events with the scope from `authorize` forced in. */
+  /** Reads events with the scope from `authorize` forced in, without what it hides. */
   queryEvents(q: ScopedQuery): Promise<{ events: AuditEvent[]; nextCursor?: string }>;
   opentrail: OpentrailContext;
 }
@@ -150,7 +160,9 @@ interface HandlerDeps {
   /** Logs `audit_log.exported` for an export the handler served. */
   recordExport?(request: Request, scope: AccessScope, details: ExportDetails): Promise<void>;
   /** Reads the events for `GET {basePath}/export` into one file. */
-  export?(q: ScopedQuery & { format: "csv" | "ndjson"; max: number }): Promise<ExportFile>;
+  export?(
+    q: ScopedQuery & { format: "csv" | "ndjson"; max: number; hide?: readonly HiddenField[] },
+  ): Promise<ExportFile>;
 }
 
 /**
@@ -258,7 +270,7 @@ function matchPath(pattern: string, path: string): Record<string, string> | unde
   return params;
 }
 
-const SCOPE_KEYS = ["organizationId", "actorId", "actorType", "all", "viewer"];
+const SCOPE_KEYS = ["organizationId", "actorId", "actorType", "all", "viewer", "hide"];
 
 /** What an export record says about the export. */
 export interface ExportDetails {
@@ -268,6 +280,8 @@ export interface ExportDetails {
   cut: boolean;
   /** The filters the file was read with, the scope included. */
   filters: ScopedQuery;
+  /** What `authorize` hid from the file. */
+  hidden?: HiddenField[];
 }
 
 /** The `viewer` from `authorize`, checked: an actor with an id. */
@@ -324,6 +338,11 @@ function toScope(result: AuthorizeResult): AccessScope | undefined {
     );
   }
   const viewer = toViewer((result as { viewer?: unknown }).viewer);
+  const hide = toHide((result as { hide?: unknown }).hide);
+  // Who reads and what they can't see. Neither one allows a read by itself.
+  const reader: Pick<AccessScope, "viewer" | "hide"> = {};
+  if (viewer) reader.viewer = viewer;
+  if (hide) reader.hide = hide;
   const all = (result as { all?: unknown }).all;
   if (all !== undefined && typeof all !== "boolean") {
     throw new OpentrailError("CONFIG", "authorize returned an all that is not true or false.");
@@ -338,9 +357,9 @@ function toScope(result: AuthorizeResult): AccessScope | undefined {
         `authorize returned all: true with ${limits.join(", ")}. Return { all: true } alone to read every organization, or the ids alone to limit the read.`,
       );
     }
-    return viewer ? { viewer } : {};
+    return { ...reader };
   }
-  const scope: AccessScope = viewer ? { viewer } : {};
+  const scope: AccessScope = { ...reader };
   // `{ organizationId: session.activeOrganizationId }` with no active
   // organization must not turn into "every organization": a key that is
   // present but empty refuses the request. The same goes for `actorId`.
@@ -482,9 +501,10 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
       if (auth instanceof Response) return auth;
       const { query, scope } = auth;
       const result = await deps.query(applyScope(toScopedQuery(query), scope));
+      const events = result.events.map((e) => hideFields(e, scope.hide));
       const body: FeedResponse = {
-        events: result.events as unknown as WireEvent[],
-        actions: pickActions(deps.actions, result.events),
+        events: events as unknown as WireEvent[],
+        actions: pickActions(deps.actions, events),
       };
       if (result.nextCursor) body.nextCursor = result.nextCursor;
       return json(body);
@@ -503,7 +523,13 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
       const { limit, cursor, ...q } = applyScope(toScopedQuery(query), scope);
       const max = Math.min(limit ?? MAX_EXPORT_EVENTS, MAX_EXPORT_EVENTS);
       // Read in full before answering: a database error then answers 500, not a file cut short with 200.
-      const file = await deps.export({ ...q, ...(cursor !== undefined ? { cursor } : {}), format, max });
+      const file = await deps.export({
+        ...q,
+        ...(cursor !== undefined ? { cursor } : {}),
+        format,
+        max,
+        ...(scope.hide ? { hide: scope.hide } : {}),
+      });
       const day = new Date().toISOString().slice(0, 10);
       const headers: Record<string, string> = {
         "content-type": format === "csv" ? "text/csv; charset=utf-8" : "application/x-ndjson; charset=utf-8",
@@ -520,6 +546,7 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
         count: file.count,
         cut: Boolean(file.nextCursor),
         filters: q,
+        ...(scope.hide ? { hidden: scope.hide } : {}),
       });
       return new Response(file.body, { headers });
     }
@@ -545,7 +572,7 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
       if (!event || !inScope(event, scope)) {
         return errorResponse(404, "NOT_FOUND", "Event not found.");
       }
-      return json({ event, actions: pickActions(deps.actions, [event]) });
+      return json({ event: hideFields(event, scope.hide), actions: pickActions(deps.actions, [event]) });
     }
 
     for (const plugin of deps.plugins) {
@@ -562,7 +589,10 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
           params,
           query,
           scope,
-          queryEvents: (q) => deps.query(applyScope(q, scope)),
+          queryEvents: async (q) => {
+            const result = await deps.query(applyScope(q, scope));
+            return { ...result, events: result.events.map((e) => hideFields(e, scope.hide)) };
+          },
           opentrail: deps.pluginCtx,
         });
         return out instanceof Response ? out : json(out ?? null);

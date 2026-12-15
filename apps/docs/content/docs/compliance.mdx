@@ -124,7 +124,7 @@ The Security Rule applies when your app creates, receives, keeps or sends electr
 - **164.312(a)(1) Access control** (standard): reads of the log need `authorize`.
 - **164.312(c)(1) Integrity** and **164.312(c)(2) Mechanism to authenticate ePHI** (addressable): row changes record who changed a record and how, and checkpoints with `opentrail verify` show the log itself wasn't changed.
 - **164.312(e)(2)(i) Integrity controls** for transmission (addressable): signed context headers and signed webhooks.
-- **164.502(b) Minimum necessary** (Privacy Rule): redaction and `ignore` keep fields out of events.
+- **164.502(b) Minimum necessary** (Privacy Rule): redaction and `ignore` keep fields out of events, and `hide` in `authorize` keeps them from readers who don't need them.
 
 ### What you still do
 
@@ -140,7 +140,7 @@ Audit events usually hold personal data: names, ids, IP addresses and user agent
 
 ### What Opentrail helps with
 
-- **Art. 5(1)(c) Data minimisation**: redaction, `ignore`, `ip: "truncate"` or `ip: "off"`, and failed sign-ins for unknown emails stored without the email.
+- **Art. 5(1)(c) Data minimisation**: redaction, `ignore`, `ip: "truncate"` or `ip: "off"`, failed sign-ins for unknown emails stored without the email, and `hide` in `authorize` for readers who don't need IP addresses or changes.
 - **Art. 5(1)(e) Storage limitation**: `retention.keep` and `prune()` remove events once you no longer need them.
 - **Art. 5(1)(f) Integrity and confidentiality** and **Art. 32 Security of processing**: `authorize` on reads, the guard, checkpoints and signed headers.
 - **Art. 5(2) Accountability**: the log is a record of who did what with personal data in your app.
