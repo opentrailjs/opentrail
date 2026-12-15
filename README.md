@@ -67,7 +67,7 @@ With Prisma use `prismaAdapter(prisma)` from `opentrail/prisma`, and with Kysely
 - **Typed.** Declared actions autocomplete, and an action logged with the wrong target fails to compile.
 - **Safe by default.** Keys like `password`, `token`, `secret`, `apiKey`, `privateKey`, `authorization`, `cookie`, `otp` and `cardNumber` become `"[REDACTED]"` at any depth, in any spelling. Redaction always runs, after every plugin.
 - **Request context for free.** Set the actor, IP and request id once per request; every `log()` inside picks them up.
-- **Append-only.** Events are never updated. They are only deleted by `prune()` under your retention policy, which logs what it removed and, with checkpoints on, leaves a signed record.
+- **Append-only.** Events are never updated. They are only deleted by `prune()` under your retention policy, which logs what it removed, never removes an event a sink hasn't sent yet and, with checkpoints on, leaves a signed record. `opentrail guard` writes database triggers that refuse every other edit, on Postgres, MySQL, SQLite and SQL Server.
 - **Pluggable.** Plugins can change, enrich or drop events before they are written, and react after. `definePlugin` types them.
 - **Follows the work.** A signed header carries the actor and trace id through Kafka, RabbitMQ or any queue, so a worker's events show who started the work.
 - **For security teams.** Sinks for Datadog, Splunk, S3, webhooks, Kafka and RabbitMQ, in OCSF or CloudEvents; signed checkpoints and `opentrail verify`; retention, export and legal holds; per-person erasure; and a log explorer your customers can search.

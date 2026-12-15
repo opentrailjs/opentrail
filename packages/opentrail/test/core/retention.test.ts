@@ -5,6 +5,7 @@ import { memoryAdapter } from "../../src/adapters/memory";
 import { appendOnlyGuard } from "../../src/guard";
 import { idTimestamp } from "../../src/id";
 import { opentrail } from "../../src/opentrail";
+import { definePlugin, type OpentrailSink } from "../../src/plugin";
 import { DEFAULT_HOLD_TABLE, DEFAULT_RETENTION_TABLE, holdTable, retentionTable } from "../../src/retention-config";
 import { opentrailSchema } from "../../src/schema";
 import type { AuditEvent } from "../../src/types";
@@ -397,6 +398,176 @@ describe("export", () => {
   });
 });
 
+describe("prune dry run", () => {
+  it("counts what would go without removing, archiving or logging anything", async () => {
+    const archive = vi.fn();
+    const s = setup({ archive });
+    await seed(s);
+    await s.audit.holds.place({ reason: "Case", target: { type: "invoice", id: "inv_2" } });
+    const before = s.database.events.map((e) => e.id);
+    const preview = await s.audit.prune({ dryRun: true });
+    expect(preview).toMatchObject({ ok: true, dryRun: true, removed: 5, held: 1, undelivered: 0, done: true });
+    expect(s.database.events.map((e) => e.id)).toEqual(before);
+    expect(archive).not.toHaveBeenCalled();
+    expect((await s.audit.query({ action: "audit_log.pruned" })).events).toHaveLength(0);
+    // A real run does what the preview said.
+    expect(await s.audit.prune()).toMatchObject({ dryRun: false, removed: 5, held: 1 });
+    expect(archive).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops at maxEvents like a real run", async () => {
+    const s = setup({ maxEvents: 4 });
+    await seed(s);
+    expect(await s.audit.prune({ dryRun: true })).toMatchObject({ removed: 4, done: false });
+    expect(s.database.events).toHaveLength(8);
+  });
+
+  it("with checkpoints, checks the events and writes no record", async () => {
+    const s = setup({ checkpoints: true });
+    await seed(s, 7);
+    await s.audit.checkpoint();
+    expect(await s.audit.prune({ dryRun: true })).toMatchObject({ ok: true, dryRun: true, removed: 6, held: 0 });
+    expect(s.records()).toHaveLength(0);
+    expect(await s.audit.verify()).toMatchObject({ ok: true, removed: 0 });
+    // An edited event shows up in the preview, as it would stop a real run.
+    const [first] = s.database.events;
+    if (first) first.action = "invoice.deleted";
+    const preview = await s.audit.prune({ dryRun: true });
+    expect(preview).toMatchObject({ ok: false, removed: 0, done: false });
+    expect(preview.problem?.kind).toBe("changed");
+  });
+});
+
+/** A sink that keeps what it gets, and fails once it has taken `limit` events. */
+function sink(id: string, options: Partial<OpentrailSink> = {}) {
+  const state = { limit: Number.POSITIVE_INFINITY, received: [] as string[] };
+  const plugin = definePlugin({
+    id,
+    sink: {
+      batchSize: 3,
+      retry: { base: 0, max: 0 },
+      ...options,
+      async send(events) {
+        if (state.received.length + events.length > state.limit) throw new Error("receiver is down");
+        state.received.push(...events.map((e) => e.id));
+      },
+    },
+  });
+  return { plugin, state };
+}
+
+function setupWithSinks(
+  plugins: ReturnType<typeof sink>["plugin"][],
+  opts: { checkpoints?: boolean; waitForDelivery?: boolean } = {},
+) {
+  const database = memoryAdapter();
+  const audit = opentrail({
+    database,
+    plugins,
+    logger: { warn: () => {} },
+    retention: {
+      keep: "365d",
+      ...(opts.waitForDelivery !== undefined ? { waitForDelivery: opts.waitForDelivery } : {}),
+    },
+    ...(opts.checkpoints ? { checkpoints: { secret: SECRET, delay: 0, maxEvents: 3 } } : {}),
+  });
+  const records = () => [...(database.tables.get(DEFAULT_RETENTION_TABLE)?.values() ?? [])];
+  return { database, audit, records };
+}
+
+describe("prune and sinks that haven't sent yet", () => {
+  it("keeps every old event while a sink has never run, and removes them once sent", async () => {
+    const r = sink("recorder");
+    const s = setupWithSinks([r.plugin]);
+    await s.database.insert(oldEvents(6, 400));
+    const report = await s.audit.prune();
+    expect(report).toMatchObject({ removed: 0, undelivered: 6, undeliveredBySink: { recorder: 6 }, done: true });
+    expect(s.database.events).toHaveLength(6);
+    await s.audit.deliver();
+    expect(await s.audit.prune()).toMatchObject({ removed: 6, undelivered: 0, undeliveredBySink: {} });
+  });
+
+  it("removes what a sink sent and keeps the rest, per sink", async () => {
+    const a = sink("a");
+    const b = sink("b");
+    const s = setupWithSinks([a.plugin, b.plugin]);
+    const old = oldEvents(6, 400);
+    await s.database.insert(old);
+    a.state.limit = 3;
+    b.state.limit = 0;
+    await s.audit.deliver();
+    expect(a.state.received).toEqual(old.slice(0, 3).map((e) => e.id));
+    const report = await s.audit.prune();
+    // b sent nothing, so it holds all six; a still has three to send.
+    expect(report).toMatchObject({ removed: 0, undelivered: 6, undeliveredBySink: { a: 3, b: 6 } });
+    b.state.limit = Number.POSITIVE_INFINITY;
+    await s.audit.deliver({ sinks: ["b"] });
+    expect(await s.audit.prune()).toMatchObject({ removed: 3, undelivered: 3, undeliveredBySink: { a: 3 } });
+    const [pruned] = (await s.audit.query({ action: "audit_log.pruned" })).events;
+    expect(pruned?.metadata).toMatchObject({ removed: 3, undelivered: 3 });
+    a.state.limit = Number.POSITIVE_INFINITY;
+    await s.audit.deliver();
+    expect(await s.audit.prune()).toMatchObject({ removed: 3, undelivered: 0 });
+  });
+
+  it("keeps an event that committed late, inside the look-back window", async () => {
+    const r = sink("recorder");
+    const s = setupWithSinks([r.plugin]);
+    const old = oldEvents(3, 400);
+    await s.database.insert([old[0], old[2]].filter((e) => e !== undefined));
+    await s.audit.deliver();
+    // The middle event commits after the run: its id is below the sink's position, and the sink hasn't sent it.
+    await s.database.insert(old.slice(1, 2));
+    expect(await s.audit.prune()).toMatchObject({ removed: 2, undelivered: 1 });
+    await s.audit.deliver();
+    expect(r.state.received).toContain(old[1]?.id);
+    expect(await s.audit.prune()).toMatchObject({ removed: 1, undelivered: 0 });
+  });
+
+  it("doesn't wait for a sink that starts from now, or when waitForDelivery is off", async () => {
+    const now = sink("now", { startFrom: "now" });
+    const s = setupWithSinks([now.plugin]);
+    await s.database.insert(oldEvents(3, 400));
+    expect(await s.audit.prune()).toMatchObject({ removed: 3, undelivered: 0 });
+
+    const stuck = sink("stuck");
+    const off = setupWithSinks([stuck.plugin], { waitForDelivery: false });
+    await off.database.insert(oldEvents(3, 400));
+    expect(await off.audit.prune()).toMatchObject({ removed: 3, undelivered: 0 });
+    expect(() =>
+      opentrail({ database: memoryAdapter(), retention: { keep: "1d", waitForDelivery: "no" as never } }),
+    ).toThrow(/waitForDelivery/);
+  });
+
+  it("with checkpoints, keeps unsent events in the record and removes them on a later run", async () => {
+    const r = sink("recorder", { batchSize: 1 });
+    const s = setupWithSinks([r.plugin], { checkpoints: true });
+    const old = oldEvents(6, 400);
+    await s.database.insert(old);
+    await s.audit.checkpoint();
+    // The second checkpoint's range is half sent.
+    r.state.limit = 4;
+    await s.audit.deliver();
+    expect(await s.audit.prune({ dryRun: true })).toMatchObject({ removed: 4, undelivered: 2 });
+    expect(await s.audit.prune()).toMatchObject({
+      ok: true,
+      removed: 4,
+      undelivered: 2,
+      undeliveredBySink: { recorder: 2 },
+    });
+    expect(await s.audit.verify()).toMatchObject({ ok: true, removed: 4 });
+    r.state.limit = Number.POSITIVE_INFINITY;
+    await s.audit.deliver();
+    expect(await s.audit.prune()).toMatchObject({ ok: true, removed: 2, undelivered: 0 });
+    expect(await s.audit.verify()).toMatchObject({ ok: true, removed: 6 });
+    expect(s.records().map((x) => [x.seq, x.run])).toEqual([
+      [1, 1],
+      [2, 1],
+      [2, 2],
+    ]);
+  });
+});
+
 describe("guard with retention", () => {
   it("lets old events be deleted on every database, and guards the record table", () => {
     const pg = appendOnlyGuard({ provider: "pg", keep: "400d", checkpointTable: "cp", retentionTable: "rr" });
@@ -406,12 +577,35 @@ describe("guard with retention", () => {
     const mysql = appendOnlyGuard({ provider: "mysql", keep: "1d", retentionTable: "rr" });
     expect(mysql).toContain("UTC_TIMESTAMP(3) - INTERVAL 86400000000 MICROSECOND");
     expect(mysql).toContain("`rr_no_update`");
+    // MySQL's SIGNAL takes 128 characters at most, so the long message is cut down there.
+    for (const m of mysql.matchAll(/MESSAGE_TEXT = '([^']*)'/g)) expect(m[1]?.length).toBeLessThanOrEqual(128);
+    const long = appendOnlyGuard({ provider: "mysql", keep: "1d", tableName: "a".repeat(64) });
+    for (const m of long.matchAll(/MESSAGE_TEXT = '([^']*)'/g)) expect(m[1]?.length).toBeLessThanOrEqual(128);
     const sqlite = appendOnlyGuard({ provider: "sqlite", keep: 60_000 });
     expect(sqlite).toContain("printf('%08x-%04x'");
     expect(() => appendOnlyGuard({ provider: "pg", checkpointTable: "x", retentionTable: "x" })).toThrow(
       /different names/,
     );
     expect(appendOnlyGuard({ provider: "pg" })).not.toContain("keep");
+  });
+
+  it("writes the SQL Server guard, with a keep longer than an int of milliseconds", () => {
+    const sql = appendOnlyGuard({ provider: "mssql", keep: "400d", checkpointTable: "cp", retentionTable: "rr" });
+    expect(sql).toContain("CREATE OR ALTER TRIGGER [audit_event_append_only] ON [audit_event] AFTER UPDATE, DELETE AS");
+    expect(sql).toContain("DATEADD(millisecond, -0, DATEADD(day, -400, SYSUTCDATETIME()))");
+    expect(sql).toContain(
+      "[id] nvarchar(36) NULL CONSTRAINT [audit_event_no_truncate_fk] REFERENCES [audit_event] ([id])",
+    );
+    expect(sql).toContain("[id] nvarchar(255) NULL CONSTRAINT [cp_no_truncate_fk] REFERENCES [cp] ([id])");
+    expect(sql).toContain("CREATE OR ALTER TRIGGER [rr_append_only] ON [rr]");
+    // Only the event table lets old rows go.
+    expect(sql.match(/SYSUTCDATETIME/g)).toHaveLength(1);
+    expect(sql).toContain("\nGO\n");
+    expect(sql).not.toContain("statement-breakpoint");
+    const odd = appendOnlyGuard({ provider: "mssql", keep: 90_061_001 });
+    expect(odd).toContain("DATEADD(millisecond, -3661001, DATEADD(day, -1, SYSUTCDATETIME()))");
+    expect(appendOnlyGuard({ provider: "mssql" })).not.toContain("SYSUTCDATETIME");
+    expect(() => appendOnlyGuard({ provider: "mssql", tableName: "a".repeat(111) })).toThrow(/too long/);
   });
 });
 

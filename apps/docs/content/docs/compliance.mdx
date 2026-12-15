@@ -56,7 +56,7 @@ These are the audit-log questions that come up most in security questionnaires, 
 
 **Do the logs hold passwords, tokens or card numbers?** Redaction removes them by key name before an event is stored, at any depth. Secrets kept under ordinary key names are not caught, so add those keys yourself. See [Secrets in events](/docs/security#secrets-in-events).
 
-**How long are logs kept?** As long as you set in `retention.keep`. Old events are removed by `prune()`, except those under a legal hold. See [Retention](/docs/retention).
+**How long are logs kept?** As long as you set in `retention.keep`. Old events are removed by `prune()`, except those under a legal hold and, unless you turn it off, those a sink hasn't sent yet. See [Retention](/docs/retention).
 
 **Can a customer get a copy of their logs?** Yes. `GET /export` and `client.download()` return the customer's own events as CSV or NDJSON, and the [log explorer](/docs/explorer) has a download button.
 
@@ -161,7 +161,6 @@ Be ready to tell a reviewer about these:
 
 - Public-key signing for context headers. It is on the [roadmap](/docs/roadmap).
 - Erasure removes a person's details, not their ids, and can't reach copies already sent to sinks or archives.
-- The append-only guard isn't available for SQL Server. Limit the app's role there as above: `INSERT` and `SELECT` on the event table, `DELETE` only for the role that runs `prune()`.
 - Reads of the log, through the feed, the explorer or export, aren't logged unless you add an event.
 - The guard doesn't know about legal holds, so someone with database access could delete a held event. `opentrail verify` catches it.
 - Events written outside a transaction can be lost if the audit write fails; the change still goes through and a warning is logged. Write events in the same transaction when every change must have one.

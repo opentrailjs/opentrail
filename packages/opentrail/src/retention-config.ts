@@ -42,6 +42,14 @@ export interface RetentionOptions {
   holdTableName?: string;
   /** Most events one `prune()` call removes. Default 10000. */
   maxEvents?: number;
+  /**
+   * When sink plugins are set up, `prune()` keeps old events that a sink
+   * hasn't sent yet, so a sink that fell behind never loses them. They go on
+   * a later run, once sent. Default `true`. Set `false` to remove them on
+   * time anyway, for example when the law sets a hard limit on how long you
+   * may keep data: `deliveryHealth()` shows a sink that stays behind.
+   */
+  waitForDelivery?: boolean;
 }
 
 /**
@@ -97,6 +105,7 @@ export interface RetentionConfig {
   holdTableName: string;
   maxEvents: number;
   archive: RetentionOptions["archive"];
+  waitForDelivery: boolean;
 }
 
 /** Checks the options once, when `opentrail()` runs, so a bad setting fails at startup. */
@@ -112,8 +121,12 @@ export function resolveRetentionOptions(options: RetentionOptions): RetentionCon
   if (options.archive !== undefined && typeof options.archive !== "function") {
     throw new OpentrailError("CONFIG", "retention.archive must be a function.");
   }
+  if (options.waitForDelivery !== undefined && typeof options.waitForDelivery !== "boolean") {
+    throw new OpentrailError("CONFIG", "retention.waitForDelivery must be true or false.");
+  }
   return {
     keep,
+    waitForDelivery: options.waitForDelivery ?? true,
     tableName: options.tableName ?? DEFAULT_RETENTION_TABLE,
     holdTableName: options.holdTableName ?? DEFAULT_HOLD_TABLE,
     maxEvents,

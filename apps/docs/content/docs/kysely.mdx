@@ -50,7 +50,7 @@ Events are never updated. Where your database allows it, give the app's database
 
 ## Details
 
-- **SQL Server** is supported by the Kysely adapter only. Dates are stored as `datetime2(3)` in UTC. The [append-only guard](/docs/tamper-proof) isn't available for it yet; limit the app's role as above instead.
+- **SQL Server** is supported by the Kysely adapter only. Dates are stored as `datetime2(3)` in UTC. The [append-only guard](/docs/tamper-proof#the-append-only-guard) works on it too: `opentrail guard --provider mssql`.
 - **MySQL** long text fields that aren't indexed, such as the actor and target names, are `TEXT` columns.
 - **MySQL and SQL Server dates** are written and read as UTC, whatever the server's or the app's time zone.
 - **SQLite** stores dates as milliseconds and JSON as text, the same as the Drizzle adapter, so a table made by either works with both.

@@ -481,20 +481,25 @@ export interface PruneRequest {
   /** Only checkpoints whose last event is below this id are touched. */
   cutoff: string;
   /**
-   * Reads the active legal holds and returns a test for the events they
-   * cover, which stay. Called again before each checkpoint's events are
-   * removed, so a hold placed during a long run is honoured.
+   * Reads the active legal holds and the sinks' delivery marks, and returns
+   * why an event stays: `"hold"`, `"delivery"`, or `undefined` when it can
+   * go. Called again before each checkpoint's events are removed, so a hold
+   * placed during a long run is honoured.
    */
-  holds(): Promise<(event: StoredEvent) => boolean>;
+  keep(): Promise<(event: StoredEvent) => "hold" | "delivery" | undefined>;
   /** Called with each batch just before it is removed. */
   archive?(events: StoredEvent[]): Promise<void>;
   /** Stop once this many events were removed. */
   maxEvents: number;
+  /** Count what would be removed: check the ranges, but write and remove nothing. */
+  dryRun?: boolean;
 }
 
 export interface PruneResult {
   removed: number;
   held: number;
+  /** Old events kept because a sink hasn't sent them yet. */
+  undelivered: number;
   /** `false` when `maxEvents` stopped the run early. */
   done: boolean;
   /** Old events not yet covered by a checkpoint, which wait for one. */
@@ -914,9 +919,11 @@ export function createCheckpoints(deps: Deps) {
     let prev: Checkpoint | null = null;
     let removed = 0;
     let held = 0;
+    let undelivered = 0;
     const result = (extra: Partial<PruneResult> = {}): PruneResult => ({
       removed,
       held,
+      undelivered,
       done: true,
       waiting: false,
       ...extra,
@@ -939,12 +946,20 @@ export function createCheckpoints(deps: Deps) {
       const range = await readRange(adapter, cp.afterId, cp.toId);
       const checkedRange = await checkRange(cp, digests, record, range);
       if ("problem" in checkedRange) return result({ problem: checkedRange.problem });
-      const isHeld = await req.holds();
+      const reason = await req.keep();
       const keep: Matched[] = [];
       const remove: Matched[] = [];
-      for (const m of checkedRange.matched) (isHeld(m.event) ? keep : remove).push(m);
-      held += keep.length;
+      for (const m of checkedRange.matched) {
+        const why = reason(m.event);
+        if (why === "hold") held++;
+        else if (why === "delivery") undelivered++;
+        (why ? keep : remove).push(m);
+      }
       if (remove.length === 0) continue;
+      if (req.dryRun) {
+        removed += remove.length;
+        continue;
+      }
       await req.archive?.(remove.map((m) => m.event));
       const body: RecordBody = {
         seq: cp.seq,

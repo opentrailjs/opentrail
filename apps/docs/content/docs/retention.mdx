@@ -6,7 +6,7 @@ icon: Archive
 
 Most teams keep audit events for a fixed time, such as 400 days, then remove them. Opentrail does this with three parts:
 
-- **Retention** removes events older than `keep`, oldest first, from a cron job.
+- **Retention** removes events older than `keep`, oldest first, from a cron job. It never removes an event a [sink](/docs/delivery) hasn't sent yet.
 - **Legal holds** stop retention from removing the events a case or an investigation needs, until the hold is released.
 - **Export** writes events as CSV or NDJSON, for an auditor, or to copy them somewhere before they are removed.
 
@@ -32,6 +32,7 @@ Retention adds an `audit_hold` table, and with checkpoints on, an `audit_retenti
 | `keep`             |                   | How long events are kept, such as `"400d"`. Required, at least one minute |
 | `archive`          |                   | Called with each batch of events just before they are removed. If it throws, nothing is removed |
 | `maxEvents`        | `10000`           | Most events one `prune()` call removes                                    |
+| `waitForDelivery`  | `true`            | Keep old events a sink hasn't sent yet. See [Events a sink hasn't sent](#events-a-sink-hasnt-sent) |
 | `holdTableName`    | `audit_hold`      | The legal hold table                                                      |
 | `tableName`        | `audit_retention` | With checkpoints, where each removal is recorded and signed               |
 
@@ -42,8 +43,8 @@ Run `audit.prune()` on a schedule, once a day for example:
 ```ts title="app/api/cron/prune/route.ts"
 export async function GET() {
   await audit.checkpoint(); // with checkpoints on
-  const { removed, held, done } = await audit.prune();
-  return Response.json({ removed, held, done });
+  const { removed, held, undelivered, done } = await audit.prune();
+  return Response.json({ removed, held, undelivered, done });
 }
 ```
 
@@ -58,15 +59,49 @@ Kept 312 old events on legal hold.
 
 `prune()` returns:
 
-| Field     | Meaning                                                                  |
-| --------- | ------------------------------------------------------------------------ |
-| `removed` | Events removed in this call                                              |
-| `held`    | Old events a legal hold kept                                             |
-| `done`    | `false` when `maxEvents` stopped it early. Call it again                 |
-| `waiting` | With checkpoints, old events wait for the next `checkpoint()`            |
-| `ok`      | `false` when the events to remove don't match their checkpoint. Nothing past that point is removed, and `problem` says what changed |
+| Field               | Meaning                                                                  |
+| ------------------- | ------------------------------------------------------------------------ |
+| `removed`           | Events removed in this call. In a dry run, the events it would remove    |
+| `held`              | Old events a legal hold kept                                             |
+| `undelivered`       | Old events kept because a sink hasn't sent them yet                      |
+| `undeliveredBySink` | The same by sink id, such as `{ datadog: 120 }`. An event two sinks wait for counts for both |
+| `dryRun`            | `true` when nothing was removed because `dryRun` was set                 |
+| `done`              | `false` when `maxEvents` stopped it early. Call it again                 |
+| `waiting`           | With checkpoints, old events wait for the next `checkpoint()`            |
+| `ok`                | `false` when the events to remove don't match their checkpoint. Nothing past that point is removed, and `problem` says what changed |
 
 Each call that removes events logs one `audit_log.pruned` event, with the counts in `metadata`. `prune()` stays a minute behind `keep`, so a small clock difference between the app and the database never runs into the guard.
+
+### See what would go first
+
+A dry run works out what `prune()` would remove, and removes nothing. It doesn't call `archive` or log an event, and with checkpoints on it still checks the events, so `ok` tells you whether a real run would stop:
+
+```ts
+const preview = await audit.prune({ dryRun: true });
+// { dryRun: true, removed: 18204, held: 312, undelivered: 0, ... }
+```
+
+From the CLI, `--dry-run` never asks, because it changes nothing:
+
+<Run command="opentrail prune --config lib/audit.ts --dry-run" />
+
+```txt
+Dry run: would remove 10,000 events from before 2025-11-08T09:59:00.000Z. Nothing was removed. That is one run's limit (retention.maxEvents); more would go on the next.
+Would keep 312 old events on legal hold.
+```
+
+### Events a sink hasn't sent
+
+If a [sink](/docs/delivery) falls behind, for example because Datadog or a webhook was down for days, `prune()` keeps the old events it hasn't sent yet, so they still reach it. They are removed on a later run, once sent. `undelivered` and `undeliveredBySink` say how many were kept, and the CLI names the sinks:
+
+```txt
+Removed 18,204 events from before 2025-11-08T09:59:00.000Z.
+Kept 120 old events a sink hasn't sent yet (datadog: 120). They go once sent; `opentrail health` shows each sink's lag.
+```
+
+`prune()` reads each sink's delivery mark: the events above where it got to, and the recent ones it hasn't sent, wait. A sink that has never run waits for every event, unless it has `startFrom: "now"`. To stop waiting for a sink you no longer use, remove it from `plugins`.
+
+A sink that never catches up keeps old events forever, so watch [delivery health](/docs/delivery#delivery-health). If the law sets a hard limit on how long you may keep data, set `waitForDelivery: false`: old events are then removed on time, sent or not.
 
 ### Copy events out first
 
@@ -106,11 +141,11 @@ Placing and releasing a hold logs `legal_hold.placed` and `legal_hold.released` 
 
 Retention and the tamper-proof log are built to work together:
 
-- **The guard** lets `DELETE` through only for events older than `keep`. Newer events, `UPDATE` and `TRUNCATE` stay blocked. Write the guard again with `--config` after turning on retention, and again whenever you change `keep`:
+- **The guard** lets `DELETE` through only for events older than `keep`. Newer events, `UPDATE` and `TRUNCATE` stay blocked. This works on Postgres, MySQL, SQLite and SQL Server. Write the guard again with `--config` after turning on retention, and again whenever you change `keep`:
 
   <Run command="opentrail guard --provider pg --config lib/audit.ts" />
 
-- **Checkpoints** come first. `prune()` removes only events a checkpoint covers, a whole checkpoint at a time. Before it removes anything, it checks those events against their checkpoint and refuses if one was changed, so retention never removes the evidence of an edit.
+- **Checkpoints** come first. `prune()` removes only events a checkpoint covers, a whole checkpoint at a time, except those on legal hold or not yet sent to a sink. Before it removes anything, it checks those events against their checkpoint and refuses if one was changed, so retention never removes the evidence of an edit.
 - **A signed record** of each removal goes into `audit_retention` before anything is deleted: which events of the checkpoint were kept, with their full hashes. `opentrail verify` uses it to tell events retention removed from events someone deleted, and still checks every held event.
 
 ```txt

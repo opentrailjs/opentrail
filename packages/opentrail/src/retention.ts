@@ -4,6 +4,7 @@
  * them.
  */
 import type { VerifyProblem } from "./checkpoint";
+import { readMark, scanStart } from "./delivery";
 import { OpentrailError } from "./errors";
 import { generateId, minIdAt } from "./id";
 import type { RETENTION_ACTIONS, RetentionConfig } from "./retention-config";
@@ -42,13 +43,35 @@ export interface LegalHold {
   active: boolean;
 }
 
+export interface PruneOptions {
+  /**
+   * Work out what would be removed, and remove nothing: `removed` is then the
+   * number of events a real run would remove. Nothing is archived or logged.
+   * With checkpoints on, the events are still checked, so `ok` tells you
+   * whether a real run would stop.
+   */
+  dryRun?: boolean;
+}
+
 export interface PruneReport {
   /** `false` when `verify()` would fail on the events to remove: nothing past that point was removed. */
   ok: boolean;
-  /** Events removed in this call. */
+  /** `true` when nothing was removed because `dryRun` was set. */
+  dryRun: boolean;
+  /** Events removed in this call, or, in a dry run, the events it would remove. */
   removed: number;
   /** Events old enough to remove that a legal hold kept. */
   held: number;
+  /**
+   * Events old enough to remove that a sink hasn't sent yet, kept so it can
+   * (see `retention.waitForDelivery`). A later `prune()` removes them once sent.
+   */
+  undelivered: number;
+  /**
+   * The same, by sink plugin id: how many old events each sink still has to
+   * send. An event waiting for two sinks counts for both. Empty when none wait.
+   */
+  undeliveredBySink: Record<string, number>;
   /** `false` when `maxEvents` stopped the call early: call `prune()` again. */
   done: boolean;
   /**
@@ -84,13 +107,31 @@ type InternalLog = (event: {
   metadata: Record<string, string | number | boolean | null>;
 }) => Promise<unknown>;
 
+/** Why `prune()` keeps an old event: a legal hold, or a sink that hasn't sent it yet. */
+export type KeepReason = "hold" | "delivery";
+
 interface CheckpointPrune {
   prune(req: {
     cutoff: string;
-    holds(): Promise<(e: StoredEvent) => boolean>;
+    keep(): Promise<(e: StoredEvent) => KeepReason | undefined>;
     archive?(events: StoredEvent[]): Promise<void>;
     maxEvents: number;
-  }): Promise<{ removed: number; held: number; done: boolean; waiting: boolean; problem?: VerifyProblem }>;
+    dryRun: boolean;
+  }): Promise<{
+    removed: number;
+    held: number;
+    undelivered: number;
+    done: boolean;
+    waiting: boolean;
+    problem?: VerifyProblem;
+  }>;
+}
+
+/** The sinks `prune()` waits for, and where their delivery marks are. */
+export interface DeliveryWait {
+  tableName: string;
+  window: number;
+  sinks: { id: string; startFrom?: "beginning" | "now" }[];
 }
 
 interface Deps {
@@ -102,6 +143,8 @@ interface Deps {
   log: InternalLog;
   /** Set when checkpoints are on. */
   checkpoints?: () => Promise<CheckpointPrune>;
+  /** Set when there are sinks and `waitForDelivery` is on. */
+  delivery?: DeliveryWait;
   /** Turns stored rows into the events `archive` gets. Default: `fromStoredEvent`. */
   toEvents?: (rows: StoredEvent[]) => Promise<AuditEvent[]>;
   now?: () => number;
@@ -309,35 +352,77 @@ export function createRetention(deps: Deps) {
   };
 
   /**
-   * Removes events older than `keep`, oldest first, except those a legal hold
-   * covers. With checkpoints on, only whole checkpoints are removed, each one
-   * checked first, and the removal is signed so `verify()` still passes.
+   * For each sink, a test for the events it hasn't sent yet, read from its
+   * delivery mark: everything above its position, and the events in the
+   * look-back window it hasn't sent. A sink that never ran waits for every
+   * event, unless it starts from "now".
    */
-  async function prune(): Promise<PruneReport> {
+  async function unsent(adapter: ReturnType<typeof requireAdapter>) {
+    const wait = deps.delivery;
+    const tests: { id: string; waits: (id: string) => boolean }[] = [];
+    for (const sink of wait?.sinks ?? []) {
+      const mark = readMark(await adapter.getRow((wait as DeliveryWait).tableName, sink.id), sink.id);
+      if (!mark) {
+        if (sink.startFrom !== "now") tests.push({ id: sink.id, waits: () => true });
+        continue;
+      }
+      const position = mark.position;
+      const start = scanStart(mark, (wait as DeliveryWait).window);
+      if (position === null || start === undefined) {
+        tests.push({ id: sink.id, waits: () => true });
+        continue;
+      }
+      const recent = new Set(mark.recent);
+      tests.push({ id: sink.id, waits: (id) => id > position || (id > start && !recent.has(id)) });
+    }
+    return tests;
+  }
+
+  /**
+   * Removes events older than `keep`, oldest first, except those a legal hold
+   * covers and those a sink hasn't sent yet. With checkpoints on, only whole
+   * checkpoints are removed, each one checked first, and the removal is
+   * signed so `verify()` still passes.
+   */
+  async function prune(opts?: PruneOptions): Promise<PruneReport> {
     await deps.ensureInit();
     const adapter = requireAdapter();
+    const dryRun = opts?.dryRun === true;
     const cutoffMs = now() - config.keep - pruneMargin(config.keep);
     const cutoff = minIdAt(cutoffMs);
-    // Read again before each batch is removed, so a hold placed during a long run is honoured.
-    const holds = async () => {
+    const undeliveredBySink: Record<string, number> = {};
+    // Read again before each batch is removed, so a hold placed or an event sent during a long run counts.
+    const keep = async () => {
       const active = await list({ active: true });
-      return (e: StoredEvent) => active.some((h) => holdCovers(h, e));
-    };
-    const archive = config.archive
-      ? async (events: StoredEvent[]) => {
-          await config.archive?.(
-            deps.toEvents ? await deps.toEvents(events) : (events.map((e) => fromStoredEvent(e)) as AuditEvent[]),
-          );
+      const sinks = await unsent(adapter);
+      return (e: StoredEvent): KeepReason | undefined => {
+        if (active.some((h) => holdCovers(h, e))) return "hold";
+        let waiting = false;
+        for (const sink of sinks) {
+          if (!sink.waits(e.id)) continue;
+          undeliveredBySink[sink.id] = (undeliveredBySink[sink.id] ?? 0) + 1;
+          waiting = true;
         }
-      : undefined;
+        return waiting ? "delivery" : undefined;
+      };
+    };
+    const archive =
+      config.archive && !dryRun
+        ? async (events: StoredEvent[]) => {
+            await config.archive?.(
+              deps.toEvents ? await deps.toEvents(events) : (events.map((e) => fromStoredEvent(e)) as AuditEvent[]),
+            );
+          }
+        : undefined;
 
-    let result: Omit<PruneReport, "cutoff" | "ok">;
+    let result: Omit<PruneReport, "cutoff" | "ok" | "dryRun" | "undeliveredBySink">;
     if (deps.checkpoints) {
       const cp = await deps.checkpoints();
-      result = await cp.prune({ cutoff, holds, maxEvents: config.maxEvents, ...(archive ? { archive } : {}) });
+      result = await cp.prune({ cutoff, keep, maxEvents: config.maxEvents, dryRun, ...(archive ? { archive } : {}) });
     } else {
       let removed = 0;
       let heldCount = 0;
+      let undelivered = 0;
       let after: string | undefined;
       let done = true;
       for (;;) {
@@ -347,34 +432,47 @@ export function createRetention(deps: Deps) {
         }
         const page = await adapter.readAfter(after === undefined ? { limit: PAGE } : { after, limit: PAGE });
         const old = page.filter((e) => e.id < cutoff);
-        const held = old.length > 0 ? await holds() : () => false;
+        const reason = old.length > 0 ? await keep() : () => undefined;
         const remove: StoredEvent[] = [];
         for (const e of old) {
-          if (held(e)) heldCount++;
+          const why = reason(e);
+          if (why === "hold") heldCount++;
+          else if (why === "delivery") undelivered++;
           else if (removed + remove.length < config.maxEvents) remove.push(e);
           else done = false;
         }
         if (remove.length > 0) {
-          await archive?.(remove);
-          removed += await adapter.deleteEvents(remove.map((e) => e.id));
+          if (dryRun) removed += remove.length;
+          else {
+            await archive?.(remove);
+            removed += await adapter.deleteEvents(remove.map((e) => e.id));
+          }
         }
         const last = old[old.length - 1];
         if (!done || old.length < page.length || page.length < PAGE || !last) break;
-        // Held events stay, and removed ones are gone; either way, carry on past the last one read.
+        // Kept events stay, and removed ones are gone; either way, carry on past the last one read.
         after = last.id;
       }
-      result = { removed, held: heldCount, done, waiting: false };
+      result = { removed, held: heldCount, undelivered, done, waiting: false };
     }
-    if (result.removed > 0) {
+    if (result.removed > 0 && !dryRun) {
       await deps.log({
         action: "audit_log.pruned",
-        metadata: { removed: result.removed, held: result.held, before: new Date(cutoffMs).toISOString() },
+        metadata: {
+          removed: result.removed,
+          held: result.held,
+          undelivered: result.undelivered,
+          before: new Date(cutoffMs).toISOString(),
+        },
       });
     }
     const report: PruneReport = {
       ok: !result.problem,
+      dryRun,
       removed: result.removed,
       held: result.held,
+      undelivered: result.undelivered,
+      undeliveredBySink,
       done: result.problem ? false : result.done,
       waiting: result.waiting,
       cutoff: new Date(cutoffMs),

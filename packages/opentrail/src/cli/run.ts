@@ -24,12 +24,14 @@ Commands:
                Needs --config.
   guard        Write SQL that makes the audit tables append-only: the database
                refuses UPDATE and DELETE. Add it as a migration of its own.
+               Works on Postgres, MySQL, SQLite and SQL Server.
   checkpoint   Sign a checkpoint over the events written since the last one.
                Needs --config, and the checkpoints option in it.
   verify       Check every checkpoint and every event it covers, and name the
                first event that was changed, deleted or added. Needs --config.
   prune        Remove events older than retention.keep, except those on legal
-               hold. Needs --config, and the retention option in it.
+               hold and those a sink hasn't sent yet. Needs --config, and the
+               retention option in it. --dry-run shows what would go.
   export       Write events to a file as CSV or NDJSON. Needs --config.
   health       Show each sink's delivery lag, waiting events and failed tries.
                Exits with 1 when a sink is failing or behind, for cron jobs and
@@ -41,8 +43,8 @@ Commands:
 Options:
   --adapter <name>     generate: drizzle, prisma or kysely. Default: drizzle
   --provider <name>    generate, guard: pg (or postgresql), mysql or sqlite (also
-                       for Turso and Cloudflare D1), and mssql for generate
-                       --adapter kysely
+                       for Turso and Cloudflare D1), and mssql (SQL Server) for
+                       guard and generate --adapter kysely
   --table <name>       Event table name. Default: the adapter's in --config,
                        else audit_event
   --model <name>       Prisma model name. Default: from the table name (AuditEvent)
@@ -56,6 +58,7 @@ Options:
                        ./audit-export.csv (export). For migrate, writes the SQL
                        there instead of running it.
   -y, --yes            migrate, prune, erase: go ahead without asking
+  --dry-run            prune: count what would be removed, and remove nothing
   --format <name>      export: csv or ndjson. Default: csv
   --organization <id>  export: only this organization's events
   --from <date>        export: events at or after this ISO date
@@ -284,7 +287,7 @@ async function guard(values: Values, io: Io): Promise<number> {
     io.err("guard writes plain SQL: leave out --adapter and --model.\n");
     return 1;
   }
-  const provider = readProvider(values, io);
+  const provider = readProvider(values, io, true);
   if (!provider) return 1;
   let options: OpentrailOptions | undefined;
   if (values.config !== undefined) {
@@ -318,7 +321,9 @@ async function guard(values: Values, io: Io): Promise<number> {
   if (written === 1) return 1;
   if (written === null) return 0;
   io.out(
-    `Wrote ${written}.\nNext: add it as a migration of its own, for example with \`npx drizzle-kit generate --custom\` or \`npx prisma migrate dev --create-only\`, and paste the SQL in.\n`,
+    provider === "mssql"
+      ? `Wrote ${written}.\nNext: run it once, for example with \`sqlcmd -i ${written}\`, or add it to your migrations, split at the GO lines.\n`
+      : `Wrote ${written}.\nNext: add it as a migration of its own, for example with \`npx drizzle-kit generate --custom\` or \`npx prisma migrate dev --create-only\`, and paste the SQL in.\n`,
   );
   return 0;
 }
@@ -416,31 +421,54 @@ async function verify(values: Values, io: Io): Promise<number> {
 async function prune(values: Values, io: Io): Promise<number> {
   const audit = await requireInstance(values, io, "prune", "retention");
   if (!audit) return 1;
-  // Asks in a terminal; a cron job has none, so it runs as before.
-  if (!values.yes && io.confirm) {
+  const dryRun = values["dry-run"] === true;
+  // Asks in a terminal; a cron job has none, so it runs as before. A dry run removes nothing, so it never asks.
+  if (!dryRun && !values.yes && io.confirm) {
     const keep = audit.options.retention?.keep;
     if (
-      !(await io.confirm(`Delete events older than ${String(keep)}, except those on legal hold? This can't be undone.`))
+      !(await io.confirm(
+        `Delete events older than ${String(keep)}, except those on legal hold or not yet sent to a sink? This can't be undone.`,
+      ))
     )
       return 1;
   }
   try {
     let removed = 0;
-    let held = 0;
     let report: Awaited<ReturnType<Opentrail["prune"]>>;
-    // One call removes up to retention.maxEvents; keep going until it's done.
-    do {
-      report = await audit.prune();
-      removed += report.removed;
-      held = report.held;
-    } while (report.ok && !report.done && report.removed > 0);
-    const line = `Removed ${removed} ${removed === 1 ? "event" : "events"} from before ${report.cutoff.toISOString()}.`;
+    if (dryRun) {
+      report = await audit.prune({ dryRun: true });
+      removed = report.removed;
+    } else {
+      // One call removes up to retention.maxEvents; keep going until it's done.
+      do {
+        report = await audit.prune();
+        removed += report.removed;
+      } while (report.ok && !report.done && report.removed > 0);
+    }
+    const events = (n: number) => `${n} ${n === 1 ? "event" : "events"}`;
+    const before = report.cutoff.toISOString();
+    let line = dryRun
+      ? `Dry run: would remove ${events(removed)} from before ${before}. Nothing was removed.`
+      : `Removed ${events(removed)} from before ${before}.`;
+    if (dryRun && !report.done && report.ok) {
+      line += ` That is one run's limit (retention.maxEvents); more would go on the next.`;
+    }
     if (!report.ok) {
-      io.err(`${line}\nStopped: ${report.problem?.message ?? ""}\nRun \`opentrail verify\` to see what changed.\n`);
+      io.err(
+        `${line}\n${dryRun ? "A real run would stop" : "Stopped"}: ${report.problem?.message ?? ""}\nRun \`opentrail verify\` to see what changed.\n`,
+      );
       return 1;
     }
     let text = `${line}\n`;
-    if (held > 0) text += `Kept ${held} old ${held === 1 ? "event" : "events"} on legal hold.\n`;
+    const { held, undelivered } = report;
+    if (held > 0)
+      text += `${dryRun ? "Would keep" : "Kept"} ${held} old ${held === 1 ? "event" : "events"} on legal hold.\n`;
+    if (undelivered > 0) {
+      const sinks = Object.entries(report.undeliveredBySink)
+        .map(([id, n]) => `${id}: ${n}`)
+        .join(", ");
+      text += `${dryRun ? "Would keep" : "Kept"} ${undelivered} old ${undelivered === 1 ? "event" : "events"} a sink hasn't sent yet (${sinks}). They go once sent; \`opentrail health\` shows each sink's lag.\n`;
+    }
     if (report.waiting)
       text += "Some old events aren't covered by a checkpoint yet. Run `opentrail checkpoint`, then prune again.\n";
     io.out(text);
@@ -638,6 +666,7 @@ function parse(argv: string[]) {
       to: { type: "string" },
       "behind-after": { type: "string" },
       json: { type: "boolean" },
+      "dry-run": { type: "boolean" },
       reason: { type: "string" },
       "ignore-holds": { type: "boolean" },
       help: { type: "boolean", short: "h" },

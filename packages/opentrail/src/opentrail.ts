@@ -34,7 +34,7 @@ import {
 } from "./propagation";
 import { createRedactor, type RedactOptions } from "./redact";
 import { truncateIp } from "./request";
-import type { Holds, PruneReport } from "./retention";
+import type { Holds, PruneOptions, PruneReport } from "./retention";
 import { isRetentionAction, type RetentionOptions, resolveRetentionOptions } from "./retention-config";
 import { checkFieldValues, DEFAULT_DELIVERY_TABLE, opentrailSchema } from "./schema";
 import { MAX_SEARCH_LENGTH } from "./search";
@@ -306,12 +306,17 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
   verify(): Promise<VerifyReport>;
   /**
    * Removes events older than `retention.keep`, oldest first, except those a
-   * legal hold covers. Calls `retention.archive` with each batch first. With
-   * checkpoints on, it removes only events a checkpoint covers, checks them
-   * first, and signs a record so `verify()` still passes. Run it from a cron
-   * job, after `checkpoint()`. Also run by `opentrail prune`.
+   * legal hold covers and those a sink hasn't sent yet. Calls
+   * `retention.archive` with each batch first. With checkpoints on, it
+   * removes only events a checkpoint covers, checks them first, and signs a
+   * record so `verify()` still passes. Run it from a cron job, after
+   * `checkpoint()`. Also run by `opentrail prune`.
+   *
+   * ```ts
+   * const preview = await audit.prune({ dryRun: true }); // removes nothing
+   * ```
    */
-  prune(): Promise<PruneReport>;
+  prune(opts?: PruneOptions): Promise<PruneReport>;
   /** Legal holds: events a hold covers are never removed by `prune()`. */
   readonly holds: Holds;
   /**
@@ -708,11 +713,13 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     return out;
   }
 
+  const deliveryTable = options.delivery?.tableName ?? DEFAULT_DELIVERY_TABLE;
+  const deliveryWindow = parseDuration(options.delivery?.window ?? "30s", "delivery.window");
   const delivery = createDelivery({
     adapter,
     plugins,
-    tableName: options.delivery?.tableName ?? DEFAULT_DELIVERY_TABLE,
-    window: parseDuration(options.delivery?.window ?? "30s", "delivery.window"),
+    tableName: deliveryTable,
+    window: deliveryWindow,
     logger,
     ensureInit,
     toEvents: copies,
@@ -791,6 +798,15 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         log: (event) => audit.log(event as LogInput<O, ActionName<O>>),
         toEvents: copies,
         ...(checkpointConfig ? { checkpoints: () => requireCheckpoints("prune()") as Promise<CheckpointPrune> } : {}),
+        ...(retentionConfig.waitForDelivery && delivery.sinkCount > 0
+          ? {
+              delivery: {
+                tableName: deliveryTable,
+                window: deliveryWindow,
+                sinks: plugins.flatMap((p) => (p.sink ? [{ id: p.id, startFrom: p.sink.startFrom }] : [])),
+              },
+            }
+          : {}),
       }),
     );
     return retention;
@@ -894,7 +910,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     deliveryHealth: (opts) => delivery.health(opts),
     checkpoint: async (opts) => (await requireCheckpoints("checkpoint()")).checkpoint(opts),
     verify: async () => (await requireCheckpoints("verify()")).verify(),
-    prune: async () => (await requireRetention("prune()")).prune(),
+    prune: async (opts) => (await requireRetention("prune()")).prune(opts),
     holds: {
       place: async (input) => (await requireRetention("holds.place()")).holds.place(input),
       release: async (id, opts) => (await requireRetention("holds.release()")).holds.release(id, opts),

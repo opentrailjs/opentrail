@@ -149,6 +149,12 @@ describe("opentrail guard", () => {
     expect(sql).toContain("OLD.`region` <=> NEW.`region`");
     expect(sql).toContain("CREATE TRIGGER `proof_no_delete` BEFORE DELETE ON `proof`");
     expect(sql).toContain("log_bin_trust_function_creators");
+
+    const mssql = io(cwd);
+    expect(await run(["guard", "--provider", "mssql", "--config", "audit.mjs", "--force"], mssql)).toBe(0);
+    const tsql = readFileSync(join(cwd, "audit-guard.sql"), "utf8");
+    expect(tsql).toContain("CREATE OR ALTER TRIGGER [proof_append_only] ON [proof] AFTER UPDATE, DELETE AS");
+    expect(mssql.stdout.join("")).toContain("sqlcmd");
   });
 
   it("explains bad input", async () => {
@@ -283,6 +289,49 @@ export const audit = opentrail({ database, retention: { keep: "365d", maxEvents:
     const yes = io(cwd);
     expect(await run(["prune", "--config", "audit.mjs", "--yes"], { ...yes, confirm: no.confirm })).toBe(0);
     expect(yes.stdout.join("")).toMatch(/^Removed 3 events/);
+  });
+
+  it("shows what prune would remove with --dry-run, without asking or removing", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const file = join(cwd, "audit.mjs");
+    writeFileSync(file, config);
+    const { database, audit } = await import(file);
+    const { oldEvents } = await import("../core/old-events");
+    await database.insert(oldEvents(5, 400));
+    await audit.holds.place({ reason: "Case", target: { type: "invoice", id: "inv_0" } });
+    const asked: string[] = [];
+    const t = {
+      ...io(cwd),
+      confirm: async (q: string) => {
+        asked.push(q);
+        return false;
+      },
+    };
+    expect(await run(["prune", "--config", "audit.mjs", "--dry-run"], t)).toBe(0);
+    expect(asked).toEqual([]);
+    expect(t.stdout.join("")).toMatch(
+      /^Dry run: would remove 2 events from before .*\. Nothing was removed\. That is one run's limit .*\nWould keep 1 old event on legal hold\./,
+    );
+    expect(database.events).toHaveLength(6);
+  });
+
+  it("says which sinks keep old events", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const file = join(cwd, "audit.mjs");
+    writeFileSync(
+      file,
+      config.replace(
+        'retention: { keep: "365d", maxEvents: 2 }',
+        'retention: { keep: "365d" }, plugins: [{ id: "datadog", sink: { send() { throw new Error("down"); } } }], logger: { warn() {} }',
+      ),
+    );
+    const { database, audit } = await import(file);
+    const { oldEvents } = await import("../core/old-events");
+    await database.insert(oldEvents(3, 400));
+    await audit.deliver();
+    const t = io(cwd);
+    expect(await run(["prune", "--config", "audit.mjs", "--yes"], t)).toBe(0);
+    expect(t.stdout.join("")).toMatch(/Removed 0 events .*\nKept 3 old events a sink hasn't sent yet \(datadog: 3\)\./);
   });
 
   it("writes the guard with retention from --config", async () => {

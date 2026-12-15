@@ -45,6 +45,10 @@ function sinkPlugin() {
 
 /** Every table these tests make, so each run starts clean. */
 const TABLES = [
+  // SQL Server's guard adds these, with foreign keys to the tables after them: they go first.
+  "k_event_no_truncate",
+  "k_checkpoint_no_truncate",
+  "k_retention_no_truncate",
   "audit_event",
   "team_audit",
   "k_event",
@@ -80,6 +84,15 @@ for (const target of kyselyDatabases) {
     const audit = opentrail({ ...options, database: kyselyAdapter(db, { tableName }) });
     await (await audit.options.database.schema?.migrate?.())?.run();
     return audit;
+  };
+  /** Runs the guard's SQL one statement, or on SQL Server one batch, at a time. */
+  const runGuard = async (guard: string) => {
+    const { exec } = await connect();
+    const parts = target.provider === "mssql" ? guard.split(/^GO$/m) : guard.split("--> statement-breakpoint");
+    for (const part of parts) {
+      // A batch of nothing but comments is left out.
+      if (part.replace(/--.*$/gm, "").trim()) await exec(part);
+    }
   };
   const q = (name: string) =>
     target.provider === "mysql" ? `\`${name}\`` : target.provider === "mssql" ? `[${name}]` : `"${name}"`;
@@ -201,29 +214,119 @@ for (const target of kyselyDatabases) {
       expect(csv.trim().split("\r\n").length).toBeGreaterThan(3);
     });
 
-    it.skipIf(target.provider === "mssql")("works under the append-only guard", async () => {
+    it("works under the append-only guard", async () => {
       const options = {
         plugins: [region],
         checkpoints: { secret: SECRET, tableName: "k_checkpoint", delay: 0, maxEvents: 3 },
       };
       const audit = await fresh(options, "k_event");
-      const guard = appendOnlyGuard({
-        provider: target.provider as "pg" | "mysql" | "sqlite",
-        tableName: "k_event",
-        schema: { fields: region.schema ?? {}, tables: {} },
-        checkpointTable: "k_checkpoint",
-      });
-      const { exec, db } = await connect();
-      for (const statement of guard.split("--> statement-breakpoint")) await exec(statement);
+      await runGuard(
+        appendOnlyGuard({
+          provider: target.provider,
+          tableName: "k_event",
+          schema: { fields: region.schema ?? {}, tables: {} },
+          checkpointTable: "k_checkpoint",
+        }),
+      );
+      const { db, exec } = await connect();
       const first = await audit.log({ action: "invoice.paid", idempotencyKey: "pay-1" });
       expect((await audit.log({ action: "invoice.paid", idempotencyKey: "pay-1" }))?.id).toBe(first?.id);
       await sleep(5);
       await audit.checkpoint();
-      await expect(db.updateTable("k_event").set({ action: "invoice.deleted" }).execute()).rejects.toThrow();
-      await expect(db.deleteFrom("k_event").execute()).rejects.toThrow();
+      await expect(db.updateTable("k_event").set({ action: "invoice.deleted" }).execute()).rejects.toThrow(
+        /append-only/,
+      );
+      await expect(db.deleteFrom("k_event").execute()).rejects.toThrow(/append-only/);
+      await expect(db.deleteFrom("k_checkpoint").execute()).rejects.toThrow(/append-only/);
+      if (target.provider === "pg" || target.provider === "mssql") {
+        // Postgres has a TRUNCATE trigger; SQL Server refuses to truncate a table a foreign key points at.
+        const truncate = target.provider === "pg" ? /append-only/ : /FOREIGN KEY/;
+        await expect(exec(`TRUNCATE TABLE ${q("k_event")}`)).rejects.toThrow(truncate);
+        await expect(exec(`TRUNCATE TABLE ${q("k_checkpoint")}`)).rejects.toThrow(truncate);
+      }
+      if (target.provider === "mssql") {
+        await expect(exec(`INSERT INTO [k_event_no_truncate] ([id]) VALUES (N'${first?.id}')`)).rejects.toThrow(
+          /stays empty/,
+        );
+      }
+      // An update or delete that matches no row changes nothing, so it passes.
+      await db.deleteFrom("k_event").where("id", "=", "nothing").execute();
       expect(await audit.verify()).toMatchObject({ ok: true });
+      expect((await audit.query({})).events).toHaveLength(1);
+      // Running the guard again replaces it.
+      await runGuard(
+        appendOnlyGuard({ provider: target.provider, tableName: "k_event", checkpointTable: "k_checkpoint" }),
+      );
+      await expect(db.deleteFrom("k_event").execute()).rejects.toThrow(/append-only/);
       // The guard's triggers block DROP TABLE on nothing, but remove them so the next run starts clean.
-      await (await connect()).drop(["k_event", "k_checkpoint"]);
+      await (await connect()).drop(TABLES.filter((t) => t.startsWith("k_")));
+    });
+
+    it("keeps old events a sink hasn't sent, and removes them once it has", async () => {
+      const sink = sinkPlugin();
+      const audit = await fresh(
+        {
+          plugins: [sink.plugin],
+          delivery: { tableName: "k_delivery" },
+          retention: { keep: "365d", holdTableName: "k_hold" },
+          logger: { warn: () => {} },
+        },
+        "k_event",
+      );
+      await audit.options.database.insert(oldEvents(6, 400));
+      sink.state.fail = true;
+      await audit.deliver();
+      expect(await audit.prune()).toMatchObject({
+        removed: 0,
+        undelivered: 6,
+        undeliveredBySink: { "webhook-test": 6 },
+      });
+      sink.state.fail = false;
+      await audit.deliver({ maxBatches: 1 });
+      expect(await audit.prune({ dryRun: true })).toMatchObject({ dryRun: true, removed: 4, undelivered: 2 });
+      expect(await audit.prune()).toMatchObject({ removed: 4, undelivered: 2 });
+      await audit.deliver();
+      expect(await audit.prune()).toMatchObject({ removed: 2, undelivered: 0 });
+    });
+
+    it("lets prune remove old events under the guard with a keep, and nothing newer", async () => {
+      const audit = await fresh(
+        {
+          retention: { keep: "365d", tableName: "k_retention", holdTableName: "k_hold" },
+          checkpoints: { secret: SECRET, tableName: "k_checkpoint", delay: 0, maxEvents: 3 },
+        },
+        "k_event",
+      );
+      await runGuard(
+        appendOnlyGuard({
+          provider: target.provider,
+          tableName: "k_event",
+          checkpointTable: "k_checkpoint",
+          retentionTable: "k_retention",
+          keep: "365d",
+        }),
+      );
+      const old = oldEvents(6, 400);
+      await audit.options.database.insert(old);
+      const recent = oldEvents(1, 10);
+      await audit.options.database.insert(recent);
+      await audit.log({ action: "invoice.created" });
+      await sleep(5);
+      await audit.checkpoint();
+      expect(await audit.prune({ dryRun: true })).toMatchObject({ ok: true, dryRun: true, removed: 6 });
+      expect(await audit.prune()).toMatchObject({ ok: true, removed: 6, held: 0 });
+      expect(await audit.verify()).toMatchObject({ ok: true, removed: 6 });
+      const { db } = await connect();
+      // Events newer than keep, and retention records, stay blocked.
+      await expect(
+        db
+          .deleteFrom("k_event")
+          .where("id", "=", recent[0]?.id as string)
+          .execute(),
+      ).rejects.toThrow(/append-only/);
+      await expect(db.deleteFrom("k_retention").execute()).rejects.toThrow(/append-only/);
+      expect((await audit.query({})).events.length).toBeGreaterThanOrEqual(2);
+      await (await connect()).drop(TABLES.filter((t) => t.startsWith("k_")));
     });
   });
 }
