@@ -109,7 +109,7 @@ These are the audit-log questions that come up most in security questionnaires, 
 - **8.17 Clock synchronization**: `occurredAt` comes from the clock of the server that writes the event, not from the database. Keep your servers in sync with NTP, or events from different servers may appear in the wrong order. Delivery and checkpoints also allow only a set clock difference: see the [delivery window](/docs/delivery#at-least-once) and `checkpoints.delay`.
 - Decide what to log, record it in your Statement of Applicability and your logging policy, and review the logs.
 - Protect the database, its backups and the secrets. Opentrail can't stop the database owner from dropping the guard, so keep checkpoints on and limit who owns the tables.
-- Log access to the logs themselves. Opentrail doesn't add an event when someone reads the feed or downloads an export. Add one in `authorize` or around `audit.export()` if your policy asks for it.
+- Log access to the logs themselves. Each download from `/export` logs an `audit_log.exported` event with who took it and what it held: return a `viewer` from `authorize` to name the person (see [downloads](/docs/retention#let-people-download-their-own-events)). Reading the feed adds no event; add one in `authorize`, and around `audit.export()` and `opentrail export`, if your policy asks for it.
 
 ## HIPAA
 

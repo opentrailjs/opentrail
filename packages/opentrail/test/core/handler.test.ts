@@ -542,7 +542,8 @@ describe("explorer filters", () => {
     // Newest first, in three parts: the last one has no cursor, because nothing was left out.
     expect(counts).toEqual(["2", "2", "1"]);
     expect(ids).toEqual(["4", "3", "2", "1", "0"]);
-    const all = await audit.handler(get("/api/audit/export?format=ndjson"));
+    // Each part logged an audit_log.exported event, so ask for the reports alone.
+    const all = await audit.handler(get("/api/audit/export?format=ndjson&action=report.generated"));
     expect(all.headers.get("opentrail-export-count")).toBe("5");
     expect(all.headers.get("opentrail-next-cursor")).toBeNull();
   });
@@ -568,6 +569,90 @@ describe("explorer filters", () => {
     const bytes = new Uint8Array(await (await audit.handler(get("/api/audit/export"))).arrayBuffer());
     expect([...bytes.slice(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
     expect(new TextDecoder().decode(bytes)).toContain("አበበ");
+  });
+});
+
+describe("export record", () => {
+  const abebe = { type: "user" as const, id: "u_abebe", name: "Abebe" };
+
+  it("logs each export through the handler: who, what and how many", async () => {
+    const { audit } = setup({ authorize: () => ({ organizationId: "org_a", viewer: abebe }) });
+    await seed(audit);
+    const res = await audit.handler(
+      get("/api/audit/export?format=csv&action=invoice.updated", { headers: { "user-agent": "Firefox" } }),
+    );
+    expect(res.status).toBe(200);
+    const records = (await audit.query({ action: "audit_log.exported" })).events;
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      actor: abebe,
+      organizationId: "org_a",
+      context: { userAgent: "Firefox" },
+      metadata: {
+        format: "csv",
+        count: 1,
+        cut: false,
+        filters: { action: ["invoice.updated"], organizationId: "org_a" },
+      },
+    });
+  });
+
+  it("notes a file that was cut, and logs with the request's actor when authorize names no viewer", async () => {
+    const { audit } = setup({ authorize: () => ({ all: true }), strictActions: true });
+    for (let i = 0; i < 3; i++) await audit.log({ action: "invoice.paid", target: { type: "invoice", id: `${i}` } });
+    const res = await audit.withContext({ actor: abebe }, () =>
+      audit.handler(get("/api/audit/export?format=ndjson&limit=2")),
+    );
+    expect(res.status).toBe(200);
+    const [record] = (await audit.query({ action: "audit_log.exported" })).events;
+    expect(record).toMatchObject({ actor: abebe, metadata: { format: "ndjson", count: 2, cut: true, filters: {} } });
+    expect(record?.organizationId).toBeUndefined();
+  });
+
+  it("logs nothing when authorize refuses or the export fails", async () => {
+    const database = memoryAdapter();
+    let allow = false;
+    const audit = opentrail({
+      database,
+      authorize: () => (allow ? { all: true, viewer: abebe } : false),
+      logger: { warn: vi.fn() },
+    });
+    await audit.log({ action: "invoice.paid" });
+    expect((await audit.handler(get("/api/audit/export"))).status).toBe(403);
+    allow = true;
+    const query = database.query.bind(database);
+    database.query = async () => {
+      throw new Error("connection lost");
+    };
+    expect((await audit.handler(get("/api/audit/export"))).status).toBe(500);
+    database.query = query;
+    expect((await audit.query({ action: "audit_log.exported" })).events).toEqual([]);
+  });
+
+  it("follows onError when the record can't be written: warns and serves, or with throw answers 500", async () => {
+    for (const onError of ["warn", "throw"] as const) {
+      const database = memoryAdapter();
+      const logger = { warn: vi.fn() };
+      const audit = opentrail({ database, onError, logger, authorize: () => ({ all: true, viewer: abebe }) });
+      await audit.log({ action: "invoice.paid" });
+      database.insert = async () => {
+        throw new Error("disk full");
+      };
+      const res = await audit.handler(get("/api/audit/export"));
+      expect(res.status).toBe(onError === "warn" ? 200 : 500);
+      expect(logger.warn).toHaveBeenCalled();
+    }
+  });
+
+  it("refuses a viewer that isn't an actor", async () => {
+    const { audit, logger } = setup({ authorize: () => ({ all: true, viewer: { id: "" } as never }) });
+    expect((await audit.handler(get("/api/audit/export"))).status).toBe(500);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "[opentrail] audit.handler failed.",
+      expect.objectContaining({
+        message: expect.stringContaining("viewer"),
+      }),
+    );
   });
 });
 

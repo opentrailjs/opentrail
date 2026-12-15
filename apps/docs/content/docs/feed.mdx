@@ -52,9 +52,12 @@ opentrail({
 | anything else, such as a session object     | 403                                                                       |
 | an object with other keys                   | 500, and a warning is logged, so a typo never widens a read               |
 | `{ all: true }` with an id                  | 500, and a warning is logged                                              |
+| any of these with `viewer`                  | The same. `viewer` names who is reading; see below                        |
 | throws                                      | 500, with no details in the response                                      |
 
 `authorize` runs before anything else, so a refused caller gets 403 even when its query is bad, and only an allowed caller learns why a query is bad. Numeric ids are read as text.
+
+`viewer` is never a limit. It is the person reading, as an actor: `{ id, type?, name?, onBehalfOf? }`, with `type` `"user"` when left out. Each download from `/export` logs an `audit_log.exported` event with the viewer as its actor. See [downloads](/docs/retention#let-people-download-their-own-events).
 
 Asking for one event by id outside those limits returns 404, the same as an id that doesn't exist. The limits also apply to every route that [plugins](/docs/plugins) add.
 
@@ -65,7 +68,9 @@ To show each person their own history, return their id:
 ```ts
 authorize: async (request) => {
   const session = await auth.api.getSession({ headers: request.headers });
-  return session ? { actorId: session.user.id, actorType: "user" } : false;
+  if (!session) return false;
+  const viewer = { id: session.user.id, name: session.user.name };
+  return { actorId: session.user.id, actorType: "user", viewer };
 },
 ```
 

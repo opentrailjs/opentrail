@@ -60,6 +60,7 @@ audit.log({ action: "invoice.sent", target: { type: "customer", id } }); // type
 - `target` fixes the target type for that action.
 - `message` is the sentence the feed shows. It can use `{actor}`, `{target}`, `{targetType}` and `{metadata.key}`.
 - Undeclared actions are still accepted unless you set `strictActions: true`.
+- Opentrail logs some events itself, and `strictActions` always accepts them: `audit_log.exported` for each [download](/docs/retention#let-people-download-their-own-events), `audit_log.pruned`, `legal_hold.placed` and `legal_hold.released` from [retention](/docs/retention), and `personal_data.erased` from [erasure](/docs/personal-data).
 
 ## Logging
 

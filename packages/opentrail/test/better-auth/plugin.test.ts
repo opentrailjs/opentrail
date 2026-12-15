@@ -560,4 +560,36 @@ describe("ownActivity", () => {
     const body = (await res.json()) as { events: { organizationId?: string }[] };
     expect(body.events.every((e) => e.organizationId === org?.id)).toBe(true);
   });
+
+  it("names the signed-in user as the one who downloaded", async () => {
+    const t = await setup();
+    await t.signUp("abebe@example.com", "Abebe");
+    const abebe = await t.signIn("abebe@example.com");
+    const feed = opentrail({
+      database: t.db,
+      actions: defineActions({ ...authActions }),
+      authorize: ownActivity(t.auth),
+    });
+    const res = await feed.handler(new Request("https://app.example/api/audit/export", { headers: abebe.headers }));
+    expect(res.status).toBe(200);
+    const [record] = (await feed.query({ action: "audit_log.exported" })).events;
+    expect(record?.actor).toEqual({ type: "user", id: abebe.user.id, name: "Abebe" });
+  });
+
+  it("names the admin, on the user's behalf, when an admin impersonates the user", async () => {
+    const auth = {
+      api: {
+        getSession: async () => ({
+          user: { id: "u_abebe", name: "Abebe" },
+          session: { impersonatedBy: "u_admin", activeOrganizationId: null },
+        }),
+      },
+    };
+    const feed = opentrail({ database: memoryAdapter(), authorize: ownActivity(auth) });
+    await feed.log({ action: "invoice.paid", actor: { type: "user", id: "u_abebe" } });
+    const res = await feed.handler(new Request("https://app.example/api/audit/export?format=ndjson"));
+    expect(res.headers.get("opentrail-export-count")).toBe("1");
+    const [record] = (await feed.query({ action: "audit_log.exported" })).events;
+    expect(record?.actor).toEqual({ type: "user", id: "u_admin", onBehalfOf: "u_abebe" });
+  });
 });

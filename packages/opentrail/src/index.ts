@@ -46,6 +46,7 @@ export type {
 export { generateId, idTimestamp, isEventId, minIdAt } from "./id";
 export {
   type ActionName,
+  EXPORT_ACTION,
   type ExportOptions,
   type LogInput,
   type Opentrail,

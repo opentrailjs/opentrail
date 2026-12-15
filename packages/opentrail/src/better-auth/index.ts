@@ -692,7 +692,8 @@ export function betterAuthContext(auth: SessionReader) {
  * An `authorize` for apps where each person only sees their own activity:
  * every feed read is limited to events the signed-in user did, and a
  * signed-out request gets 403. Pass `{ organization: true }` to also keep the
- * reads inside the user's active organization.
+ * reads inside the user's active organization. The signed-in user is the
+ * `viewer`: the actor of the `audit_log.exported` event each download logs.
  *
  * ```ts
  * export const audit = opentrail({ database, actions, authorize: ownActivity(auth) });
@@ -702,9 +703,16 @@ export function ownActivity(auth: SessionReader, options: { organization?: boole
   return async (request) => {
     const session = (await auth.api.getSession({ headers: request.headers }).catch(() => null)) as SessionLike | null;
     if (!session?.user?.id) return false;
+    // An admin impersonating the user reads the user's events, and is the one who did.
+    const viewer = sessionActor({ ...session, session: session.session ?? {} } as SessionLike);
     if (options.organization) {
-      return { actorId: session.user.id, actorType: "user", organizationId: session.session?.activeOrganizationId };
+      return {
+        actorId: session.user.id,
+        actorType: "user",
+        organizationId: session.session?.activeOrganizationId,
+        viewer,
+      };
     }
-    return { actorId: session.user.id, actorType: "user" };
+    return { actorId: session.user.id, actorType: "user", viewer };
   };
 }

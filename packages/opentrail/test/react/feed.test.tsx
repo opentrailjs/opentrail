@@ -325,8 +325,16 @@ describe("createOpentrailClient", () => {
     expect(csv.count).toBe(1);
     expect(csv.nextCursor).toBeUndefined();
     expect((await csv.file.text()).trim().split("\r\n")).toHaveLength(2);
+    // Everything in org_a: the event, and the audit_log.exported event the first download logged.
     const nd = await client.download({}, { format: "ndjson" });
-    expect(JSON.parse((await nd.file.text()).trim()).organizationId).toBe("org_a");
+    const lines = (await nd.file.text())
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(lines.map((e) => [e.action, e.organizationId])).toEqual([
+      ["audit_log.exported", "org_a"],
+      ["invoice.created", "org_a"],
+    ]);
     const { client: refused } = setup(() => false);
     await expect(refused.download()).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
   });

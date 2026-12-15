@@ -100,4 +100,4 @@ export const audit = opentrail({
 });
 ```
 
-Without a session it answers 403.
+Without a session it answers 403. The signed-in user is the `viewer`, so each download is logged with them as the actor. An admin impersonating the user is logged as the admin, on the user's behalf.

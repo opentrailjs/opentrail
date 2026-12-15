@@ -2,7 +2,7 @@ import type { ActionMap } from "./actions";
 import { OpentrailError } from "./errors";
 import type { ExportFile } from "./export";
 import type { Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
-import type { ActorType, AuditEvent, Outcome } from "./types";
+import type { Actor, ActorType, AuditEvent, Outcome } from "./types";
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -61,6 +61,12 @@ export type AuthorizeResult =
       actorType?: ActorType | undefined;
       /** `true` reads every organization. Never together with an id. */
       all?: boolean | undefined;
+      /**
+       * Who is reading. Not a limit: it names the actor of the
+       * `audit_log.exported` event a download through `/export` logs.
+       * Without it, that event has the request's context actor.
+       */
+      viewer?: { type?: ActorType; id: string | number; name?: string; onBehalfOf?: string | number } | undefined;
     }
   | null
   | undefined;
@@ -77,6 +83,8 @@ export interface AccessScope {
   organizationId?: string;
   /** Set when `authorize` limited reads to one actor's own events. */
   actor?: { id: string; type?: ActorType };
+  /** Who is reading, when `authorize` said. */
+  viewer?: Actor;
 }
 
 /** A query a plugin endpoint runs. The scope from `authorize` is applied for it. */
@@ -139,6 +147,8 @@ interface HandlerDeps {
   logger: Logger;
   query(q: ScopedQuery): Promise<{ events: AuditEvent[]; nextCursor?: string }>;
   get(id: string): Promise<AuditEvent | null>;
+  /** Logs `audit_log.exported` for an export the handler served. */
+  recordExport?(request: Request, scope: AccessScope, details: ExportDetails): Promise<void>;
   /** Reads the events for `GET {basePath}/export` into one file. */
   export?(q: ScopedQuery & { format: "csv" | "ndjson"; max: number }): Promise<ExportFile>;
 }
@@ -248,7 +258,39 @@ function matchPath(pattern: string, path: string): Record<string, string> | unde
   return params;
 }
 
-const SCOPE_KEYS = ["organizationId", "actorId", "actorType", "all"];
+const SCOPE_KEYS = ["organizationId", "actorId", "actorType", "all", "viewer"];
+
+/** What an export record says about the export. */
+export interface ExportDetails {
+  format: "csv" | "ndjson";
+  count: number;
+  /** More events matched than the file holds. */
+  cut: boolean;
+  /** The filters the file was read with, the scope included. */
+  filters: ScopedQuery;
+}
+
+/** The `viewer` from `authorize`, checked: an actor with an id. */
+function toViewer(value: unknown): Actor | undefined {
+  if (value === undefined || value === null) return undefined;
+  const bad = (why: string) => new OpentrailError("CONFIG", `authorize returned a viewer ${why}.`);
+  if (typeof value !== "object") throw bad("that is not an object");
+  const v = value as { type?: unknown; id?: unknown; name?: unknown; onBehalfOf?: unknown };
+  const text = (x: unknown) => (typeof x === "number" || typeof x === "bigint" ? String(x) : x);
+  const id = text(v.id);
+  if (typeof id !== "string" || id === "") throw bad("without an id");
+  const type = v.type ?? "user";
+  if (!ACTOR_TYPES.includes(type as ActorType)) throw bad(`whose type is not one of ${ACTOR_TYPES.join(", ")}`);
+  if (v.name !== undefined && typeof v.name !== "string") throw bad("whose name is not a string");
+  const onBehalfOf = text(v.onBehalfOf);
+  if (onBehalfOf !== undefined && (typeof onBehalfOf !== "string" || onBehalfOf === "")) {
+    throw bad("whose onBehalfOf is not an id");
+  }
+  const viewer: Actor = { type: type as ActorType, id };
+  if (typeof v.name === "string") viewer.name = v.name;
+  if (onBehalfOf !== undefined) viewer.onBehalfOf = onBehalfOf;
+  return viewer;
+}
 
 /** An id from `authorize`: a string, or a number or bigint as text. Empty or missing is `undefined`. */
 function scopeId(value: unknown, name: string): string | undefined {
@@ -281,6 +323,7 @@ function toScope(result: AuthorizeResult): AccessScope | undefined {
       `authorize returned unknown keys: ${unknown.join(", ")}. Return an object with only ${SCOPE_KEYS.join(", ")}.`,
     );
   }
+  const viewer = toViewer((result as { viewer?: unknown }).viewer);
   const all = (result as { all?: unknown }).all;
   if (all !== undefined && typeof all !== "boolean") {
     throw new OpentrailError("CONFIG", "authorize returned an all that is not true or false.");
@@ -295,9 +338,9 @@ function toScope(result: AuthorizeResult): AccessScope | undefined {
         `authorize returned all: true with ${limits.join(", ")}. Return { all: true } alone to read every organization, or the ids alone to limit the read.`,
       );
     }
-    return {};
+    return viewer ? { viewer } : {};
   }
-  const scope: AccessScope = {};
+  const scope: AccessScope = viewer ? { viewer } : {};
   // `{ organizationId: session.activeOrganizationId }` with no active
   // organization must not turn into "every organization": a key that is
   // present but empty refuses the request. The same goes for `actorId`.
@@ -471,6 +514,13 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
       };
       // More events matched than one file holds: the next part starts from this cursor.
       if (file.nextCursor) headers["opentrail-next-cursor"] = file.nextCursor;
+      // Who downloaded what is itself worth an event. A write that fails follows onError, like any other.
+      await deps.recordExport?.(request, scope, {
+        format,
+        count: file.count,
+        cut: Boolean(file.nextCursor),
+        filters: q,
+      });
       return new Response(file.body, { headers });
     }
 

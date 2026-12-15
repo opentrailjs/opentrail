@@ -44,7 +44,7 @@ import {
   readContextHeader,
 } from "./propagation";
 import { createRedactor, type RedactOptions } from "./redact";
-import { truncateIp } from "./request";
+import { requestContext, truncateIp } from "./request";
 import type { Holds, PruneOptions, PruneReport } from "./retention";
 import { isRetentionAction, type RetentionOptions, resolveRetentionOptions } from "./retention-config";
 import { checkFieldValues, DEFAULT_DEAD_LETTER_TABLE, DEFAULT_DELIVERY_TABLE, opentrailSchema } from "./schema";
@@ -402,6 +402,8 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
 const SYSTEM_ACTOR: Actor = { type: "system", id: "system" };
 const ACTOR_TYPES: readonly ActorType[] = ["user", "system", "api_key", "agent"];
 const MAX_LIMIT = 100;
+/** The event `audit.handler` logs for each download from `/export`. */
+export const EXPORT_ACTION = "audit_log.exported";
 /** Ids, actions, trace ids and idempotency keys are stored in columns of this many characters. */
 const MAX_KEY_LENGTH = 255;
 const DEFAULT_LIMIT = 50;
@@ -423,7 +425,8 @@ function validate(event: AuditEvent, options: OpentrailOptions): void {
     options.strictActions &&
     !Object.hasOwn(options.actions ?? {}, event.action) &&
     !isRetentionAction(event.action) &&
-    event.action !== ERASE_ACTION
+    event.action !== ERASE_ACTION &&
+    event.action !== EXPORT_ACTION
   ) {
     fail(`Action "${event.action}" is not declared, and strictActions is on.`);
   }
@@ -894,6 +897,16 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         logger,
         query: async (q) => audit.query(q as QueryInput<ActionName<O>>),
         get: async (id) => audit.get(id),
+        recordExport: async (request, scope, { format, count, cut, filters }) => {
+          await audit.log({
+            action: EXPORT_ACTION,
+            ...(scope.viewer ? { actor: scope.viewer } : {}),
+            ...(scope.organizationId !== undefined ? { organizationId: scope.organizationId } : {}),
+            context: requestContext(request),
+            // Dates as ISO text, and nothing undefined: metadata is plain JSON.
+            metadata: { format, count, cut, filters: JSON.parse(JSON.stringify(filters)) },
+          } as unknown as LogInput<O, ActionName<O>>);
+        },
         export: async ({ format, max, ...q }) => {
           const filters = q as QueryInput<string>;
           normalizeQuery({ ...filters, limit: MAX_LIMIT });
