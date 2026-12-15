@@ -4,6 +4,7 @@
  * the CLI can use it without loading the app's database driver.
  */
 
+import { identifier } from "../identifier";
 import { camelName, columnName } from "../schema";
 import type { FieldDef, OpentrailSchema } from "../types";
 
@@ -45,7 +46,7 @@ function fieldSource(provider: GenerateProvider, name: string, def: FieldDef, pr
 function indexSources(table: string, fields: Record<string, FieldDef>): string[] {
   return Object.entries(fields)
     .filter(([, def]) => def.index)
-    .map(([name]) => `index("${table}_${columnName(name)}_idx").on(t.${name})`);
+    .map(([name]) => `index("${identifier(`${table}_${columnName(name)}_idx`)}").on(t.${name})`);
 }
 
 const TABLE_FN: Record<GenerateProvider, string> = { pg: "pgTable", mysql: "mysqlTable", sqlite: "sqliteTable" };
@@ -153,12 +154,12 @@ export const ${v} = pgTable(
     schemaVersion: integer("schema_version").notNull().default(1),${extraColumns("pg", x)}
   },
   (t) => [
-    index("${t}_organization_idx").on(t.organizationId, t.occurredAt.desc()),
-    index("${t}_target_idx").on(t.targetType, t.targetId, t.occurredAt.desc()),
-    index("${t}_actor_idx").on(t.actorId, t.occurredAt.desc()),
-    index("${t}_action_idx").on(t.action, t.occurredAt.desc()),
-    index("${t}_trace_idx").on(t.traceId, t.occurredAt.desc()),
-    uniqueIndex("${t}_idempotency_key_idx").on(t.idempotencyKey),${extraIndexes(t, x)}
+    index("${identifier(`${t}_organization_idx`)}").on(t.organizationId, t.occurredAt.desc()),
+    index("${identifier(`${t}_target_idx`)}").on(t.targetType, t.targetId, t.occurredAt.desc()),
+    index("${identifier(`${t}_actor_idx`)}").on(t.actorId, t.occurredAt.desc()),
+    index("${identifier(`${t}_action_idx`)}").on(t.action, t.occurredAt.desc()),
+    index("${identifier(`${t}_trace_idx`)}").on(t.traceId, t.occurredAt.desc()),
+    uniqueIndex("${identifier(`${t}_idempotency_key_idx`)}").on(t.idempotencyKey),${extraIndexes(t, x)}
   ],
 );
 ${pluginTables("pg", x)}`;
@@ -192,12 +193,12 @@ export const ${v} = mysqlTable(
     schemaVersion: int("schema_version").notNull().default(1),${extraColumns("mysql", x)}
   },
   (t) => [
-    index("${t}_organization_idx").on(t.organizationId, t.occurredAt),
-    index("${t}_target_idx").on(t.targetType, t.targetId, t.occurredAt),
-    index("${t}_actor_idx").on(t.actorId, t.occurredAt),
-    index("${t}_action_idx").on(t.action, t.occurredAt),
-    index("${t}_trace_idx").on(t.traceId, t.occurredAt),
-    uniqueIndex("${t}_idempotency_key_idx").on(t.idempotencyKey),${extraIndexes(t, x)}
+    index("${identifier(`${t}_organization_idx`)}").on(t.organizationId, t.occurredAt),
+    index("${identifier(`${t}_target_idx`)}").on(t.targetType, t.targetId, t.occurredAt),
+    index("${identifier(`${t}_actor_idx`)}").on(t.actorId, t.occurredAt),
+    index("${identifier(`${t}_action_idx`)}").on(t.action, t.occurredAt),
+    index("${identifier(`${t}_trace_idx`)}").on(t.traceId, t.occurredAt),
+    uniqueIndex("${identifier(`${t}_idempotency_key_idx`)}").on(t.idempotencyKey),${extraIndexes(t, x)}
   ],
 );
 ${pluginTables("mysql", x)}`;
@@ -230,12 +231,12 @@ export const ${v} = sqliteTable(
     schemaVersion: integer("schema_version").notNull().default(1),${extraColumns("sqlite", x)}
   },
   (t) => [
-    index("${t}_organization_idx").on(t.organizationId, t.occurredAt),
-    index("${t}_target_idx").on(t.targetType, t.targetId, t.occurredAt),
-    index("${t}_actor_idx").on(t.actorId, t.occurredAt),
-    index("${t}_action_idx").on(t.action, t.occurredAt),
-    index("${t}_trace_idx").on(t.traceId, t.occurredAt),
-    uniqueIndex("${t}_idempotency_key_idx").on(t.idempotencyKey),${extraIndexes(t, x)}
+    index("${identifier(`${t}_organization_idx`)}").on(t.organizationId, t.occurredAt),
+    index("${identifier(`${t}_target_idx`)}").on(t.targetType, t.targetId, t.occurredAt),
+    index("${identifier(`${t}_actor_idx`)}").on(t.actorId, t.occurredAt),
+    index("${identifier(`${t}_action_idx`)}").on(t.action, t.occurredAt),
+    index("${identifier(`${t}_trace_idx`)}").on(t.traceId, t.occurredAt),
+    uniqueIndex("${identifier(`${t}_idempotency_key_idx`)}").on(t.idempotencyKey),${extraIndexes(t, x)}
   ],
 );
 ${pluginTables("sqlite", x)}`;

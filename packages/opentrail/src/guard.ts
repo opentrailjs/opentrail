@@ -7,6 +7,7 @@
 
 import { checkpointTable } from "./checkpoint-config";
 import { parseDuration } from "./duration";
+import { identifier } from "./identifier";
 import type { Duration } from "./plugin";
 import { retentionTable } from "./retention-config";
 import { columnName } from "./schema";
@@ -114,11 +115,11 @@ $$;`,
     // The event table is first; with a keep, its function lets old events go.
     const fn = i === 0 && keep !== undefined ? `opentrail_append_only_keep('${keep}')` : "opentrail_append_only()";
     parts.push(
-      `DROP TRIGGER IF EXISTS "${t}_append_only" ON "${t}";`,
-      `CREATE TRIGGER "${t}_append_only" BEFORE UPDATE OR DELETE ON "${t}"
+      `DROP TRIGGER IF EXISTS "${identifier(`${t}_append_only`)}" ON "${t}";`,
+      `CREATE TRIGGER "${identifier(`${t}_append_only`)}" BEFORE UPDATE OR DELETE ON "${t}"
 FOR EACH ROW EXECUTE FUNCTION ${fn};`,
-      `DROP TRIGGER IF EXISTS "${t}_no_truncate" ON "${t}";`,
-      `CREATE TRIGGER "${t}_no_truncate" BEFORE TRUNCATE ON "${t}"
+      `DROP TRIGGER IF EXISTS "${identifier(`${t}_no_truncate`)}" ON "${t}";`,
+      `CREATE TRIGGER "${identifier(`${t}_no_truncate`)}" BEFORE TRUNCATE ON "${t}"
 FOR EACH STATEMENT EXECUTE FUNCTION opentrail_append_only();`,
     );
   }
@@ -139,23 +140,23 @@ function mysql(tables: { name: string; columns: string[] }[], keep: number | und
     // an update that leaves every column as it was is let through.
     const same = columns.map((c) => `OLD.\`${c}\` <=> NEW.\`${c}\``).join("\n      AND ");
     parts.push(
-      `DROP TRIGGER IF EXISTS \`${t}_no_update\`;`,
-      `CREATE TRIGGER \`${t}_no_update\` BEFORE UPDATE ON \`${t}\` FOR EACH ROW
+      `DROP TRIGGER IF EXISTS \`${identifier(`${t}_no_update`)}\`;`,
+      `CREATE TRIGGER \`${identifier(`${t}_no_update`)}\` BEFORE UPDATE ON \`${t}\` FOR EACH ROW
 BEGIN
   IF NOT (${same}) THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${mysqlMessage("UPDATE", t)}';
   END IF;
 END;`,
-      `DROP TRIGGER IF EXISTS \`${t}_no_delete\`;`,
+      `DROP TRIGGER IF EXISTS \`${identifier(`${t}_no_delete`)}\`;`,
       i === 0 && keep !== undefined
         ? // occurred_at is stored in UTC. Microseconds keep millisecond keeps exact.
-          `CREATE TRIGGER \`${t}_no_delete\` BEFORE DELETE ON \`${t}\` FOR EACH ROW
+          `CREATE TRIGGER \`${identifier(`${t}_no_delete`)}\` BEFORE DELETE ON \`${t}\` FOR EACH ROW
 BEGIN
   IF NOT (OLD.\`occurred_at\` < UTC_TIMESTAMP(3) - INTERVAL ${keep * 1000} MICROSECOND) THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${mysqlMessage("DELETE", t, true)}';
   END IF;
 END;`
-        : `CREATE TRIGGER \`${t}_no_delete\` BEFORE DELETE ON \`${t}\` FOR EACH ROW
+        : `CREATE TRIGGER \`${identifier(`${t}_no_delete`)}\` BEFORE DELETE ON \`${t}\` FOR EACH ROW
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${mysqlMessage("DELETE", t)}';`,
     );
   }
@@ -171,16 +172,16 @@ function sqlite(tables: string[], keep: number | undefined): string {
     const ms = `(CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) - ${keep})`;
     const deleteTrigger =
       i === 0 && keep !== undefined
-        ? `CREATE TRIGGER "${t}_no_delete" BEFORE DELETE ON "${t}"
+        ? `CREATE TRIGGER "${identifier(`${t}_no_delete`)}" BEFORE DELETE ON "${t}"
 WHEN NOT (OLD.id < printf('%08x-%04x', ${ms} / 65536, ${ms} % 65536))
 BEGIN SELECT RAISE(ABORT, '${message("DELETE", t, true)}'); END;`
-        : `CREATE TRIGGER "${t}_no_delete" BEFORE DELETE ON "${t}"
+        : `CREATE TRIGGER "${identifier(`${t}_no_delete`)}" BEFORE DELETE ON "${t}"
 BEGIN SELECT RAISE(ABORT, '${message("DELETE", t)}'); END;`;
     parts.push(
-      `DROP TRIGGER IF EXISTS "${t}_no_update";`,
-      `CREATE TRIGGER "${t}_no_update" BEFORE UPDATE ON "${t}"
+      `DROP TRIGGER IF EXISTS "${identifier(`${t}_no_update`)}";`,
+      `CREATE TRIGGER "${identifier(`${t}_no_update`)}" BEFORE UPDATE ON "${t}"
 BEGIN SELECT RAISE(ABORT, '${message("UPDATE", t)}'); END;`,
-      `DROP TRIGGER IF EXISTS "${t}_no_delete";`,
+      `DROP TRIGGER IF EXISTS "${identifier(`${t}_no_delete`)}";`,
       deleteTrigger,
     );
   }

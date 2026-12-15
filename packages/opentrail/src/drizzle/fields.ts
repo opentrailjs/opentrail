@@ -18,6 +18,7 @@ import {
   timestamp,
 } from "drizzle-orm/pg-core";
 import { integer, real, index as sqliteIndex, sqliteTable, text as sqliteText } from "drizzle-orm/sqlite-core";
+import { identifier } from "../identifier";
 import { columnName, type FieldDef, type TableDef } from "../index";
 import type { DrizzleProvider } from "./schema";
 
@@ -83,7 +84,7 @@ export function fieldColumns(provider: DrizzleProvider, fields: Record<string, F
   return Object.fromEntries(Object.entries(fields).map(([name, def]) => [name, fieldColumn(provider, name, def)]));
 }
 
-/** Indexes for the fields marked `index`, named `<table>_<column>_idx`. */
+/** Indexes for the fields marked `index`, named `<table>_<column>_idx` (see `identifier`). */
 export function fieldIndexes(
   provider: DrizzleProvider,
   table: string,
@@ -93,7 +94,7 @@ export function fieldIndexes(
   const index = provider === "pg" ? pgIndex : provider === "mysql" ? mysqlIndex : sqliteIndex;
   return Object.entries(fields)
     .filter(([, def]) => def.index)
-    .map(([name]) => index(`${table}_${columnName(name)}_idx`).on(t[name]));
+    .map(([name]) => index(identifier(`${table}_${columnName(name)}_idx`)).on(t[name]));
 }
 
 /** A Drizzle table for a plugin table. */

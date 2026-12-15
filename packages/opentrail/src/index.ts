@@ -45,6 +45,7 @@ export type {
 } from "./handler";
 export { type HiddenField, hideFields } from "./hide";
 export { generateId, idTimestamp, isEventId, minIdAt } from "./id";
+export { identifier, MAX_IDENTIFIER } from "./identifier";
 export {
   type ActionName,
   EXPORT_ACTION,

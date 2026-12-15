@@ -4,6 +4,8 @@
  * without loading the app's client.
  */
 
+// With its extension: test/prisma/setup/prepare.ts runs this file in plain Node.
+import { identifier } from "../identifier.ts";
 import type { FieldDef, OpentrailSchema, TableDef } from "../types";
 
 export type GenerateProvider = "pg" | "mysql" | "sqlite";
@@ -141,7 +143,7 @@ function lines(provider: GenerateProvider, columns: Column[]): string[] {
 function indexLines(table: string, fields: Record<string, FieldDef>): string[] {
   return Object.entries(fields)
     .filter(([, def]) => def.index)
-    .map(([field]) => `  @@index([${field}], map: "${table}_${columnName(field)}_idx")`);
+    .map(([field]) => `  @@index([${field}], map: "${identifier(`${table}_${columnName(field)}_idx`)}")`);
 }
 
 function model(provider: GenerateProvider, table: string, name: string, fields: Record<string, FieldDef>): string {
@@ -153,12 +155,12 @@ function model(provider: GenerateProvider, table: string, name: string, fields: 
 model ${name} {
 ${lines(provider, columns).join("\n")}
 
-  @@index([organizationId, ${at}], map: "${table}_organization_idx")
-  @@index([targetType, targetId, ${at}], map: "${table}_target_idx")
-  @@index([actorId, ${at}], map: "${table}_actor_idx")
-  @@index([action, ${at}], map: "${table}_action_idx")
-  @@index([traceId, ${at}], map: "${table}_trace_idx")
-  @@unique([idempotencyKey], map: "${table}_idempotency_key_idx")
+  @@index([organizationId, ${at}], map: "${identifier(`${table}_organization_idx`)}")
+  @@index([targetType, targetId, ${at}], map: "${identifier(`${table}_target_idx`)}")
+  @@index([actorId, ${at}], map: "${identifier(`${table}_actor_idx`)}")
+  @@index([action, ${at}], map: "${identifier(`${table}_action_idx`)}")
+  @@index([traceId, ${at}], map: "${identifier(`${table}_trace_idx`)}")
+  @@unique([idempotencyKey], map: "${identifier(`${table}_idempotency_key_idx`)}")
 ${pluginIndexes.map((l) => `${l}\n`).join("")}  @@map("${table}")
 }
 `;

@@ -8,6 +8,7 @@
  * and every feature work the same on them.
  */
 
+import { identifier } from "../identifier";
 import { camelName, columnName } from "../schema";
 import type { FieldDef, OpentrailSchema, TableDef } from "../types";
 
@@ -148,12 +149,12 @@ interface Index {
 function eventIndexes(table: string, fields: Record<string, FieldDef>): Index[] {
   const at = { name: "occurred_at", desc: true };
   return [
-    { name: `${table}_organization_idx`, columns: [{ name: "organization_id" }, at] },
-    { name: `${table}_target_idx`, columns: [{ name: "target_type" }, { name: "target_id" }, at] },
-    { name: `${table}_actor_idx`, columns: [{ name: "actor_id" }, at] },
-    { name: `${table}_action_idx`, columns: [{ name: "action" }, at] },
-    { name: `${table}_trace_idx`, columns: [{ name: "trace_id" }, at] },
-    { name: `${table}_idempotency_key_idx`, columns: [{ name: "idempotency_key" }], unique: true },
+    { name: identifier(`${table}_organization_idx`), columns: [{ name: "organization_id" }, at] },
+    { name: identifier(`${table}_target_idx`), columns: [{ name: "target_type" }, { name: "target_id" }, at] },
+    { name: identifier(`${table}_actor_idx`), columns: [{ name: "actor_id" }, at] },
+    { name: identifier(`${table}_action_idx`), columns: [{ name: "action" }, at] },
+    { name: identifier(`${table}_trace_idx`), columns: [{ name: "trace_id" }, at] },
+    { name: identifier(`${table}_idempotency_key_idx`), columns: [{ name: "idempotency_key" }], unique: true },
     ...fieldIndexes(table, fields),
   ];
 }
@@ -161,7 +162,7 @@ function eventIndexes(table: string, fields: Record<string, FieldDef>): Index[] 
 function fieldIndexes(table: string, fields: Record<string, FieldDef>): Index[] {
   return Object.entries(fields)
     .filter(([, def]) => def.index)
-    .map(([name]) => ({ name: `${table}_${columnName(name)}_idx`, columns: [{ name: columnName(name) }] }));
+    .map(([name]) => ({ name: identifier(`${table}_${columnName(name)}_idx`), columns: [{ name: columnName(name) }] }));
 }
 
 function indexSql(provider: KyselyProvider, table: string, index: Index): string {

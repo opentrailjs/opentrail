@@ -23,6 +23,7 @@ import {
   text as sqliteText,
   uniqueIndex as sqliteUniqueIndex,
 } from "drizzle-orm/sqlite-core";
+import { identifier } from "../identifier";
 import type { ActorType, FieldDef, JsonObject, Outcome } from "../index";
 import { fieldColumns, fieldIndexes, mysqlKey } from "./fields";
 
@@ -32,12 +33,12 @@ export type DrizzleProvider = "pg" | "mysql" | "sqlite";
 /** Index names, shared by the tables below and by the generated schema. */
 export function indexNames(tableName: string) {
   return {
-    organization: `${tableName}_organization_idx`,
-    target: `${tableName}_target_idx`,
-    actor: `${tableName}_actor_idx`,
-    action: `${tableName}_action_idx`,
-    trace: `${tableName}_trace_idx`,
-    idempotencyKey: `${tableName}_idempotency_key_idx`,
+    organization: identifier(`${tableName}_organization_idx`),
+    target: identifier(`${tableName}_target_idx`),
+    actor: identifier(`${tableName}_actor_idx`),
+    action: identifier(`${tableName}_action_idx`),
+    trace: identifier(`${tableName}_trace_idx`),
+    idempotencyKey: identifier(`${tableName}_idempotency_key_idx`),
   };
 }
 

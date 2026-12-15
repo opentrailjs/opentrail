@@ -53,6 +53,9 @@ function sinkPlugin() {
   return { plugin, received, state };
 }
 
+/** 62 characters: the names of its indexes and triggers are longer than Postgres keeps. */
+const LONG = `lx_${"a".repeat(59)}`;
+
 /** Every table these tests make, so each run starts clean. */
 const TABLES = [
   // SQL Server's guard adds these, with foreign keys to the tables after them: they go first.
@@ -62,6 +65,7 @@ const TABLES = [
   "audit_event",
   "team_audit",
   "k_event",
+  LONG,
   "k_delivery",
   "k_dead_letter",
   "k_checkpoint",
@@ -73,12 +77,14 @@ const TABLES = [
 ];
 
 for (const target of kyselyDatabases) {
+  // SQL Server's guard adds a table for the long name too; elsewhere that name is too long even to drop.
+  const tables = target.provider === "mssql" ? [`${LONG}_no_truncate`, ...TABLES] : TABLES;
   let tdb: KyselyTestDatabase | undefined;
   const connect = async () => {
     if (!tdb) {
       tdb = await openKysely(target);
       open.push(tdb);
-      await tdb.drop(TABLES);
+      await tdb.drop(tables);
       for (const tableName of ["audit_event", "team_audit"]) {
         const plan = await opentrail({
           database: kyselyAdapter(tdb.db, { tableName }),
@@ -91,7 +97,7 @@ for (const target of kyselyDatabases) {
   /** Makes an instance and creates its tables with `migrate`, from nothing. */
   const fresh = async (options: Omit<OpentrailOptions, "database">, tableName: string) => {
     const { db, drop } = await connect();
-    await drop(TABLES.filter((t) => t.startsWith(tableName.slice(0, 2))));
+    await drop(tables.filter((t) => t.startsWith(tableName.slice(0, 2))));
     const audit = opentrail({ ...options, database: kyselyAdapter(db, { tableName }) });
     await (await audit.options.database.schema?.migrate?.())?.run();
     return audit;
@@ -295,6 +301,21 @@ for (const target of kyselyDatabases) {
       expect(await audit.get(old[4]?.id as string)).not.toBeNull();
       const csv = await new Response(await audit.export({ format: "csv" })).text();
       expect(csv.trim().split("\r\n").length).toBeGreaterThan(3);
+    });
+
+    it("creates the indexes and the guard of a table with a long name", async () => {
+      const audit = await fresh({ plugins: [region] }, LONG);
+      await runGuard(
+        appendOnlyGuard({
+          provider: target.provider,
+          tableName: LONG,
+          schema: { fields: region.schema ?? {}, tables: {} },
+        }),
+      );
+      const first = await audit.log({ action: "invoice.paid", idempotencyKey: "long-1" });
+      expect((await audit.log({ action: "invoice.paid", idempotencyKey: "long-1" }))?.id).toBe(first?.id);
+      const { db } = await connect();
+      await expect(db.deleteFrom(LONG).execute()).rejects.toThrow(/append-only/);
     });
 
     it("works under the append-only guard", async () => {
