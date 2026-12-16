@@ -1,4 +1,4 @@
-import { betterAuth } from "better-auth";
+import { type BetterAuthOptions, betterAuth } from "better-auth";
 import { memoryAdapter as authMemoryAdapter } from "better-auth/adapters/memory";
 import { organization, twoFactor } from "better-auth/plugins";
 import { getTestInstance } from "better-auth/test";
@@ -22,6 +22,8 @@ type Setup = {
   autoSignIn?: boolean;
   /** user.changeEmail.enabled */
   changeEmail?: boolean;
+  /** Better Auth's advanced options, such as ipAddress. */
+  advanced?: BetterAuthOptions["advanced"];
 };
 
 async function setup(pluginOptions: Omit<OpentrailAuditOptions, "audit"> = {}, more: Setup = {}) {
@@ -60,6 +62,7 @@ async function setup(pluginOptions: Omit<OpentrailAuditOptions, "audit"> = {}, m
       },
       user: { deleteUser: { enabled: true }, changeEmail: { enabled: more.changeEmail ?? false } },
       plugins,
+      ...(more.advanced ? { advanced: more.advanced } : {}),
     },
     { disableTestUser: true },
   );
@@ -94,6 +97,57 @@ function cookieFrom(headers: Headers): string {
     .map((c) => c.split(";")[0])
     .join("; ");
 }
+
+describe("the client IP", () => {
+  const ipOf = async (t: Awaited<ReturnType<typeof setup>>) => (await t.last("user.signed_up"))?.context?.ip;
+
+  it("is read from the headers Better Auth's advanced.ipAddress names", async () => {
+    const t = await setup({}, { advanced: { ipAddress: { ipAddressHeaders: ["cf-connecting-ip"] } } });
+    await t.signUp("abebe@example.com", "Abebe", {
+      "cf-connecting-ip": "198.51.100.4",
+      "x-forwarded-for": "203.0.113.7",
+    });
+    expect(await ipOf(t)).toBe("198.51.100.4");
+  });
+
+  it("is the first address from the right that isn't one of Better Auth's trustedProxies", async () => {
+    const t = await setup({}, { advanced: { ipAddress: { trustedProxies: ["10.0.0.0/8", "2001:db8::/32"] } } });
+    await t.signUp("abebe@example.com", "Abebe", {
+      "x-forwarded-for": "203.0.113.7, 198.51.100.4, 2001:db8::9, ::ffff:10.0.0.2",
+    });
+    expect(await ipOf(t)).toBe("198.51.100.4");
+  });
+
+  it("is left out when a header has several addresses and no proxy is trusted, as Better Auth does", async () => {
+    const t = await setup();
+    await t.signUp("abebe@example.com", "Abebe", { "x-forwarded-for": "203.0.113.7, 198.51.100.4" });
+    expect(await ipOf(t)).toBeUndefined();
+  });
+
+  it("is left out with Better Auth's disableIpTracking", async () => {
+    const t = await setup({}, { advanced: { ipAddress: { disableIpTracking: true } } });
+    await t.signUp("abebe@example.com", "Abebe", { "x-forwarded-for": "203.0.113.7" });
+    expect(await ipOf(t)).toBeUndefined();
+  });
+
+  it("is read from x-real-ip only when Better Auth is told to", async () => {
+    const t = await setup();
+    await t.signUp("abebe@example.com", "Abebe", { "x-real-ip": "203.0.113.7" });
+    expect(await ipOf(t)).toBeUndefined();
+    const named = await setup({}, { advanced: { ipAddress: { ipAddressHeaders: ["x-real-ip"] } } });
+    await named.signUp("abebe@example.com", "Abebe", { "x-real-ip": "203.0.113.7" });
+    expect(await ipOf(named)).toBe("203.0.113.7");
+  });
+
+  it("is the one the app's own Opentrail middleware worked out, when there is one", async () => {
+    const t = await setup();
+    // As opentrailExpress sets it from req.ip, which knows the connection's address.
+    await t.audit.withContext({ ip: "198.51.100.9" }, () =>
+      t.signUp("abebe@example.com", "Abebe", { "x-forwarded-for": "203.0.113.7" }),
+    );
+    expect(await ipOf(t)).toBe("198.51.100.9");
+  });
+});
 
 describe("sign-up and sign-in", () => {
   it("records a sign-up with the request's IP and user agent", async () => {

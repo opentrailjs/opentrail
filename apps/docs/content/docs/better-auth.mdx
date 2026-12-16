@@ -50,7 +50,9 @@ With Better Auth's `twoFactor()` plugin, list `opentrailAudit` after it: `plugin
 | `organization.member_removed`      | A member is removed or leaves                                    |
 | `organization.member_role_changed` | A role changes, with the before and after role                   |
 
-Each event has the actor (the signed-in user, or `system` for server calls), the user it happened to, the organization, IP and user agent. With impersonation, the actor is the admin and `onBehalfOf` is the user. The IP is read from the request headers the default way, the last `x-forwarded-for` entry (see [Client IP](/docs/frameworks#client-ip)).
+Each event has the actor (the signed-in user, or `system` for server calls), the user it happened to, the organization, IP and user agent. With impersonation, the actor is the admin and `onBehalfOf` is the user. The IP is read the way Better Auth reads it for the session, following its `advanced.ipAddress` settings: `ipAddressHeaders` (default `x-forwarded-for`), `trustedProxies` and `disableIpTracking`. Without `trustedProxies`, a header with more than one address gives no IP, since nothing says which one to trust. Opentrail keeps the whole address, where Better Auth cuts an IPv6 address to its /64.
+
+When your app's own Opentrail middleware runs before Better Auth, the IP it worked out is kept instead. Express, Fastify and NestJS use `req.ip`, which knows the connection's address, so behind no proxy nobody can choose the IP their own failed sign-ins are recorded with. Give the middleware a `clientIp` that matches your proxies (see [Client IP](/docs/frameworks#client-ip)).
 
 ### What counts as a sign-in
 

@@ -93,6 +93,43 @@ export function cleanIp(value: string | null | undefined): string | undefined {
   return isV4(ip) || expandIPv6(ip) ? ip : undefined;
 }
 
+/** The bytes of an IP address; an IPv4 address written as IPv6 (`::ffff:10.0.0.2`) gives its 4 bytes. */
+export function ipBytes(value: string): number[] | undefined {
+  const ip = cleanIp(value);
+  if (!ip) return undefined;
+  if (isV4(ip)) return ip.split(".").map(Number);
+  // expandIPv6 only checks a dotted tail, so read it here.
+  const tail = /:(\d+\.\d+\.\d+\.\d+)$/.exec(ip)?.[1];
+  const groups = expandIPv6(tail ? `${ip.slice(0, -tail.length)}0:0` : ip) as number[];
+  if (tail) {
+    const [a = 0, b = 0, c = 0, d = 0] = tail.split(".").map(Number);
+    groups[6] = (a << 8) | b;
+    groups[7] = (c << 8) | d;
+  }
+  const bytes = groups.flatMap((g) => [g >> 8, g & 255]);
+  return bytes.slice(0, 10).every((b) => b === 0) && bytes[10] === 255 && bytes[11] === 255 ? bytes.slice(12) : bytes;
+}
+
+/** An address or a CIDR range (`10.0.0.0/8`, `2001:db8::/32`), or `undefined` when it is neither. */
+export function ipRange(value: string): { bytes: number[]; prefix: number } | undefined {
+  const [address = "", bits, extra] = value.trim().split("/");
+  const bytes = extra === undefined ? ipBytes(address) : undefined;
+  if (!bytes) return undefined;
+  if (bits === undefined) return { bytes, prefix: bytes.length * 8 };
+  const prefix = Number(bits);
+  return /^\d+$/.test(bits) && prefix <= bytes.length * 8 ? { bytes, prefix } : undefined;
+}
+
+/** Whether the address `ip` (from `ipBytes`) is inside `range` (from `ipRange`). */
+export function inIpRange(ip: number[], range: { bytes: number[]; prefix: number }): boolean {
+  if (ip.length !== range.bytes.length) return false;
+  for (let i = 0, left = range.prefix; left > 0; i++, left -= 8) {
+    const mask = left >= 8 ? 255 : (255 << (8 - left)) & 255;
+    if (((ip[i] as number) & mask) !== ((range.bytes[i] as number) & mask)) return false;
+  }
+  return true;
+}
+
 /**
  * Drops the last part of an IP address: the last octet of IPv4
  * (`203.0.113.7` becomes `203.0.113.0`) and all but the first 48 bits of

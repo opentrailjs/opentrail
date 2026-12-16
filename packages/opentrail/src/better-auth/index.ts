@@ -1,6 +1,7 @@
 import type { BetterAuthPlugin } from "better-auth";
 import { createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { type Actor, type Authorize, defineActions, headersContext, OpentrailError, parseTraceparent } from "../index";
+import { cleanIp, inIpRange, ipBytes, ipRange } from "../request";
 
 /**
  * The actions this plugin records. Spread them into `defineActions` when the
@@ -38,6 +39,8 @@ export type AuthAction = keyof typeof authActions;
 export interface AuditLogger {
   // biome-ignore lint/suspicious/noExplicitAny: accepts any Opentrail instance, whatever its declared actions
   log(event: any): Promise<unknown>;
+  /** The context the app's own Opentrail middleware set, if any. */
+  context?(): { ip?: string | undefined } | undefined;
 }
 
 export interface OpentrailAuditOptions {
@@ -53,6 +56,46 @@ export interface OpentrailAuditOptions {
   logUnknownEmails?: boolean;
   /** `context.source` on every event. Default `"better-auth"`. */
   source?: string;
+}
+
+/** The parts of Better Auth's `advanced.ipAddress` that say where the client IP is. */
+interface AuthIpOptions {
+  ipAddressHeaders?: string[] | undefined;
+  trustedProxies?: string[] | undefined;
+  disableIpTracking?: boolean | undefined;
+}
+
+/**
+ * The client IP, read the way Better Auth reads it for the session: from the
+ * first of `ipAddressHeaders` (default `x-forwarded-for`) that gives one.
+ * With `trustedProxies`, addresses are dropped from the right while they are
+ * trusted proxies, and the next one is the client. Without, only a header
+ * with a single address counts, since nothing says which of several to trust.
+ * Unlike Better Auth, the address is kept whole, not cut to its IPv6 /64.
+ */
+function authIp(headers: Headers, options: AuthIpOptions | undefined): string | undefined {
+  if (options?.disableIpTracking) return undefined;
+  const proxies = (options?.trustedProxies ?? []).flatMap((p) => ipRange(p) ?? []);
+  for (const name of options?.ipAddressHeaders ?? ["x-forwarded-for"]) {
+    const entries = (headers.get(name) ?? "")
+      .split(",")
+      .map((e) => e.trim())
+      .filter(Boolean);
+    let ip: string | undefined;
+    if (proxies.length > 0) {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const bytes = ipBytes(entries[i] as string);
+        if (!bytes) break;
+        if (!proxies.some((p) => inIpRange(bytes, p))) {
+          ip = entries[i];
+          break;
+        }
+      }
+    } else if (entries.length === 1) ip = entries[0];
+    const clean = cleanIp(ip);
+    if (clean) return clean;
+  }
+  return undefined;
 }
 
 // Better Auth's endpoint context is large and changes between versions; the
@@ -233,7 +276,10 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
       const rawId = headers.get("x-request-id");
       context = {
         ...context,
-        ip: fromHeaders.ip,
+        // The app's own Opentrail middleware may know the connection's address (Express's req.ip), so
+        // its IP stays. Otherwise read it as Better Auth does, so it matches the session.
+        ip:
+          audit.context?.()?.ip === undefined ? authIp(headers, ctx?.context?.options?.advanced?.ipAddress) : undefined,
         userAgent: fromHeaders.userAgent,
         // Only a real, valid request id (checked by the core); otherwise one set by the app's own middleware stays.
         requestId: rawId && rawId === fromHeaders.requestId ? rawId : undefined,
