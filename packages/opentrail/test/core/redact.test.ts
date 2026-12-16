@@ -154,6 +154,26 @@ describe("redaction", () => {
     expect(out).toEqual({ taxId: REDACTED, tax_id: REDACTED, TAXID: REDACTED, password: REDACTED, taxRate: 5 });
   });
 
+  it("matches app keys by word, as it matches the default keys", async () => {
+    const custom = createRedactor({
+      keys: ["salary", { key: "email", mode: "hash" }],
+      tables: { employee: [{ key: "phone", mode: "hash" }] },
+    });
+    expect(
+      await custom.redactValue({ baseSalary: 1, salary_amount: 2, basesalary: 3, salaried: true, salesTotal: 4 }),
+    ).toEqual({ baseSalary: REDACTED, salary_amount: REDACTED, basesalary: REDACTED, salaried: true, salesTotal: 4 });
+    const hashed = await custom.redactValue({ workEmail: "a@x.com", mobilePhone: "555", emailed: true }, "employee");
+    expect(hashed.workEmail).toMatch(/^sha256:/);
+    expect(hashed.mobilePhone).toMatch(/^sha256:/);
+    expect(hashed.emailed).toBe(true);
+    expect(await custom.redactValue({ mobilePhone: "555" }, "invoice")).toEqual({ mobilePhone: "555" });
+  });
+
+  it("redacts a key two app keys match, one to hash and one to redact", async () => {
+    const custom = createRedactor({ keys: [{ key: "email", mode: "hash" }, "workEmail"] });
+    expect(await custom.redactValue({ workEmail: "a@x.com" })).toEqual({ workEmail: REDACTED });
+  });
+
   it("adds per-table keys only for that table", async () => {
     const custom = createRedactor({ tables: { employee: ["salary"] } });
     expect(await custom.redactValue({ salary: 10 }, "employee")).toEqual({ salary: REDACTED });

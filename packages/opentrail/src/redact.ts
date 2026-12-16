@@ -43,7 +43,11 @@ export const DEFAULT_REDACT_KEYS = [
 export type RedactKey = string | { key: string; mode: "hash" };
 
 export interface RedactOptions {
-  /** Added to the default list, for every event. */
+  /**
+   * Added to the default list, for every event. They match by word, as the
+   * defaults do: `"salary"` also hides `baseSalary` and `salary_amount`.
+   * When two keys match, `redact` wins over `hash`.
+   */
   keys?: RedactKey[];
   /** Extra keys for events whose `target.type` is the table name. */
   tables?: Record<string, RedactKey[]>;
@@ -70,27 +74,44 @@ function normalize(key: string): string {
   return key.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-const DEFAULT_SEQUENCES = DEFAULT_REDACT_KEYS.map(words);
-const DEFAULT_JOINED = DEFAULT_REDACT_KEYS.map(normalize);
-
-function matchesDefault(key: string): boolean {
-  const w = words(key);
-  const inOrder = DEFAULT_SEQUENCES.some((seq) => {
-    for (let i = 0; i + seq.length <= w.length; i++) {
-      if (seq.every((s, j) => w[i + j] === s)) return true;
-    }
-    return false;
-  });
-  // Keys written in one piece, such as `newpassword` or `apikey`, have no
-  // word breaks to split on, so a word ending with a default key matches.
-  return inOrder || w.some((part) => DEFAULT_JOINED.some((d) => part.endsWith(d)));
+/** A key to look for: its words, and the key in one piece. */
+interface Matcher {
+  words: string[];
+  joined: string;
+  mode: Mode;
 }
 
-function toMap(keys: RedactKey[] | undefined, into: Map<string, Mode>): void {
-  for (const k of keys ?? []) {
-    if (typeof k === "string") into.set(normalize(k), "redact");
-    else into.set(normalize(k.key), k.mode);
+function matcher(key: string, mode: Mode): Matcher {
+  return { words: words(key), joined: normalize(key), mode };
+}
+
+/**
+ * Whether a key's words (`w`) contain the matcher's words in order. Keys
+ * written in one piece, such as `newpassword` or `apikey`, have no word
+ * breaks to split on, so a word ending with the key matches too.
+ */
+function matches(w: string[], m: Matcher): boolean {
+  for (let i = 0; i + m.words.length <= w.length; i++) {
+    if (m.words.every((s, j) => w[i + j] === s)) return true;
   }
+  return w.some((part) => part.endsWith(m.joined));
+}
+
+/** The mode for a key the matchers find: redact when any of them says so. */
+function strictest(w: string[], matchers: readonly Matcher[]): Mode | undefined {
+  let found: Mode | undefined;
+  for (const m of matchers) {
+    if (!matches(w, m)) continue;
+    if (m.mode === "redact") return "redact";
+    found = m.mode;
+  }
+  return found;
+}
+
+const DEFAULTS = DEFAULT_REDACT_KEYS.map((k) => matcher(k, "redact"));
+
+function toMatchers(keys: RedactKey[] | undefined): Matcher[] {
+  return (keys ?? []).map((k) => (typeof k === "string" ? matcher(k, "redact") : matcher(k.key, k.mode)));
 }
 
 export interface Redactor {
@@ -131,19 +152,15 @@ function hasher(hashKey: string | undefined): (value: unknown) => Promise<string
  */
 export function createRedactor(options: RedactOptions = {}): Redactor {
   const hash = hasher(options.hashKey);
-  const global = new Map<string, Mode>();
-  toMap(options.keys, global);
-  const tables = new Map<string, Map<string, Mode>>();
-  for (const [table, keys] of Object.entries(options.tables ?? {})) {
-    const m = new Map<string, Mode>();
-    toMap(keys, m);
-    tables.set(table, m);
-  }
+  const global = toMatchers(options.keys);
+  const tables = new Map<string, Matcher[]>();
+  for (const [table, keys] of Object.entries(options.tables ?? {})) tables.set(table, toMatchers(keys));
 
+  // App keys match by word, as the defaults do. A table's own keys come first.
   function modeFor(key: string, table: string | undefined): Mode | undefined {
-    if (matchesDefault(key)) return "redact";
-    const n = normalize(key);
-    return (table ? tables.get(table)?.get(n) : undefined) ?? global.get(n);
+    const w = words(key);
+    if (strictest(w, DEFAULTS)) return "redact";
+    return (table ? strictest(w, tables.get(table) ?? []) : undefined) ?? strictest(w, global);
   }
 
   async function apply(mode: Mode, value: unknown): Promise<unknown> {

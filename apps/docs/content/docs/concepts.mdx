@@ -109,6 +109,8 @@ opentrail({
 });
 ```
 
+Your keys match the way the defaults do: `salary` also hides `baseSalary`, `salary_amount` and `basesalary`, but not `salaried`. When two of your keys match one field, `redact` wins over `hash`, and a target type's own keys come before the keys for every event.
+
 `mode: "hash"` stores a hash instead of the value, so the feed can still show that a salary changed without showing it. Set `hashKey` so the hash is keyed: without it, anyone with the log could guess a short value by hashing candidates.
 
 ## Querying
