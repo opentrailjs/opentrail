@@ -663,6 +663,36 @@ for (const target of testDatabases) {
         });
       });
 
+      /** An insert that updates the row with the same id instead, in this database's words. */
+      const upsert = (table: Any, values: Record<string, unknown>, set: Record<string, unknown>) =>
+        provider === "mysql"
+          ? cdb.insert(table).values(values).onDuplicateKeyUpdate({ set })
+          : cdb.insert(table).values(values).onConflictDoUpdate({ target: table.id, set });
+
+      it("follows the foreign keys an upsert's update sets off", async () => {
+        await seedChains();
+        await upsert(c.teams, { id: "t3", code: "olive", name: "Green" }, { code: "olive" });
+        const events = await all();
+        expect(events[0]?.action).toBe("team.updated");
+        expect(list(events).slice(1).sort()).toEqual(["board.updated g1", "card.updated c1", "chair.updated h1"]);
+        const h1 = events.find((e) => e.target?.id === "h1");
+        expect(h1?.changes).toEqual({ deskCode: { before: "green", after: "olive" } });
+        expect(h1?.metadata).toEqual({ cascadeFrom: "teams" });
+      });
+
+      it("follows them from an upsert on a table it doesn't capture, and leaves its other inserts alone", async () => {
+        await seedChains();
+        await upsert(c.desks, { id: "d1", teamCode: null }, { teamCode: null });
+        const events = await all();
+        expect(list(events)).toEqual(["chair.updated h1"]);
+        expect(events[0]?.changes).toEqual({ deskCode: { before: "green", after: null } });
+        expect(events[0]?.metadata).toEqual({ cascadeFrom: "desks" });
+        // A plain insert there records nothing, and a synchronous driver's .run() works as without Opentrail.
+        await cdb.insert(c.desks).values({ id: "d2", teamCode: null });
+        if (tdb.syncTransactions) cdb.insert(c.desks).values({ id: "d3", teamCode: null }).run();
+        expect(await all()).toHaveLength(1);
+      });
+
       it("records them in the transaction, and rolls them back with it", async ({ skip }) => {
         if (tdb.syncTransactions) skip();
         await expect(

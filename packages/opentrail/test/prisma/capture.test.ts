@@ -541,6 +541,30 @@ for (const target of testDatabases) {
         });
       });
 
+      it("follows the relations an upsert's update sets off", async () => {
+        await seedChains();
+        await cdb.team.upsert({
+          where: { id: "t3" },
+          create: { id: "t3", code: "olive", name: "Green" },
+          update: { code: "olive" },
+        });
+        const events = await all();
+        expect(events[0]?.action).toBe("team.updated");
+        expect(list(events).slice(1).sort()).toEqual(["board.updated g1", "card.updated c1", "chair.updated h1"]);
+        const h1 = events.find((e) => e.target?.id === "h1");
+        expect(h1?.changes).toEqual({ deskCode: { before: "green", after: "olive" } });
+        expect(h1?.metadata).toEqual({ cascadeFrom: "Team" });
+      });
+
+      it("follows them from an upsert on a model it doesn't capture", async () => {
+        await seedChains();
+        await cdb.desk.upsert({ where: { id: "d1" }, create: { id: "d1" }, update: { teamCode: null } });
+        const events = await all();
+        expect(list(events)).toEqual(["chair.updated h1"]);
+        expect(events[0]?.changes).toEqual({ deskCode: { before: "green", after: null } });
+        expect(events[0]?.metadata).toEqual({ cascadeFrom: "Desk" });
+      });
+
       it("records them in the transaction, and rolls them back with it", async () => {
         await expect(
           cdb.$transaction(async (tx: Any) => {
