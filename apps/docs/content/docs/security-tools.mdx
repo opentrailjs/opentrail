@@ -28,7 +28,17 @@ opentrail({
 
 [OCSF](https://schema.ocsf.io), the Open Cybersecurity Schema Framework, is the shape that Splunk, Datadog, Amazon Security Lake, Microsoft Sentinel and most other security tools read. `ocsf()` writes OCSF 1.6.0.
 
-Every event uses the Entity Management class (3004): the record the event happened to is the entity. The last word of the action picks the activity:
+Account events go in the class OCSF has for them, with the user they happened to as `user`: the target when it is a user, or else the actor when it is one. An account event with no user in it stays in Entity Management.
+
+| Action                                                          | OCSF class and activity                         |
+| --------------------------------------------------------------- | ----------------------------------------------- |
+| `user.signed_in`, `user.signed_out`                             | Authentication (3002): 1 Logon, 2 Logoff        |
+| `user.impersonation_started`, `user.impersonation_stopped`      | Authentication (3002): 7 Account Switch, as Impersonate |
+| `user.signed_up`, `user.deleted`                                | Account Change (3001): 1 Create, 6 Delete       |
+| `user.password_changed`, `user.password_reset`                  | Account Change (3001): 3 Password Change, 4 Password Reset |
+| `user.two_factor_enabled`, `user.two_factor_disabled`           | Account Change (3001): 10 MFA Factor Enable, 11 MFA Factor Disable |
+
+Those are the actions the [Better Auth plugin](/docs/better-auth) writes. Authentication events also name your product as `service`. Every other event uses the Entity Management class (3004): the record the event happened to is the entity. The last word of the action picks the activity:
 
 | Last word of the action                                   | Activity     |
 | --------------------------------------------------------- | ------------ |
@@ -47,14 +57,14 @@ The other fields:
 | `occurredAt`                    | `time` (milliseconds) and `metadata.original_time` |
 | `outcome`                       | `status_id`: 1 Success or 2 Failure    |
 | `actor`                         | `actor.user`, with `type_id` 1 User, 3 System or 99 Other for API keys and agents |
-| `target`                        | `entity.uid`, `entity.name`, `entity.type` |
+| `target`                        | `entity.uid`, `entity.name`, `entity.type`, or `user` for account events |
 | `organizationId`                | `metadata.tenant_uid`                  |
 | `context.traceId`               | `metadata.correlation_uid`             |
 | `context.ip`                    | `src_endpoint.ip`                      |
 | `context.requestId`, `userAgent`| `http_request.uid`, `http_request.user_agent` |
 | Changes, metadata, the rest     | `unmapped`                             |
 
-`severity_id` is always 1 (Informational): decide what deserves an alert in your security tool's rules. To change any of this for some events, for example to use the Authentication class for sign-ins, pass `map`:
+`severity_id` is always 1 (Informational): decide what deserves an alert in your security tool's rules. `ocsf()` claims no OCSF profile, since it has no `device` for the host profile. To change any of this for some events, for example to raise the severity of role changes, pass `map`:
 
 ```ts
 ocsf({

@@ -14,8 +14,32 @@ import { verbOf } from "../verbs";
 /** The OCSF version the events follow. */
 export const OCSF_VERSION = "1.6.0";
 
+const ACCOUNT_CHANGE = 3001;
+const AUTHENTICATION = 3002;
 const ENTITY_MANAGEMENT = 3004;
 const IAM_CATEGORY = 3;
+const CLASS_NAMES: Record<number, string> = {
+  [ACCOUNT_CHANGE]: "Account Change",
+  [AUTHENTICATION]: "Authentication",
+  [ENTITY_MANAGEMENT]: "Entity Management",
+};
+
+/**
+ * Account events, as the Better Auth plugin names them: the OCSF class and
+ * activity each belongs to. Every other action is Entity Management.
+ */
+const ACCOUNT_ACTIONS: Record<string, { class_uid: number; activity_id: number; activity_name: string }> = {
+  "user.signed_in": { class_uid: AUTHENTICATION, activity_id: 1, activity_name: "Logon" },
+  "user.signed_out": { class_uid: AUTHENTICATION, activity_id: 2, activity_name: "Logoff" },
+  "user.impersonation_started": { class_uid: AUTHENTICATION, activity_id: 7, activity_name: "Account Switch" },
+  "user.impersonation_stopped": { class_uid: AUTHENTICATION, activity_id: 7, activity_name: "Account Switch" },
+  "user.signed_up": { class_uid: ACCOUNT_CHANGE, activity_id: 1, activity_name: "Create" },
+  "user.password_changed": { class_uid: ACCOUNT_CHANGE, activity_id: 3, activity_name: "Password Change" },
+  "user.password_reset": { class_uid: ACCOUNT_CHANGE, activity_id: 4, activity_name: "Password Reset" },
+  "user.deleted": { class_uid: ACCOUNT_CHANGE, activity_id: 6, activity_name: "Delete" },
+  "user.two_factor_enabled": { class_uid: ACCOUNT_CHANGE, activity_id: 10, activity_name: "MFA Factor Enable" },
+  "user.two_factor_disabled": { class_uid: ACCOUNT_CHANGE, activity_id: 11, activity_name: "MFA Factor Disable" },
+};
 
 /** OCSF activity ids for Entity Management. */
 const ACTIVITIES: Record<number, string> = { 1: "Create", 2: "Read", 3: "Update", 4: "Delete", 99: "Other" };
@@ -47,7 +71,8 @@ export interface OcsfEvent {
   message: string;
   metadata: {
     version: string;
-    profiles: string[];
+    /** OCSF profiles the event follows. `ocsf()` claims none; `map` may add one with its attributes. */
+    profiles?: string[];
     /** The Opentrail event id. */
     uid: string;
     /** The action, such as `invoice.updated`. */
@@ -58,7 +83,15 @@ export interface OcsfEvent {
     correlation_uid?: string;
   };
   actor: { user: { uid: string; name?: string; type_id: number; type: string } };
-  entity: { uid?: string; name?: string; type?: string };
+  /** Entity Management: the record the event happened to. */
+  entity?: { uid?: string; name?: string; type?: string };
+  /** Authentication and Account Change: the user who signed in, or whose account changed. */
+  user?: { uid: string; name?: string; type_id: number; type: string };
+  /** Authentication: the product signed in to. */
+  service?: { name: string };
+  /** Authentication, for impersonation: 2 Impersonate. */
+  account_switch_type_id?: number;
+  account_switch_type?: string;
   src_endpoint?: { ip: string };
   http_request?: { uid?: string; user_agent?: string };
   /** Everything with no OCSF attribute, under Opentrail's names. */
@@ -73,8 +106,8 @@ export interface OcsfOptions {
    */
   product?: { name: string; vendorName?: string; version?: string };
   /**
-   * Changes the result for one event, for example to use another class for
-   * sign-ins. Return the event to send.
+   * Changes the result for one event, for example to raise the severity of
+   * some actions. Return the event to send.
    */
   map?: (ocsf: OcsfEvent, event: AuditEvent) => OcsfEvent;
 }
@@ -94,11 +127,14 @@ export function ocsfActivity(action: string): number {
 /**
  * Writes each event in OCSF 1.6.0, the Open Cybersecurity Schema Framework
  * that security tools such as Splunk, Datadog, Amazon Security Lake and
- * Microsoft Sentinel read. Every event uses the Entity Management class
- * (3004): the record the event happened to is the entity, and the action's
- * last word picks the activity (`created` is Create, `updated` is Update and
- * so on, anything else is Other). What OCSF has no place for, such as the
- * field changes, goes under `unmapped`.
+ * Microsoft Sentinel read. Sign-ins, sign-outs and impersonation use the
+ * Authentication class (3002), and sign-ups, password, two-factor and
+ * deleted accounts Account Change (3001), with the user as `user`. Every
+ * other event uses Entity Management (3004): the record the event happened
+ * to is the entity, and the action's last word picks the activity
+ * (`created` is Create, `updated` is Update and so on, anything else is
+ * Other). What OCSF has no place for, such as the field changes, goes under
+ * `unmapped`.
  *
  * ```ts
  * kafkaSink({ producer, topic: "security-events", format: ocsf({ product: { name: "Acme Billing" } }) })
@@ -117,8 +153,14 @@ export function ocsf(options: OcsfOptions = {}): EventFormat<OcsfEvent> {
     id: "ocsf",
     contentType: "application/json",
     format(event) {
-      const activityId = ocsfActivity(event.action);
-      const activity = ACTIVITIES[activityId] as string;
+      // An account event needs its user: the user it happened to, or else the user who did it.
+      const subject =
+        event.target?.type === "user" ? event.target : event.actor.type === "user" ? event.actor : undefined;
+      const account = subject ? ACCOUNT_ACTIONS[event.action] : undefined;
+      const classUid = account?.class_uid ?? ENTITY_MANAGEMENT;
+      const className = CLASS_NAMES[classUid] as string;
+      const activityId = account?.activity_id ?? ocsfActivity(event.action);
+      const activity = account?.activity_name ?? (ACTIVITIES[activityId] as string);
       const failed = event.outcome === "failure";
       const ctx = event.context ?? {};
       const resource = event.action.slice(0, event.action.lastIndexOf(".")) || event.action;
@@ -135,14 +177,14 @@ export function ocsf(options: OcsfOptions = {}): EventFormat<OcsfEvent> {
         idempotency_key: event.idempotencyKey,
       } as Record<string, unknown>);
       const result: OcsfEvent = compact({
-        class_uid: ENTITY_MANAGEMENT,
-        class_name: "Entity Management",
+        class_uid: classUid,
+        class_name: className,
         category_uid: IAM_CATEGORY,
         category_name: "Identity & Access Management",
         activity_id: activityId,
         activity_name: activityId === 99 ? event.action.slice(event.action.lastIndexOf(".") + 1) : activity,
-        type_uid: ENTITY_MANAGEMENT * 100 + activityId,
-        type_name: `Entity Management: ${activity}`,
+        type_uid: classUid * 100 + activityId,
+        type_name: `${className}: ${activity}`,
         severity_id: 1,
         severity: "Informational",
         status_id: failed ? 2 : 1,
@@ -151,8 +193,6 @@ export function ocsf(options: OcsfOptions = {}): EventFormat<OcsfEvent> {
         message: event.action,
         metadata: compact({
           version: OCSF_VERSION,
-          // The host profile carries `actor`.
-          profiles: ["host"],
           uid: event.id,
           event_code: event.action,
           original_time: event.occurredAt.toISOString(),
@@ -163,9 +203,16 @@ export function ocsf(options: OcsfOptions = {}): EventFormat<OcsfEvent> {
         actor: {
           user: compact({ uid: event.actor.id, name: event.actor.name, ...USER_TYPES[event.actor.type] }),
         },
-        entity: event.target
-          ? compact({ uid: event.target.id, name: event.target.name, type: event.target.type })
-          : { name: resource },
+        entity: account
+          ? undefined
+          : event.target
+            ? compact({ uid: event.target.id, name: event.target.name, type: event.target.type })
+            : { name: resource },
+        user:
+          account && subject ? compact({ uid: subject.id, name: subject.name, type_id: 1, type: "User" }) : undefined,
+        service: classUid === AUTHENTICATION ? { name: product.name } : undefined,
+        account_switch_type_id: account?.activity_id === 7 ? 2 : undefined,
+        account_switch_type: account?.activity_id === 7 ? "Impersonate" : undefined,
         src_endpoint: ctx.ip ? { ip: ctx.ip } : undefined,
         http_request:
           ctx.requestId || ctx.userAgent ? compact({ uid: ctx.requestId, user_agent: ctx.userAgent }) : undefined,

@@ -39,7 +39,6 @@ describe("ocsf()", () => {
       message: "invoice.updated",
       metadata: {
         version: OCSF_VERSION,
-        profiles: ["host"],
         uid: event.id,
         event_code: "invoice.updated",
         original_time: "2026-12-13T10:00:00.123Z",
@@ -60,6 +59,81 @@ describe("ocsf()", () => {
         source: "api",
       },
     });
+  });
+
+  it("writes sign-ins as Authentication and account events as Account Change, with the user", () => {
+    const format = ocsf({ product: { name: "Acme Billing" } }).format;
+    const abebe = { type: "user" as const, id: "user_1", name: "Abebe" };
+    const account = (action: string, outcome: "success" | "failure" = "success") =>
+      format({
+        id: event.id,
+        occurredAt: event.occurredAt,
+        action,
+        outcome,
+        actor: abebe,
+        target: abebe,
+        schemaVersion: 1,
+      });
+
+    const signIn = account("user.signed_in");
+    expect(signIn).toMatchObject({
+      class_uid: 3002,
+      class_name: "Authentication",
+      category_uid: 3,
+      activity_id: 1,
+      activity_name: "Logon",
+      type_uid: 300201,
+      type_name: "Authentication: Logon",
+      status_id: 1,
+      user: { uid: "user_1", name: "Abebe", type_id: 1, type: "User" },
+      service: { name: "Acme Billing" },
+      actor: { user: { uid: "user_1" } },
+    });
+    expect(signIn).not.toHaveProperty("entity");
+    expect(account("user.signed_in", "failure")).toMatchObject({ class_uid: 3002, activity_id: 1, status_id: 2 });
+    expect(account("user.signed_out")).toMatchObject({ type_uid: 300202, activity_name: "Logoff" });
+    expect(account("user.impersonation_started")).toMatchObject({
+      type_uid: 300207,
+      activity_name: "Account Switch",
+      account_switch_type_id: 2,
+      account_switch_type: "Impersonate",
+    });
+
+    const changes: [string, number, string][] = [
+      ["user.signed_up", 1, "Create"],
+      ["user.password_changed", 3, "Password Change"],
+      ["user.password_reset", 4, "Password Reset"],
+      ["user.deleted", 6, "Delete"],
+      ["user.two_factor_enabled", 10, "MFA Factor Enable"],
+      ["user.two_factor_disabled", 11, "MFA Factor Disable"],
+    ];
+    for (const [action, id, name] of changes) {
+      const out = account(action);
+      expect(out).toMatchObject({
+        class_uid: 3001,
+        class_name: "Account Change",
+        activity_id: id,
+        activity_name: name,
+        type_uid: 300100 + id,
+        user: { uid: "user_1" },
+      });
+      expect(out).not.toHaveProperty("entity");
+    }
+    // A user event with no user to name stays Entity Management.
+    expect(
+      format({
+        id: event.id,
+        occurredAt: event.occurredAt,
+        action: "user.signed_in",
+        outcome: "success",
+        actor: { type: "system", id: "cron" },
+        schemaVersion: 1,
+      }),
+    ).toMatchObject({
+      class_uid: 3004,
+    });
+    // An account event OCSF has no activity for stays Entity Management.
+    expect(account("user.email_changed")).toMatchObject({ class_uid: 3004, entity: { uid: "user_1" } });
   });
 
   it("picks the activity from the action's last word", () => {
