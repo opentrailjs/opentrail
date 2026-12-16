@@ -158,7 +158,13 @@ describe("auditTool", () => {
 
   it("needs an agent", async () => {
     const audit = make();
+    // @ts-expect-error: agent is required, as nothing else can name the agent.
     const run = auditTool(audit, "ping", () => "pong");
+    // @ts-expect-error: the same for opentrailTools.
+    opentrailTools(audit, {});
+    // A function that finds no agent is refused when the tool is called.
+    const none = auditTool(audit, "ping", () => "pong", { agent: () => undefined });
+    await expect(none(undefined)).rejects.toMatchObject({ code: "CONFIG" });
     await expect(run(undefined)).rejects.toThrow(/No agent for the "ping" tool call/);
     await expect(run(undefined)).rejects.toMatchObject({ name: "OpentrailError", code: "CONFIG" });
     expect(await events(audit)).toHaveLength(0);
@@ -407,6 +413,31 @@ describe("opentrailMcp (MCP SDK version 1)", () => {
     await client.callTool({ name: "ping" });
     const [call] = await events(audit);
     expect(call?.actor).toEqual({ type: "agent", id: "client_42", onBehalfOf: "u7" });
+  });
+
+  it("acts for the access token's user when nothing else names one", async () => {
+    const audit = make();
+    const server = opentrailMcp(audit, new McpServer({ name: "billing", version: "1.0.0" }));
+    server.registerTool("ping", {}, async () => ({ content: [{ type: "text", text: "pong" }] }));
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const send = clientTransport.send.bind(clientTransport);
+    // OAuth names the user sub; some servers put a userId in the token's extra instead.
+    let extra: Record<string, unknown> = { sub: "u7" };
+    clientTransport.send = (message, options) =>
+      send(message, { ...options, authInfo: { token: "t", clientId: "client_42", scopes: [], extra } });
+    const client = new Client({ name: "some-client", version: "1.0.0" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    await client.callTool({ name: "ping" });
+    extra = { userId: "u8" };
+    await client.callTool({ name: "ping" });
+    extra = { sub: 42 };
+    await client.callTool({ name: "ping" });
+    const calls = await events(audit);
+    expect(calls.map((c) => c.actor)).toEqual([
+      { type: "agent", id: "client_42", onBehalfOf: "u7" },
+      { type: "agent", id: "client_42", onBehalfOf: "u8" },
+      { type: "agent", id: "client_42" },
+    ]);
   });
 
   it("wraps a server once", async () => {

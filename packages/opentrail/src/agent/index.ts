@@ -72,12 +72,15 @@ export interface AgentToolOptions<Extra = unknown> {
   /**
    * The agent. A function can pick it per call, e.g. from the token's client
    * id. `opentrailMcp` falls back to the client id, then to the name the
-   * client gave, as `unverified:<name>`.
+   * client gave, as `unverified:<name>`. Required for `auditTool` and
+   * `opentrailTools`, where nothing else can name the agent.
    */
   agent?: AgentIdentity | ((call: ToolCall<Extra>) => MaybePromise<AgentIdentity | undefined | null>);
   /**
    * The user the agent acts for. Default: the actor already in the context,
-   * when it's a user, e.g. the signed-in user that `opentrailHono` set.
+   * when it's a user, e.g. the signed-in user that `opentrailHono` set; then,
+   * for MCP, the access token's user: `extra.sub`, as OAuth names it, or
+   * `extra.userId`.
    */
   onBehalfOf?: (call: ToolCall<Extra>) => MaybePromise<string | undefined | null>;
   /** The tenant. Default: the organization already in the context. */
@@ -120,12 +123,24 @@ async function resolveActor<Extra>(
     ? await options.onBehalfOf(call)
     : outerActor?.type === "user"
       ? outerActor.id
-      : outerActor?.onBehalfOf;
+      : (tokenUser(call.auth) ?? outerActor?.onBehalfOf);
   const actor: Actor = { type: "agent", id: agent.id };
   if (agent.name) actor.name = agent.name;
   if (onBehalfOf) actor.onBehalfOf = onBehalfOf;
   return actor;
 }
+
+/** The user an access token was issued to: `extra.sub`, as OAuth names it, or `extra.userId`. */
+function tokenUser(auth: ToolAuthInfo | undefined): string | undefined {
+  for (const value of [auth?.extra?.sub, auth?.extra?.userId]) {
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return undefined;
+}
+
+/** Options for a helper that nothing else can name the agent for. */
+export type AgentToolOptionsWithAgent<Extra = unknown> = AgentToolOptions<Extra> &
+  Required<Pick<AgentToolOptions<Extra>, "agent">>;
 
 function actionFor<Extra>(call: ToolCall<Extra>, action: AgentToolOptions<Extra>["action"]): string {
   if (action === undefined) return TOOL_CALLED;
@@ -316,10 +331,12 @@ export function auditTool<Args, R>(
   audit: AgentAuditor,
   name: string,
   fn: (args: Args) => R,
-  options: AgentToolOptions<undefined> = {},
+  options: AgentToolOptionsWithAgent<undefined>,
 ): (args: Args) => Promise<Awaited<R>> {
+  // Called from JavaScript without options, the call still says the agent is missing.
+  const opts: AgentToolOptions<undefined> = options ?? {};
   return (args) =>
-    runToolCall(audit, { tool: name, arguments: args, extra: undefined }, options, { defaultSource: "agent" }, () =>
+    runToolCall(audit, { tool: name, arguments: args, extra: undefined }, opts, { defaultSource: "agent" }, () =>
       fn(args),
     );
 }
@@ -346,8 +363,10 @@ type AnyExecute = (input: never, options: never) => unknown;
 export function opentrailTools<T extends Record<string, { execute?: AnyExecute }>>(
   audit: AgentAuditor,
   tools: T,
-  options: AgentToolOptions<AiToolOptions | undefined> = {},
+  options: AgentToolOptionsWithAgent<AiToolOptions | undefined>,
 ): T {
+  // As in auditTool: without options, each call says the agent is missing.
+  const agentOptions: AgentToolOptions<AiToolOptions | undefined> = options ?? {};
   const out: Record<string, unknown> = {};
   for (const [name, tool] of Object.entries(tools)) {
     const execute = tool.execute as ((input: unknown, opts?: AiToolOptions) => unknown) | undefined;
@@ -370,8 +389,8 @@ export function opentrailTools<T extends Record<string, { execute?: AnyExecute }
         };
         const run = () => execute.call(tool, input, opts);
         return streams
-          ? streamToolCall(audit, call, options, hooks, run as () => AsyncIterable<unknown>)
-          : runToolCall(audit, call, options, hooks, run);
+          ? streamToolCall(audit, call, agentOptions, hooks, run as () => AsyncIterable<unknown>)
+          : runToolCall(audit, call, agentOptions, hooks, run);
       },
     };
   }
