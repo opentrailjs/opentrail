@@ -10,6 +10,9 @@ export const SIGNATURE_HEADER = "opentrail-signature";
 /** The header that says which try this is, from 1. */
 export const ATTEMPT_HEADER = "opentrail-attempt";
 
+/** The headers the sink sets itself, in lower case. */
+const OWN_HEADERS = new Set(["content-type", ATTEMPT_HEADER, SIGNATURE_HEADER]);
+
 /** An event as it arrives in a webhook: `occurredAt` is an ISO string. */
 export type WebhookEvent = Omit<AuditEvent, "occurredAt"> & { occurredAt: string };
 
@@ -123,11 +126,13 @@ export function webhookSink(options: WebhookSinkOptions): OpentrailPlugin {
       async send(events, { attempt }) {
         const body = JSON.stringify(batch ? events.map(wire) : { events: events.map(wire) });
         const extra = typeof options.headers === "function" ? await options.headers() : (options.headers ?? {});
-        const headers: Record<string, string> = {
-          ...extra,
-          "content-type": contentType,
-          [ATTEMPT_HEADER]: String(attempt),
-        };
+        // The sink's own headers replace the user's, whatever case the user wrote them in.
+        const headers: Record<string, string> = {};
+        for (const [name, value] of Object.entries(extra)) {
+          if (!OWN_HEADERS.has(name.toLowerCase())) headers[name] = value;
+        }
+        headers["content-type"] = contentType;
+        headers[ATTEMPT_HEADER] = String(attempt);
         if (options.secret !== undefined) headers[SIGNATURE_HEADER] = await signWebhook(body, options.secret);
         const response = await send(url, {
           ...NO_REDIRECT,

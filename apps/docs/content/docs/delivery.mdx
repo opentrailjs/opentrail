@@ -153,7 +153,7 @@ With `format: cloudEvents()` from `opentrail/formats`, the body is a CloudEvents
 | `url`       |               | Where to send. Required                                         |
 | `id`        | `"webhook"`   | Names the sink's mark. Give each webhook sink its own id        |
 | `secret`    |               | Signs each request in the `opentrail-signature` header          |
-| `headers`   |               | Extra headers, or a function that returns them                  |
+| `headers`   |               | Extra headers, or a function that returns them. The sink's own `content-type`, `opentrail-attempt` and `opentrail-signature` win |
 | `batchSize` | `100`         | Events per request                                              |
 | `timeout`   | `"10s"`       | Gives up on a request after this long                           |
 | `startFrom` | `"beginning"` | `"now"` skips the events stored before the sink was added       |

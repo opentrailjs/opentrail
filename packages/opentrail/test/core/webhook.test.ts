@@ -71,6 +71,27 @@ describe("webhookSink", () => {
     expect(typeof events[0]?.occurredAt).toBe("string");
   });
 
+  it("sends one value for each of its own headers, whatever case the user's headers use", async () => {
+    const { url, received } = await receiver();
+    const audit = setup(url, {
+      headers: {
+        "Content-Type": "text/plain",
+        "Opentrail-Attempt": "9",
+        "OPENTRAIL-SIGNATURE": "forged",
+        "X-Key": "k",
+      },
+    });
+    await audit.log({ action: "invoice.created" });
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 1 });
+    const headers = received[0]?.headers ?? {};
+    expect(headers["content-type"]).toBe("application/json");
+    expect(headers["opentrail-attempt"]).toBe("1");
+    expect(headers["x-key"]).toBe("k");
+    expect(
+      await verifyWebhook(received[0]?.body ?? "", headers[SIGNATURE_HEADER] as string, { secret: SECRET }),
+    ).not.toBeNull();
+  });
+
   it("treats any non-2xx answer as a failure and sends the batch again later", async () => {
     const { url, received } = await receiver([503, 500]);
     const audit = setup(url);
