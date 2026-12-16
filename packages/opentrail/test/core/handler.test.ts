@@ -332,6 +332,21 @@ describe("plugin endpoints", () => {
     );
   });
 
+  it("match the path they name segment by segment, so an empty segment matches nothing", async () => {
+    const { audit } = setup({ authorize: () => ({ all: true }), plugins: [counts] });
+    await seed(audit);
+    expect((await audit.handler(get("/api/audit/counts/invoice.updated"))).status).toBe(200);
+    expect((await audit.handler(get("/api/audit/counts/invoice.updated/"))).status).toBe(200);
+    for (const path of [
+      "/api/audit//counts/invoice.updated",
+      "/api/audit/counts//invoice.updated",
+      "/api/audit/counts/",
+      "/api/audit/counts/invoice.updated/more",
+    ]) {
+      expect((await audit.handler(get(path))).status, path).toBe(404);
+    }
+  });
+
   it("are refused without authorize and keep their method", async () => {
     const { audit } = setup({ plugins: [counts] });
     expect((await audit.handler(get("/api/audit/counts/invoice.updated"))).status).toBe(403);

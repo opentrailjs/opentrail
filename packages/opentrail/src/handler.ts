@@ -248,16 +248,21 @@ function parseQuery(url: URL, endpoint: string, params: Record<string, string>):
   return q;
 }
 
-/** Matches `/a/:b` against `/a/1`. Returns the params, or `undefined` when it doesn't match. */
+/**
+ * Matches `/a/:b` against `/a/1`, segment by segment. Returns the params, or
+ * `undefined` when it doesn't match. An empty segment, as in `//a/1` or
+ * `/a//1`, matches nothing: a parameter takes one segment that isn't empty.
+ */
 function matchPath(pattern: string, path: string): Record<string, string> | undefined {
-  const want = pattern.split("/").filter(Boolean);
-  const got = path.split("/").filter(Boolean);
+  const want = pattern.replace(/^\/+|\/+$/g, "").split("/");
+  const got = path.replace(/^\//, "").split("/");
   if (want.length !== got.length) return undefined;
   const params: Record<string, string> = {};
   for (let i = 0; i < want.length; i++) {
     const w = want[i] as string;
     const g = got[i] as string;
     if (w.startsWith(":")) {
+      if (g === "") return undefined;
       try {
         params[w.slice(1)] = decodeURIComponent(g);
       } catch {
