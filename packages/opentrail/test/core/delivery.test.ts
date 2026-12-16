@@ -8,6 +8,7 @@ import { opentrail } from "../../src/opentrail";
 import { definePlugin, type OpentrailSink } from "../../src/plugin";
 import { deliveryTable, opentrailSchema } from "../../src/schema";
 import { toStoredEvent } from "../../src/stored";
+import type { SpanLike, TracerLike } from "../../src/tracing";
 import type { AuditEvent, StoredEvent } from "../../src/types";
 import { checkJsonNull, checkJsonValues, notesPlugin } from "./json-checks";
 import { checkUpdateRow } from "./lease-checks";
@@ -406,6 +407,73 @@ describe("more events than the mark remembers", () => {
     expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 3, caughtUp: true });
     expect(r.ids().slice(2).sort()).toEqual(later.map((e) => (e as AuditEvent).id).sort());
     expect((await audit.deliveryHealth()).sinks[0]).toMatchObject({ pending: 0 });
+  });
+});
+
+describe("delivery spans", () => {
+  interface Recorded {
+    name: string;
+    attributes: Record<string, unknown>;
+    status?: { code: number; message?: string };
+    exceptions: unknown[];
+    ended: boolean;
+  }
+
+  /** A tracer that keeps every span, as OpenTelemetry's would export them. */
+  function fakeTracer() {
+    const spans: Recorded[] = [];
+    const tracer: TracerLike = {
+      startActiveSpan(name, options, fn) {
+        const record: Recorded = { name, attributes: { ...options.attributes }, exceptions: [], ended: false };
+        spans.push(record);
+        const span: SpanLike = {
+          setAttribute: (key, value) => {
+            record.attributes[key] = value;
+          },
+          recordException: (exception) => {
+            record.exceptions.push(exception);
+          },
+          setStatus: (status) => {
+            record.status = status;
+          },
+          end: () => {
+            record.ended = true;
+          },
+        };
+        return fn(span) as ReturnType<typeof fn>;
+      },
+    };
+    return { tracer, spans };
+  }
+
+  it("sends each batch in a span with the sink, the events and the try, and records a failure", async () => {
+    const r = recorder();
+    const { tracer, spans } = fakeTracer();
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [r.plugin],
+      logger: { warn: () => {} },
+      delivery: { tracer },
+    });
+    await audit.log({ action: "invoice.created" });
+    await audit.log({ action: "invoice.paid" });
+    r.state.fail = true;
+    await audit.deliver();
+    r.state.fail = false;
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 2 });
+    const attributes = (attempt: number) => ({
+      "opentrail.sink": "recorder",
+      "opentrail.events": 2,
+      "opentrail.attempt": attempt,
+    });
+    expect(spans.map((s) => [s.name, s.attributes, s.ended])).toEqual([
+      ["opentrail.delivery.send", attributes(1), true],
+      ["opentrail.delivery.send", attributes(2), true],
+    ]);
+    expect(spans[0]?.status).toEqual({ code: 2, message: "receiver is down" });
+    expect(String(spans[0]?.exceptions[0])).toContain("receiver is down");
+    expect(spans[1]?.status).toBeUndefined();
+    expect(spans[1]?.exceptions).toEqual([]);
   });
 });
 

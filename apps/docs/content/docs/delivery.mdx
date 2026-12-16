@@ -110,6 +110,24 @@ audit.startDelivery({ onReport: delivery.record });
 
 Without OpenTelemetry, `startDelivery({ onReport })` gets each run's report, with what every sink sent and whether it failed. Send those numbers wherever you keep yours.
 
+### Traces
+
+Give delivery a tracer, and each batch a sink sends runs in an `opentrail.delivery.send` span:
+
+```ts
+import { trace } from "@opentelemetry/api";
+
+opentrail({ database, plugins, delivery: { tracer: trace.getTracer("opentrail") } });
+```
+
+| Attribute           | Meaning                                  |
+| ------------------- | ---------------------------------------- |
+| `opentrail.sink`    | The sink's plugin id                     |
+| `opentrail.events`  | Events in the batch                      |
+| `opentrail.attempt` | The try, from 1                          |
+
+A failed send records the error on the span and sets its status to error. The span is active while the sink sends, so the receiver's HTTP call shows up inside it when your fetch is instrumented.
+
 ## At least once
 
 Delivery sends every event at least once. Now and then an event can arrive twice, for example when a request succeeded but the answer was lost, or when the process stopped mid-run: while a run sends batch after batch, a sink's mark is saved at most once a second, and always when the run ends, so a crash sends up to a second of batches again. So each receiver should skip event ids it has already seen. The ids are UUIDv7, so they also sort by time.

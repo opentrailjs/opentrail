@@ -107,6 +107,7 @@ export {
 } from "./schema";
 export { MAX_SEARCH_LENGTH, SEARCH_FIELDS, searchPattern } from "./search";
 export { fromStoredEvent, toStoredEvent } from "./stored";
+export type { SpanLike, TracerLike } from "./tracing";
 export type {
   Actor,
   ActorType,

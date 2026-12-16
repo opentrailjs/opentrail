@@ -790,6 +790,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     logger,
     ensureInit,
     toEvents: copies,
+    tracer: options.delivery?.tracer,
   });
 
   // The options are checked now; the code that hashes and verifies loads on first use.

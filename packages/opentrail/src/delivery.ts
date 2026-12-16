@@ -5,6 +5,7 @@ import { OpentrailError } from "./errors";
 import { idTimestamp, maxIdAt, minIdAt } from "./id";
 import type { Duration, Logger, OpentrailPlugin, OpentrailSink } from "./plugin";
 import { fromStoredEvent } from "./stored";
+import { SPAN_STATUS_ERROR, type SpanLike, type TracerLike } from "./tracing";
 import type { AuditEvent, OpentrailAdapter, StoredEvent } from "./types";
 
 export interface DeliveryOptions {
@@ -25,6 +26,13 @@ export interface DeliveryOptions {
   lease?: Duration;
   /** The table of events a sink passed over, with `onRejected: "skip"`. Default `audit_dead_letter`. */
   deadLetterTableName?: string;
+  /**
+   * An OpenTelemetry tracer, such as `trace.getTracer("opentrail")`. Each
+   * batch a sink sends then runs in an `opentrail.delivery.send` span, with
+   * the sink, the number of events and the try as attributes, and a failure
+   * recorded on it. The receiver's HTTP call shows up inside it.
+   */
+  tracer?: TracerLike;
 }
 
 /** An event a sink passed over because its receiver refused it for good. */
@@ -192,6 +200,8 @@ interface Deps {
   ensureInit(): Promise<void>;
   /** Turns stored rows into the events a sink gets. Default: `fromStoredEvent`. */
   toEvents?: (rows: StoredEvent[]) => Promise<AuditEvent[]>;
+  /** Runs each send in a span. */
+  tracer?: TracerLike;
 }
 
 export function readMark(row: Record<string, unknown> | null, sinkId: string, logger?: Logger): DeliveryMark | null {
@@ -592,16 +602,26 @@ export function createDelivery(deps: Deps) {
       await save(mark);
     }
 
-    /** Sends `rows`; returns the error, if `send` threw. */
+    /** Sends `rows`; returns the error, if `send` threw. With a tracer, in a span of its own. */
     const send = async (rows: StoredEvent[], attempt: number): Promise<unknown> => {
-      try {
-        const events = deps.toEvents ? await deps.toEvents(rows) : rows.map((e) => fromStoredEvent(e));
-        await sink.send(events, { attempt });
-        return undefined;
-      } catch (error) {
-        // `undefined` means success here, so a thrown `undefined` becomes an error.
-        return error ?? new Error("send failed");
-      }
+      const attempted = async (span?: SpanLike): Promise<unknown> => {
+        try {
+          const events = deps.toEvents ? await deps.toEvents(rows) : rows.map((e) => fromStoredEvent(e));
+          await sink.send(events, { attempt });
+          return undefined;
+        } catch (error) {
+          // `undefined` means success here, so a thrown `undefined` becomes an error.
+          const failure = error ?? new Error("send failed");
+          span?.recordException(failure instanceof Error ? failure : String(failure));
+          span?.setStatus({ code: SPAN_STATUS_ERROR, message: errorText(failure) });
+          return failure;
+        } finally {
+          span?.end();
+        }
+      };
+      if (!deps.tracer) return attempted();
+      const attributes = { "opentrail.sink": plugin.id, "opentrail.events": rows.length, "opentrail.attempt": attempt };
+      return deps.tracer.startActiveSpan("opentrail.delivery.send", { attributes }, attempted);
     };
     // The mark holds up to MAX_RECENT ids, so it isn't written after every batch. A crash
     // before the next save sends those batches again, which at-least-once allows.
