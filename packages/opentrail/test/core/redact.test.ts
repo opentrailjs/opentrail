@@ -55,6 +55,18 @@ describe("redaction", () => {
     "dsn",
     "sentryDsn",
     "ssn",
+    // Added for S6 in the December 2026 review.
+    "backupCodes",
+    "backup_codes",
+    "recoveryCodes",
+    "recovery_code",
+    "sessionId",
+    "session_id",
+    "bearer",
+    "pin",
+    "pinCode",
+    "iban",
+    "payoutIban",
   ])("redacts %s by default", async (key) => {
     const out = await r.redactValue({ [key]: "s3cret" });
     expect(out[key]).toBe(REDACTED);
@@ -78,6 +90,12 @@ describe("redaction", () => {
     "lesson",
     "classes",
     "business",
+    "pinned",
+    "opinion",
+    "shipping",
+    "sessionCount",
+    "backupDate",
+    "recoveryEmail",
   ])("keeps %s", async (key) => {
     const out = await r.redactValue({ [key]: "visible" });
     expect(out[key]).toBe("visible");

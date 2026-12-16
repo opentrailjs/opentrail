@@ -94,7 +94,7 @@ Context uses AsyncLocalStorage, so it follows `await` and works in Node, Bun, De
 
 Before any event is written, Opentrail replaces sensitive values with `"[REDACTED]"`, at any depth in `changes` and `metadata`. It always runs, after every plugin, so nothing can turn it off by accident.
 
-These keys are hidden by default: `password`, `passwd`, `pwd`, `token`, `jwt`, `secret`, `apiKey`, `privateKey`, `authorization`, `cookie`, `otp`, `cardNumber`, `cvv`, `cvc`. A key matches when its words contain one of these, so `accessToken`, `api_key`, `X-Api-Key`, `passwordHash` and `newpassword` are all hidden, while `tokenizer` and `author` are not.
+These keys are hidden by default: `password`, `passwd`, `pwd`, `passphrase`, `token`, `jwt`, `bearer`, `secret`, `apiKey`, `accessKey`, `privateKey`, `credential`, `authorization`, `cookie`, `sessionId`, `otp`, `pin`, `backupCode`, `recoveryCode`, `cardNumber`, `cvv`, `cvc`, `iban`, `ssn`, `connectionString`, `dsn`. A key matches when its words contain one of these, so `accessToken`, `api_key`, `X-Api-Key`, `passwordHash` and `newpassword` are all hidden, while `tokenizer` and `author` are not.
 
 Add your own keys, for every event or for one target type:
 

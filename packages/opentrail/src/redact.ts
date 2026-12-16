@@ -31,6 +31,12 @@ export const DEFAULT_REDACT_KEYS = [
   "connectionString",
   "dsn",
   "ssn",
+  "backupCode",
+  "recoveryCode",
+  "sessionId",
+  "bearer",
+  "pin",
+  "iban",
 ] as const;
 
 /** A key to redact, or a key to store as a hash so a change still shows. */

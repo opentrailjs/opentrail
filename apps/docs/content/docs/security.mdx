@@ -31,7 +31,7 @@ Return `{ organizationId }` or `{ actorId }` for anything your customers can see
 
 ## Secrets in events
 
-Redaction always runs, after every plugin, on `changes` and `metadata` at any depth. The default keys cover passwords, tokens, secrets, API and private keys, authorization headers, cookies, one-time codes and card numbers, in any spelling: `accessToken`, `api_key`, `X-Api-Key`, `newpassword`. See [Concepts](/docs/concepts#redaction) for the list and how to add your own.
+Redaction always runs, after every plugin, on `changes` and `metadata` at any depth. The default keys cover passwords, tokens, secrets, API and private keys, credentials, authorization headers, cookies, session ids, one-time codes, PINs, two-factor backup codes, card and bank account numbers, social security numbers and database connection strings, in any spelling: `accessToken`, `api_key`, `X-Api-Key`, `newpassword`. See [Concepts](/docs/concepts#redaction) for the list and how to add your own.
 
 Redaction works on key names. A secret stored under an ordinary name (a `notes` field holding a password) is not hidden. Use `ignore` in `withAudit` or `opentrailExtension` for columns that should never be recorded, and add your own keys to `redact.keys`.
 
