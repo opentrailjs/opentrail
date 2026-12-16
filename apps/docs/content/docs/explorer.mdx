@@ -97,10 +97,19 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 CREATE INDEX audit_event_actor_name_trgm ON audit_event USING gin (lower(actor_name) gin_trgm_ops);
 ```
 
-Two limits to know:
+### How each database compares letters
 
-- With Prisma on SQLite, `%` and `_` in a search still match any text, because Prisma can't escape them there.
-- SQLite ignores case for the letters A to Z only. A search for "É" finds "É" but not "é".
+A search always finds the text as it was stored, and ignores the case of A to Z. Past that, Opentrail leaves the comparison to the database, so a search keeps its indexes and its rules for your language. They differ:
+
+| Database   | Case of other letters, such as É and é                                           | Accents: does "emile" find "Émile"?                                                                                                  | Also                                |
+| ---------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------- |
+| Postgres   | Ignored with a UTF-8 locale, such as `en_US.utf8`. With the `C` locale, it counts | No                                                                                                                                   |                                     |
+| MySQL      | Ignored                                                                          | In names, yes, with the default `utf8mb4_0900_ai_ci`. In the action, types and ids, no: Opentrail compares them exactly. With Prisma, yes there too | |
+| SQL Server | Ignored                                                                          | No, with the default `SQL_Latin1_General_CP1_CI_AS`                                                                                  | In names, "strasse" finds "Straße" |
+| SQLite     | Counts: "É" finds "É", not "é"                                                   | No                                                                                                                                   |                                     |
+| Memory     | Ignored                                                                          | No                                                                                                                                   |                                     |
+
+To change how names compare, change their columns' collation in your database.
 
 ## Your own design
 

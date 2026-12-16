@@ -134,7 +134,7 @@ const failed = await audit.query({ outcome: "failure" }); // only failures
 const found = await audit.query({ search: "inv-001" }); // in the action, actor and target ids and names
 ```
 
-`search` ignores case and takes up to 100 characters.
+`search` ignores case and takes up to 100 characters. Letters beyond A to Z and accents compare as your database compares them: see [how each database compares letters](/docs/explorer#how-each-database-compares-letters).
 
 ## Errors and transactions
 
