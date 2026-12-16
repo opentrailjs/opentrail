@@ -22,6 +22,8 @@ export {
   ChangeList,
   type ChangeListProps,
   type MessageRenderer,
+  RelativeTime,
+  type RelativeTimeProps,
 } from "./components";
 export {
   actorName,

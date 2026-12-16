@@ -7,7 +7,7 @@ import {
   type FeedParams,
   groupByTrace,
   type OpentrailClient,
-  relativeTime,
+  RelativeTime,
   useActivity,
 } from "opentrail/react";
 
@@ -70,13 +70,7 @@ function Item({
         {event.outcome === "failure" && (
           <span className="rounded bg-destructive/10 px-1.5 py-0.5 text-xs font-medium text-destructive">Failed</span>
         )}
-        <time
-          dateTime={event.occurredAt.toISOString()}
-          title={event.occurredAt.toLocaleString()}
-          className="text-xs text-muted-foreground"
-        >
-          {relativeTime(event.occurredAt)}
-        </time>
+        <RelativeTime date={event.occurredAt} className="text-xs text-muted-foreground" />
       </div>
       {event.changes && Object.keys(event.changes).length > 1 && (
         <ChangeList changes={event.changes} className="mt-1 space-y-0.5 text-xs text-muted-foreground" />

@@ -8,6 +8,7 @@ import {
   feedSearchParams,
   groupByTrace,
   OpentrailClientError,
+  RelativeTime,
   useActivity,
 } from "../../src/react";
 
@@ -40,6 +41,18 @@ function setup(authorize: Authorize | null = () => ({ all: true })) {
 }
 
 const invoice = { type: "invoice" as const, id: "inv_1", name: "INV-1" };
+
+describe("RelativeTime", () => {
+  it("says how long ago, from the time given or a clock that ticks each minute", () => {
+    const date = new Date("2026-01-01T10:00:00Z");
+    render(<RelativeTime date={date} now={new Date("2026-01-01T10:05:00Z")} className="when" />);
+    const time = screen.getByText("5 minutes ago");
+    expect(time.tagName).toBe("TIME");
+    expect(time.getAttribute("datetime")).toBe("2026-01-01T10:00:00.000Z");
+    expect(time.getAttribute("data-opentrail")).toBe("time");
+    expect(time.className).toBe("when");
+  });
+});
 
 describe("ActivityFeed", () => {
   it("renders the feed as sentences, newest first", async () => {

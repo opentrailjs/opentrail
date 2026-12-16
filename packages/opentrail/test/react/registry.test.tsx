@@ -1,5 +1,5 @@
 // The shadcn/ui components in registry/, which apps copy into their own code.
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ActivityFeed } from "../../registry/activity-feed";
 import { defineActions, memoryAdapter, opentrail } from "../../src/index";
@@ -26,6 +26,25 @@ function setup() {
 }
 
 describe("registry ActivityFeed", () => {
+  it("keeps the time since each event true as time passes", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { audit, client } = setup();
+      await audit.log({ action: "invoice.created", actor: abebe, target: invoice });
+      render(<ActivityFeed client={client} />);
+      const [item] = await screen.findAllByRole("listitem");
+      expect(item?.querySelector("time")?.textContent).toBe("just now");
+      // Let the clock's effect start before the time moves.
+      await act(async () => {});
+      act(() => {
+        vi.advanceTimersByTime(2 * 60_000);
+      });
+      expect(item?.querySelector("time")?.textContent).toBe("2 minutes ago");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("says in words that an event failed, not only by colour", async () => {
     const { audit, client } = setup();
     await audit.log({ action: "invoice.created", actor: abebe, target: invoice });

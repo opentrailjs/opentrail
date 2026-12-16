@@ -36,6 +36,23 @@ function useNow(): Date {
   return now;
 }
 
+export interface RelativeTimeProps {
+  date: Date;
+  /** The time to count from. Default now, updated once a minute. For tests and server rendering. */
+  now?: Date;
+  className?: string;
+}
+
+/** "5 minutes ago", kept true as time passes, with the full date and time on hover. */
+export function RelativeTime({ date, now, className }: RelativeTimeProps) {
+  const ticking = useNow();
+  return (
+    <time data-opentrail="time" dateTime={date.toISOString()} title={date.toLocaleString()} className={className}>
+      {relativeTime(date, now ?? ticking)}
+    </time>
+  );
+}
+
 export interface ChangeListProps {
   changes: Changes;
   className?: string;
@@ -84,7 +101,6 @@ export function ActivityItem({
   className,
   now,
 }: ActivityItemProps) {
-  const ticking = useNow();
   const segments = describeEvent(event, { ...(actions ? { actions } : {}), showTarget });
   const custom = messages?.[event.action];
   const actor = segments.find((s) => s.kind === "actor")?.text ?? "";
@@ -97,9 +113,7 @@ export function ActivityItem({
     <li data-opentrail="item" data-action={event.action} data-outcome={event.outcome} className={className}>
       <p data-opentrail="message">{custom ? custom(event, { actor, target }) : <Segments segments={segments} />}</p>
       {failed && <span data-opentrail="failed">Failed</span>}
-      <time data-opentrail="time" dateTime={event.occurredAt.toISOString()} title={event.occurredAt.toLocaleString()}>
-        {relativeTime(event.occurredAt, now ?? ticking)}
-      </time>
+      <RelativeTime date={event.occurredAt} {...(now ? { now } : {})} />
       {showChanges && changes && <ChangeList changes={changes} />}
     </li>
   );
