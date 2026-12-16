@@ -98,7 +98,7 @@ describe("kafkaProducer and kafkaSource", () => {
     await inApi(audit, () => producer.send({ topic: "invoice-jobs", messages: [{ value: "{}" }] }));
 
     const [record] = raw.sent;
-    expect(record?.messages[0]?.headers?.[CONTEXT_HEADER]).toMatch(/^v1\./);
+    expect(record?.messages[0]?.headers?.[CONTEXT_HEADER]).toMatch(/^v2\./);
 
     const eachMessage = kafkaSource(audit, async () => {
       await audit.log({ action: "invoice.paid", target: { type: "invoice", id: "inv_1" } });
@@ -193,7 +193,7 @@ describe("kafkaProducer and kafkaSource", () => {
     );
     const values = raw.sent.flatMap((t) => t.messages.map((m) => m.headers?.[CONTEXT_HEADER]));
     expect(values).toHaveLength(3);
-    for (const v of values) expect(v).toMatch(/^v1\./);
+    for (const v of values) expect(v).toMatch(/^v2\./);
 
     const handler = kafkaSource(audit, () => audit.log({ action: "invoice.paid" }));
     await handler(delivered(raw.sent[1] as Sent));
@@ -219,8 +219,29 @@ describe("kafkaProducer and kafkaSource", () => {
     await producer.connect();
     await producer.send({ topic: "jobs", messages: [{ value: "{}" }] });
     expect(raw.connected).toBe(true);
-    expect(raw.sent[0]?.messages[0]?.headers?.[CONTEXT_HEADER]).toMatch(/^v1\./);
+    expect(raw.sent[0]?.messages[0]?.headers?.[CONTEXT_HEADER]).toMatch(/^v2\./);
     expect(producer.connected).toBe(true);
+  });
+
+  it("makes the header for the audience it is given", async () => {
+    const { audit } = setup();
+    const raw = fakeProducer();
+    const producer = kafkaProducer(audit, raw, { audience: "billing-worker" });
+    await inApi(audit, () => producer.send({ topic: "invoice-jobs", messages: [{ value: "{}" }] }));
+    for (const [contextAudience, status] of [
+      ["billing-worker", "verified"],
+      [undefined, "wrong_audience"],
+      ["mail-worker", "wrong_audience"],
+    ] as const) {
+      const worker = opentrail({
+        database: memoryAdapter(),
+        contextSecret: SECRET,
+        logger: { warn: () => {} },
+        ...(contextAudience ? { contextAudience } : {}),
+      });
+      await kafkaSource(worker, () => worker.log({ action: "invoice.paid" }))(delivered(raw.sent[0] as Sent));
+      expect((await worker.query()).events[0]?.context?.contextHeader).toBe(status);
+    }
   });
 
   it("needs contextSecret", async () => {

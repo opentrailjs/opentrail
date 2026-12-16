@@ -1,28 +1,44 @@
 import { OpentrailError } from "./errors";
 import type { Actor, ActorType, ContextHeaderStatus, RequestContext } from "./types";
 
-/** The header that carries the signed context through a queue message or a call between services. */
+/** The header that carries the encrypted context through a queue message or a call between services. */
 export const CONTEXT_HEADER = "opentrail-context";
 
 /** Shortest secret accepted, in characters. 32 random characters is about 190 bits. */
 export const MIN_SECRET_LENGTH = 32;
 
-/** Default `contextMaxAge`, because a job can wait in a queue for a while. */
-export const DEFAULT_CONTEXT_MAX_AGE = "7d";
+/** Default `contextMaxAge`: a day, for a job that waits in a queue for a while. */
+export const DEFAULT_CONTEXT_MAX_AGE = "1d";
 
 /** A header older than this many seconds in the future is refused, to allow for small clock differences. */
 const CLOCK_SKEW = 60;
 
-const VERSION = "v1";
+const VERSION = "v2";
+/**
+ * Each header has its own key, made with HKDF from the secret and a random
+ * salt, so a key encrypts one header. One AES-GCM key with random IVs is
+ * only safe for 2^32 messages, which a busy queue can reach in weeks.
+ */
+const SALT_BYTES = 16;
+const IV_BYTES = 12;
+/** AES-GCM's tag. */
+const TAG_BYTES = 16;
+/** Longest audience or message binding, in characters. */
+const MAX_BINDING = 255;
 const ACTOR_TYPES: readonly ActorType[] = ["user", "system", "api_key", "agent"];
 
 /**
- * What the header carries. Short keys keep it small. It is signed, not
- * encrypted: anyone who sees the message can read the actor, organization and IP.
+ * What the header carries, encrypted with AES-GCM, so the actor,
+ * organization and IP can't be read on the way and nothing can be changed.
+ * Short keys keep it small.
  */
 interface Payload {
   /** Issued at, seconds since the epoch. */
   iat: number;
+  /** The `contextAudience` it was made for. */
+  aud?: string;
+  /** The message it was bound to. */
+  b?: string;
   a?: Actor;
   o?: string;
   r?: string;
@@ -36,11 +52,28 @@ export type HeaderValue = string | Uint8Array | ArrayBuffer | readonly (string |
 /** A `Headers` object, or a plain object of header values such as Kafka's or RabbitMQ's message headers. */
 export type HeaderSource = Headers | { readonly [key: string]: HeaderValue | unknown };
 
+/** Who a context header is for. */
+export interface ContextBinding {
+  /** The `contextAudience` of the service the header is for, such as `"billing-worker"`. */
+  audience?: string | undefined;
+  /** The message the header is for, such as a job id: the receiver passes the same `bind` to `withHeaders`. */
+  bind?: string | undefined;
+}
+
 export interface ContextSigner {
-  /** Signs the parts of a context that travel: actor, organization, request id, trace id and IP. */
-  sign(ctx: RequestContext): Promise<string>;
-  /** Checks a header value. Only a verified header returns a context. */
-  verify(value: string): Promise<{ status: ContextHeaderStatus; context?: RequestContext }>;
+  /** Encrypts the parts of a context that travel: actor, organization, request id, trace id and IP. */
+  sign(ctx: RequestContext, binding?: ContextBinding): Promise<string>;
+  /** Checks a header value against what the receiver expects. Only a verified header returns a context. */
+  verify(value: string, expected?: ContextBinding): Promise<{ status: ContextHeaderStatus; context?: RequestContext }>;
+}
+
+/** Checks an audience or message binding: a string of 1 to 255 characters, or left out. */
+export function checkBinding(value: unknown, name: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_BINDING) {
+    throw new OpentrailError("VALIDATION", `${name} must be a string of 1 to ${MAX_BINDING} characters.`);
+  }
+  return value;
 }
 
 const encoder = new TextEncoder();
@@ -113,68 +146,95 @@ export function normalizeSecrets(
 }
 
 /**
- * Signs and checks context headers with HMAC-SHA256 through Web Crypto, so it
- * runs in Node, Bun, Deno and Cloudflare Workers. The first secret signs; every
- * secret is accepted when checking, so a secret can be rotated without
- * rejecting messages already in a queue.
+ * Encrypts and checks context headers with AES-GCM through Web Crypto, so it
+ * runs in Node, Bun, Deno and Cloudflare Workers. Each header's key comes
+ * from a secret and the header's own salt through HKDF. The first secret
+ * encrypts; every one is tried when reading, so a secret can be rotated
+ * without refusing messages already in a queue.
  */
 export function createContextSigner(secrets: readonly string[], maxAgeMs: number): ContextSigner {
   if (!(maxAgeMs >= 1000)) throw new OpentrailError("CONFIG", "contextMaxAge must be at least 1s.");
   const maxAge = maxAgeMs / 1000;
-  let keys: Promise<CryptoKey[]> | undefined;
-  const getKeys = () => {
-    keys ??= Promise.all(
-      secrets.map((s) =>
-        crypto.subtle.importKey("raw", encoder.encode(s), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]),
-      ),
+  let bases: Promise<CryptoKey[]> | undefined;
+  const getBases = () => {
+    bases ??= Promise.all(
+      secrets.map((secret) => crypto.subtle.importKey("raw", encoder.encode(secret), "HKDF", false, ["deriveKey"])),
     );
-    return keys;
+    return bases;
   };
+  const headerKey = (base: CryptoKey, salt: Uint8Array<ArrayBuffer>) =>
+    crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt, info: encoder.encode("opentrail context header v2") },
+      base,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"],
+    );
   const now = () => Math.floor(Date.now() / 1000);
+  const aad = encoder.encode(VERSION);
 
   return {
-    async sign(ctx) {
+    async sign(ctx, binding) {
       const payload: Payload = { iat: now() };
+      const audience = checkBinding(binding?.audience, "audience");
+      const bind = checkBinding(binding?.bind, "bind");
+      if (audience !== undefined) payload.aud = audience;
+      if (bind !== undefined) payload.b = bind;
       if (ctx.actor) payload.a = ctx.actor;
       if (ctx.organizationId) payload.o = ctx.organizationId;
       if (ctx.requestId) payload.r = ctx.requestId;
       if (ctx.traceId) payload.t = ctx.traceId;
       if (ctx.ip) payload.ip = ctx.ip;
-      const body = toBase64Url(encoder.encode(JSON.stringify(payload)));
-      const signed = `${VERSION}.${body}`;
-      const [key] = await getKeys();
-      const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key as CryptoKey, encoder.encode(signed)));
-      return `${signed}.${toBase64Url(mac)}`;
+      const [base] = await getBases();
+      const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
+      const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
+      const sealed = new Uint8Array(
+        await crypto.subtle.encrypt(
+          { name: "AES-GCM", iv, additionalData: aad },
+          await headerKey(base as CryptoKey, salt),
+          encoder.encode(JSON.stringify(payload)),
+        ),
+      );
+      const out = new Uint8Array(SALT_BYTES + IV_BYTES + sealed.length);
+      out.set(salt);
+      out.set(iv, SALT_BYTES);
+      out.set(sealed, SALT_BYTES + IV_BYTES);
+      return `${VERSION}.${toBase64Url(out)}`;
     },
 
-    async verify(value) {
+    async verify(value, expected) {
       const parts = value.split(".");
-      if (parts.length !== 3 || parts[0] !== VERSION) return { status: "invalid" };
-      const [, body = "", macText = ""] = parts;
-      const mac = fromBase64Url(macText);
-      if (mac?.length !== 32) return { status: "invalid" };
-      const signed = encoder.encode(`${VERSION}.${body}`);
-      let ok = false;
-      for (const key of await getKeys()) {
-        // crypto.subtle.verify compares in constant time.
-        if (await crypto.subtle.verify("HMAC", key, mac, signed)) {
-          ok = true;
+      if (parts.length !== 2 || parts[0] !== VERSION) return { status: "invalid" };
+      const bytes = fromBase64Url(parts[1] ?? "");
+      if (!bytes || bytes.length <= SALT_BYTES + IV_BYTES + TAG_BYTES) return { status: "invalid" };
+      const salt = bytes.slice(0, SALT_BYTES);
+      const iv = bytes.subarray(SALT_BYTES, SALT_BYTES + IV_BYTES);
+      let plain: ArrayBuffer | undefined;
+      for (const base of await getBases()) {
+        try {
+          plain = await crypto.subtle.decrypt(
+            { name: "AES-GCM", iv, additionalData: aad },
+            await headerKey(base, salt),
+            bytes.subarray(SALT_BYTES + IV_BYTES),
+          );
           break;
+        } catch {
+          // Try the next secret.
         }
       }
-      if (!ok) return { status: "invalid" };
+      if (!plain) return { status: "invalid" };
 
       let payload: Payload;
       try {
-        const bytes = fromBase64Url(body);
-        if (!bytes) return { status: "invalid" };
-        payload = JSON.parse(decoder.decode(bytes)) as Payload;
+        payload = JSON.parse(decoder.decode(plain)) as Payload;
       } catch {
         return { status: "invalid" };
       }
       if (typeof payload !== "object" || payload === null || !Number.isInteger(payload.iat)) {
         return { status: "invalid" };
       }
+      if (payload.aud !== expected?.audience) return { status: "wrong_audience" };
+      if (payload.b !== expected?.bind) return { status: "wrong_message" };
       const age = now() - payload.iat;
       if (age < -CLOCK_SKEW) return { status: "invalid" };
       if (age > maxAge) return { status: "expired" };

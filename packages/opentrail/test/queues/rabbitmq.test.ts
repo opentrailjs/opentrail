@@ -140,6 +140,27 @@ describe("rabbitPublisher and rabbitSource", () => {
     expect(channel.calls[0]).toHaveLength(4);
   });
 
+  it("makes the header for the audience it is given", async () => {
+    const { audit } = setup();
+    const channel = fakeChannel();
+    const publisher = rabbitPublisher(audit, channel, { audience: "billing-worker" });
+    await inApi(audit, () => publisher.sendToQueue("invoice-jobs", Buffer.from("{}")));
+    for (const [contextAudience, status] of [
+      ["billing-worker", "verified"],
+      [undefined, "wrong_audience"],
+      ["mail-worker", "wrong_audience"],
+    ] as const) {
+      const worker = opentrail({
+        database: memoryAdapter(),
+        contextSecret: SECRET,
+        logger: { warn: () => {} },
+        ...(contextAudience ? { contextAudience } : {}),
+      });
+      await rabbitSource(worker, () => worker.log({ action: "invoice.paid" }))(channel.published[0] as FakeMessage);
+      expect((await worker.query()).events[0]?.context?.contextHeader).toBe(status);
+    }
+  });
+
   it("records a forged header as the system actor", async () => {
     const { audit } = setup();
     const claim = btoa(JSON.stringify({ iat: Math.floor(Date.now() / 1000), a: { type: "user", id: "admin" } }));

@@ -21,8 +21,13 @@ export interface Target<T extends string = string> {
 /** Field-level before and after values. */
 export type Changes = Record<string, { before: unknown; after: unknown }>;
 
-/** How a context header from another process checked out. */
-export type ContextHeaderStatus = "verified" | "invalid" | "expired";
+/**
+ * How a context header from another process checked out: `verified`;
+ * `invalid` (changed, malformed or made with another secret); `expired`
+ * (older than `contextMaxAge`); `wrong_audience` (made for another
+ * `contextAudience`); or `wrong_message` (bound to another message).
+ */
+export type ContextHeaderStatus = "verified" | "invalid" | "expired" | "wrong_audience" | "wrong_message";
 
 /** Where an event came from. */
 export interface EventContext {

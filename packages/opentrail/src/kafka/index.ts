@@ -73,8 +73,16 @@ export interface KafkaProducerLike {
   sendBatch?(batch: { topicMessages?: { topic: string; messages: KafkaOutgoingMessageLike[] }[] }): Promise<unknown>;
 }
 
+export interface KafkaProducerOptions {
+  /**
+   * The `contextAudience` of the workers that read these messages, such as
+   * `"billing-worker"`. The header then works only there.
+   */
+  audience?: string;
+}
+
 /**
- * Returns the producer with `send` and `sendBatch` changed to add the signed
+ * Returns the producer with `send` and `sendBatch` changed to add the encrypted
  * `opentrail-context` header to every message, so a worker that reads them
  * with `kafkaSource` logs the same actor and trace. Everything else on the
  * producer works as before, and your own headers are kept. Sends you don't
@@ -86,11 +94,15 @@ export interface KafkaProducerLike {
  * await producer.send({ topic: "invoice-jobs", messages: [{ value: JSON.stringify(job) }] });
  * ```
  */
-export function kafkaProducer<T extends KafkaProducerLike>(audit: QueueAudit, producer: T): T {
+export function kafkaProducer<T extends KafkaProducerLike>(
+  audit: QueueAudit,
+  producer: T,
+  { audience }: KafkaProducerOptions = {},
+): T {
   const withHeader = (messages: KafkaOutgoingMessageLike[], value: string) =>
     messages.map((m) => ({ ...m, headers: mergeContextHeader(m.headers, value) }));
 
-  const header = async () => (await audit.contextHeaders())[CONTEXT_HEADER];
+  const header = async () => (await audit.contextHeaders({ audience }))[CONTEXT_HEADER];
   // Signing the header must not change the order sends reach the producer in.
   const inOrder = inCallOrder();
 

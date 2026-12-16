@@ -31,7 +31,7 @@ A feature only helps once you turn it on. The last column names the page that sh
 | Redaction, hash mode, IP truncation | C1.1, P4.2 | 8.11 | 164.502(b) | Art. 5(1)(c), Art. 25 | [Concepts](/docs/concepts#redaction) |
 | Append-only guard | CC6.1, CC7.2 | 8.15, 5.33 | 164.312(c)(1) | Art. 5(1)(f) | [Tamper-evident log](/docs/tamper-evident#the-append-only-guard) |
 | Signed checkpoints and `opentrail verify` | CC7.2, CC4.1 | 8.15, 5.28, 5.33 | 164.312(c)(2) | Art. 5(1)(f) | [Tamper-evident log](/docs/tamper-evident) |
-| Signed context headers and webhooks | CC6.7 | 8.24 | 164.312(e)(2)(i) | Art. 32 | [Queues](/docs/queues), [Delivery](/docs/delivery#webhook-sink) |
+| Encrypted context headers and signed webhooks | CC6.7 | 8.24 | 164.312(e)(2)(i) | Art. 32 | [Queues](/docs/queues), [Delivery](/docs/delivery#webhook-sink) |
 | Retention with `prune()` | C1.2, P4.2, P4.3 | 5.33, 8.10 | | Art. 5(1)(e) | [Retention](/docs/retention) |
 | Legal holds | | 5.28, 5.33 | | | [Retention](/docs/retention#legal-holds) |
 | Per-person encryption and `erase()` | P4.3 | 5.34, 8.10 | | Art. 17, Art. 25, Art. 32 | [Personal data](/docs/personal-data) |
@@ -73,7 +73,7 @@ These are the audit-log questions that come up most in security questionnaires, 
 - **CC7.4** (incident response): trace ids and export give you the record of what happened during an incident, and legal holds keep it from being removed.
 - **CC6.1** (logical access security): reads need `authorize`, the guard blocks edits to the log, and the S3 archive with Object Lock keeps a copy nobody can change.
 - **CC6.2 and CC6.3** (granting, changing and removing access): member added, member removed and role changed events show when access changed and who changed it.
-- **CC6.7** (moving information): context headers and webhook payloads are signed with HMAC-SHA256, so a queue or a receiver can check they weren't changed on the way.
+- **CC6.7** (moving information): context headers are encrypted with AES-GCM and webhook payloads are signed with HMAC-SHA256, so a queue or a receiver can check they weren't changed on the way, and nobody on the way can read who a context header names.
 - **CC8.1** (change management): row changes with before and after values show who changed a record. It covers data in your app, not deployments of your code.
 - **CC4.1** (evaluating controls): `opentrail verify` is a check an auditor can run, and export gives them the events to sample.
 - **C1.1, C1.2, P4.2 and P4.3** (keeping and disposing of confidential and personal information): redaction keeps secrets out, and retention removes events once they are past `keep`.
@@ -123,7 +123,7 @@ The Security Rule applies when your app creates, receives, keeps or sends electr
 - **164.308(a)(4)(ii)(C) Access establishment and modification** (addressable): membership and role change events.
 - **164.312(a)(1) Access control** (standard): reads of the log need `authorize`.
 - **164.312(c)(1) Integrity** and **164.312(c)(2) Mechanism to authenticate ePHI** (addressable): row changes record who changed a record and how, and checkpoints with `opentrail verify` show the log itself wasn't changed.
-- **164.312(e)(2)(i) Integrity controls** for transmission (addressable): signed context headers and signed webhooks.
+- **164.312(e)(2)(i) Integrity controls** for transmission (addressable): encrypted context headers and signed webhooks.
 - **164.502(b) Minimum necessary** (Privacy Rule): redaction and `ignore` keep fields out of events, and `hide` in `authorize` keeps them from readers who don't need them.
 
 ### What you still do

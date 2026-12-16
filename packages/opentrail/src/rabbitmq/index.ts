@@ -125,7 +125,7 @@ export interface RabbitPublishChannel<C extends Uint8Array = Uint8Array> {
 }
 
 export interface RabbitPublisher<C extends Uint8Array = Uint8Array> {
-  /** `channel.publish` with the signed context header added. Resolves to what amqplib returns. */
+  /** `channel.publish` with the encrypted context header added. Resolves to what amqplib returns. */
   publish(
     exchange: string,
     routingKey: string,
@@ -133,7 +133,7 @@ export interface RabbitPublisher<C extends Uint8Array = Uint8Array> {
     options?: RabbitPublishOptions,
     callback?: (err: unknown, ok: unknown) => void,
   ): Promise<boolean>;
-  /** `channel.sendToQueue` with the signed context header added. Resolves to what amqplib returns. */
+  /** `channel.sendToQueue` with the encrypted context header added. Resolves to what amqplib returns. */
   sendToQueue(
     queue: string,
     content: C,
@@ -142,8 +142,16 @@ export interface RabbitPublisher<C extends Uint8Array = Uint8Array> {
   ): Promise<boolean>;
 }
 
+export interface RabbitPublisherOptions {
+  /**
+   * The `contextAudience` of the workers that read these messages, such as
+   * `"billing-worker"`. The header then works only there.
+   */
+  audience?: string;
+}
+
 /**
- * Returns `publish` and `sendToQueue` for the channel that add the signed
+ * Returns `publish` and `sendToQueue` for the channel that add the encrypted
  * `opentrail-context` header to every message, so a worker that reads them
  * with `rabbitSource` logs the same actor and trace. Your own headers are kept.
  * They resolve to the `boolean` amqplib returns, which says whether to wait
@@ -158,9 +166,10 @@ export interface RabbitPublisher<C extends Uint8Array = Uint8Array> {
 export function rabbitPublisher<C extends Uint8Array>(
   audit: QueueAudit,
   channel: RabbitPublishChannel<C>,
+  { audience }: RabbitPublisherOptions = {},
 ): RabbitPublisher<C> {
   const withHeader = async (options: RabbitPublishOptions | undefined): Promise<RabbitPublishOptions> => {
-    const value = (await audit.contextHeaders())[CONTEXT_HEADER];
+    const value = (await audit.contextHeaders({ audience }))[CONTEXT_HEADER];
     return { ...options, headers: mergeContextHeader(options?.headers, value) };
   };
   type Call = (...args: unknown[]) => boolean;

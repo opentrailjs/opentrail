@@ -4,7 +4,7 @@ description: Keep the person who started the work on every event a Kafka consume
 icon: Waypoints
 ---
 
-`opentrail/kafka` adds the signed context header to the messages you send and checks it in the consumer, so a worker's events show the person who started the work and share the API call's trace id. It works with [KafkaJS](https://kafka.js.org) and with Confluent's [KafkaJS-compatible client](https://github.com/confluentinc/confluent-kafka-javascript), which you install yourself. Opentrail doesn't depend on either.
+`opentrail/kafka` adds the encrypted context header to the messages you send and checks it in the consumer, so a worker's events show the person who started the work and share the API call's trace id. It works with [KafkaJS](https://kafka.js.org) and with Confluent's [KafkaJS-compatible client](https://github.com/confluentinc/confluent-kafka-javascript), which you install yourself. Opentrail doesn't depend on either.
 
 <Install packages="opentrail kafkajs" />
 
@@ -35,6 +35,8 @@ export const POST = withOpentrail(audit, async (_req, { params }: { params: Prom
 ```
 
 Sends you don't await reach the producer in the order you made them, as without the wrapper. Everything else on the producer works as before. An `opentrail-context` header already on a message is replaced, so a job a worker passes on carries the worker's context, never an old one.
+
+To make the header work only in one service, name that service's `contextAudience`: `kafkaProducer(audit, kafka.producer(), { audience: "billing-worker" })`. See [Who a header is for](/docs/queues#who-a-header-is-for).
 
 ## Consume
 

@@ -4,7 +4,7 @@ description: Keep the person who started some work on every event, through Kafka
 icon: Workflow
 ---
 
-An API call often hands work to a queue. Without help, the worker's events say "system", and nothing links them to the request that started them. Opentrail carries the context across in one signed header, so the worker's events get the same actor, organization, request id and trace id.
+An API call often hands work to a queue. Without help, the worker's events say "system", and nothing links them to the request that started them. Opentrail carries the context across in one encrypted header, so the worker's events get the same actor, organization, request id and trace id.
 
 ## Set a secret
 
@@ -17,7 +17,7 @@ export const audit = opentrail({
 });
 ```
 
-The header is signed with HMAC-SHA256, so a message can't claim to come from someone else. To rotate the secret, pass a list: the first one signs, and all of them are accepted, so messages already in the queue keep working.
+The header is encrypted with AES-GCM, with a new key for each message made from the secret, so a message can't claim to come from someone else, and nobody who sees the message can read the actor, organization or IP in it. To rotate the secret, pass a list: the first one encrypts, and all of them are tried, so messages already in the queue keep working.
 
 ```ts
 contextSecret: [process.env.AUDIT_CONTEXT_SECRET_NEW, process.env.AUDIT_CONTEXT_SECRET_OLD],
@@ -50,6 +50,32 @@ await queue.add("pay-invoice", { invoiceId, headers: await audit.contextHeaders(
 
 The header holds the actor, organization, request id, trace id and IP, and stays under 1 KB. With `ip: "off"` the IP is left out; with `ip: "truncate"` it is shortened first.
 
+## Who a header is for
+
+Anyone who sees a header could copy it onto another message. Two options keep a copied header from working:
+
+- **`audience`** names the service the header is for. The service sets the same name as `contextAudience`, and refuses headers made for any other name, or for none:
+
+  ```ts
+  // The API
+  const headers = await audit.contextHeaders({ audience: "billing-worker" });
+
+  // The billing worker
+  export const audit = opentrail({ database, contextSecret, contextAudience: "billing-worker" });
+  ```
+
+- **`bind`** ties the header to one message, such as a job id. The worker passes the same value to `withHeaders`:
+
+  ```ts
+  await queue.add("pay-invoice", { invoiceId, headers: await audit.contextHeaders({ bind: jobId }) }, { jobId });
+
+  new Worker("payments", (job) =>
+    audit.withHeaders(job.data.headers, () => payInvoice(job.data.invoiceId), { bind: job.id }),
+  );
+  ```
+
+A service that sets `contextAudience` only takes headers made for it, so set it on every worker and name it when you make headers.
+
 In the worker, `audit.withHeaders(headers, fn, { source })` checks the header and runs `fn` with that context. Every event inside, including the row changes `withAudit` records, gets the original actor:
 
 ```ts
@@ -65,12 +91,14 @@ It accepts a `Headers` object or a plain object of header values, as strings or 
 
 | Header                                   | Actor on the events         | `context.contextHeader` |
 | ---------------------------------------- | --------------------------- | ----------------------- |
-| Signed with a listed secret, not too old | The original actor          | `"verified"`            |
-| Changed, malformed or signed elsewhere   | `{ type: "system", id: "system" }` | `"invalid"`      |
-| Older than `contextMaxAge` (default `"7d"`) | `{ type: "system", id: "system" }` | `"expired"`      |
+| Made with a listed secret, not too old | The original actor          | `"verified"`            |
+| Changed, malformed or made with another secret | `{ type: "system", id: "system" }` | `"invalid"`      |
+| Older than `contextMaxAge` (default `"1d"`) | `{ type: "system", id: "system" }` | `"expired"`      |
+| Made for another `audience`, or for none when `contextAudience` is set | `{ type: "system", id: "system" }` | `"wrong_audience"` |
+| Bound to another message, or `bind` given on one side only | `{ type: "system", id: "system" }` | `"wrong_message"` |
 | Missing                                  | The worker's own context    | not set                 |
 
-A refused header also logs a warning. Set `contextMaxAge` to a duration such as `"14d"` if jobs can wait longer than a week, or `"5m"` for a shorter window. A plain number is milliseconds.
+A refused header also logs a warning. Set `contextMaxAge` to a duration such as `"7d"` if jobs can wait longer than a day, or `"5m"` for a shorter window. Headers made by Opentrail versions before the encrypted header are refused as `"invalid"`. A plain number is milliseconds.
 
 ## Trace ids
 

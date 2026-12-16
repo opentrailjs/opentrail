@@ -4,7 +4,7 @@ description: Keep the person who started the work on every event a RabbitMQ cons
 icon: Rabbit
 ---
 
-`opentrail/rabbitmq` adds the signed context header to the messages you publish and checks it in the consumer, so a worker's events show the person who started the work and share the API call's trace id. It works with [amqplib](https://amqp-node.github.io/amqplib/), which you install yourself. Opentrail doesn't depend on it.
+`opentrail/rabbitmq` adds the encrypted context header to the messages you publish and checks it in the consumer, so a worker's events show the person who started the work and share the API call's trace id. It works with [amqplib](https://amqp-node.github.io/amqplib/), which you install yourself. Opentrail doesn't depend on it.
 
 <Install packages="opentrail amqplib" />
 
@@ -31,6 +31,8 @@ await publisher.publish("billing", "invoice.pay", Buffer.from(JSON.stringify(job
 ```
 
 They resolve to the `boolean` amqplib returns, which says whether to wait for the channel's `drain` event. On a confirm channel, pass the callback as the last argument as usual. Calls you don't await reach the channel in the order you made them, as they do with amqplib.
+
+To make the header work only in one service, name that service's `contextAudience`: `rabbitPublisher(audit, channel, { audience: "billing-worker" })`. See [Who a header is for](/docs/queues#who-a-header-is-for).
 
 ## Consume
 

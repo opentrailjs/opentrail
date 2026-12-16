@@ -69,7 +69,7 @@ With Prisma use `prismaAdapter(prisma)` from `opentrail/prisma`, and with Kysely
 - **Request context for free.** Set the actor, IP and request id once per request; every `log()` inside picks them up.
 - **Append-only.** Events are never updated. They are only deleted by `prune()` under your retention policy, which logs what it removed, never removes an event a sink hasn't sent yet and, with checkpoints on, leaves a signed record. `opentrail guard` writes database triggers that refuse every other edit, on Postgres, MySQL, SQLite and SQL Server.
 - **Pluggable.** Plugins can change, enrich or drop events before they are written, and react after. `definePlugin` types them.
-- **Follows the work.** A signed header carries the actor and trace id through Kafka, RabbitMQ or any queue, so a worker's events show who started the work.
+- **Follows the work.** An encrypted header carries the actor and trace id through Kafka, RabbitMQ or any queue, so a worker's events show who started the work.
 - **For security teams.** Sinks for Datadog, Splunk, S3, webhooks, Kafka and RabbitMQ, in OCSF or CloudEvents; signed checkpoints and `opentrail verify`; retention, export and legal holds; per-person erasure; and a log explorer your customers can search.
 
 ### One package
@@ -207,7 +207,7 @@ import { opentrailMcp } from "opentrail/agent";
 opentrailMcp(audit, mcpServer, { agent: { id: "billing-mcp", name: "Billing assistant" } });
 
 // Through a queue: the worker's events keep the person who started the work
-const producer = kafkaProducer(audit, kafka.producer()); // adds a header signed with contextSecret
+const producer = kafkaProducer(audit, kafka.producer()); // adds a header encrypted with contextSecret
 await consumer.run({ eachMessage: kafkaSource(audit, ({ message }) => payInvoice(message)) });
 ```
 

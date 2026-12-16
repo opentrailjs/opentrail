@@ -23,7 +23,7 @@ interface AuditEvent {
     requestId?: string;
     traceId?: string;
     source?: string;
-    contextHeader?: "verified" | "invalid" | "expired"; // set inside audit.withHeaders
+    contextHeader?: "verified" | "invalid" | "expired" | "wrong_audience" | "wrong_message"; // set inside audit.withHeaders
   };
   organizationId?: string; // the tenant: every query can be scoped by it
   metadata?: Record<string, unknown>;

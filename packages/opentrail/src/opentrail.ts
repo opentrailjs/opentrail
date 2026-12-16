@@ -37,6 +37,8 @@ import { ERASE_ACTION, type PersonalDataOptions, resolvePersonalDataOptions } fr
 import type { Duration, Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
 import {
   CONTEXT_HEADER,
+  type ContextBinding,
+  checkBinding,
   createContextSigner,
   DEFAULT_CONTEXT_MAX_AGE,
   generateTraceId,
@@ -57,6 +59,7 @@ import type {
   ActorType,
   AuditEvent,
   Changes,
+  ContextHeaderStatus,
   EventContext,
   FieldValue,
   NormalizedQuery,
@@ -94,14 +97,23 @@ export interface OpentrailOptions {
   /** Where `audit.handler` is mounted. Default `"/api/audit"`. */
   basePath?: string;
   /**
-   * Signs the context header that `contextHeaders()` makes and `withHeaders()`
-   * checks, so a queue message can't claim to come from someone else. At least
+   * Encrypts the context header that `contextHeaders()` makes and
+   * `withHeaders()` checks, so a queue message can't claim to come from
+   * someone else and nobody on the way can read who it came from. At least
    * 32 characters; every service that shares the queue needs the same one.
-   * Pass a list to rotate: the first one signs, all of them are accepted.
+   * Pass a list to rotate: the first one encrypts, all of them are tried.
    */
   contextSecret?: string | readonly string[];
-  /** How long a context header stays valid, e.g. `"14d"`. Default `"7d"`. */
+  /** How long a context header stays valid, e.g. `"7d"`. Default `"1d"`. */
   contextMaxAge?: Duration;
+  /**
+   * The name this service takes context headers for, such as
+   * `"billing-worker"`. `withHeaders()` then accepts only headers made with
+   * `contextHeaders({ audience: "billing-worker" })`; without it, only headers
+   * made with no audience. So a header taken from one service's messages
+   * doesn't work on another's.
+   */
+  contextAudience?: string;
   /** How `audit.deliver()` sends events to sink plugins. */
   delivery?: DeliveryOptions;
   /**
@@ -139,10 +151,27 @@ export interface ExportOptions<A extends string = string> extends Omit<QueryInpu
   max?: number;
 }
 
+/** Why `withHeaders` refused a header, for its warning. */
+const REFUSED: Record<Exclude<ContextHeaderStatus, "verified">, string> = {
+  invalid: "that is invalid",
+  expired: "that has expired",
+  wrong_audience: "made for another audience",
+  wrong_message: "bound to another message",
+};
+
 export interface WithHeadersOptions {
   /** `context.source` for events inside, e.g. `"queue:invoice-jobs"`. */
   source?: string;
+  /**
+   * The message the header must be bound to: the `bind` the sender passed to
+   * `contextHeaders()`, such as a job id. A header bound to another message,
+   * or to none when this is set, is refused.
+   */
+  bind?: string;
 }
+
+/** Who a header from `contextHeaders()` is for. */
+export type ContextHeaderOptions = ContextBinding;
 
 type ActionsOf<O> = O extends { actions: infer A extends ActionMap } ? A : Record<never, never>;
 type StrictOf<O> = O extends { strictActions: true } ? true : false;
@@ -239,13 +268,15 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
   /**
    * Returns the `opentrail-context` header for a queue message or a call to
    * another service: the current actor, organization, request id, trace id
-   * and IP, signed with `contextSecret`.
+   * and IP, encrypted with `contextSecret`. `audience` names the service it
+   * is for (its `contextAudience`), and `bind` the message, such as a job id.
    *
    * ```ts
-   * await producer.send({ topic: "jobs", messages: [{ value, headers: await audit.contextHeaders() }] });
+   * const headers = await audit.contextHeaders({ audience: "billing-worker", bind: jobId });
+   * await producer.send({ topic: "jobs", messages: [{ key: jobId, value, headers }] });
    * ```
    */
-  contextHeaders(): Promise<Record<typeof CONTEXT_HEADER, string>>;
+  contextHeaders(opts?: ContextHeaderOptions): Promise<Record<typeof CONTEXT_HEADER, string>>;
   /**
    * Checks the context header in `headers` and runs `fn` with that context,
    * so events in a worker get the person who started the work. The header's
@@ -536,6 +567,13 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   const redactor = createRedactor(options.redact);
   const ipMode = options.ip ?? "full";
   const secrets = normalizeSecrets(options.contextSecret);
+  const contextAudience = (() => {
+    try {
+      return checkBinding(options.contextAudience, "contextAudience");
+    } catch (error) {
+      throw new OpentrailError("CONFIG", (error as Error).message);
+    }
+  })();
   const signer = secrets
     ? createContextSigner(secrets, parseDuration(options.contextMaxAge ?? DEFAULT_CONTEXT_MAX_AGE, "contextMaxAge"))
     : undefined;
@@ -971,12 +1009,12 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     },
     withContext: (ctx, fn) => store.run(ctx, fn),
     context: () => store.get(),
-    async contextHeaders() {
+    async contextHeaders(opts) {
       const s = requireSigner("contextHeaders()");
       const ctx = store.get() ?? {};
       let ip = ipMode === "off" ? undefined : ctx.ip;
       if (ip !== undefined && ipMode === "truncate") ip = truncateIp(ip);
-      const value = await s.sign({ ...ctx, ip, traceId: ctx.traceId ?? generateTraceId() });
+      const value = await s.sign({ ...ctx, ip, traceId: ctx.traceId ?? generateTraceId() }, opts);
       return { [CONTEXT_HEADER]: value };
     },
     async withHeaders<T>(
@@ -990,13 +1028,13 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       // A header replaces the outer context: nothing outside may fill in what it left out.
       let restored: RequestContext | undefined;
       if (value !== undefined) {
-        const result = await s.verify(value);
+        const result = await s.verify(value, { audience: contextAudience, bind: checkBinding(opts?.bind, "bind") });
         if (result.status === "verified") {
           restored = { ...result.context, contextHeader: "verified" };
           restored.actor ??= { ...SYSTEM_ACTOR };
         } else {
           restored = { actor: { ...SYSTEM_ACTOR }, contextHeader: result.status };
-          logger.warn(`[opentrail] Ignored a context header that is ${result.status}; events use the system actor.`);
+          logger.warn(`[opentrail] Ignored a context header ${REFUSED[result.status]}; events use the system actor.`);
         }
       }
       const extra: RequestContext = { traceId: restored?.traceId ?? outer?.traceId ?? generateTraceId() };

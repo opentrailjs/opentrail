@@ -48,6 +48,7 @@ export { generateId, idTimestamp, isEventId, minIdAt } from "./id";
 export { identifier, MAX_IDENTIFIER } from "./identifier";
 export {
   type ActionName,
+  type ContextHeaderOptions,
   EXPORT_ACTION,
   type ExportOptions,
   type LogInput,
