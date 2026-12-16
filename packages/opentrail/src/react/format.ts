@@ -34,7 +34,7 @@ export function humanize(key: string): string {
     .toLowerCase();
 }
 
-/** The actor's display name. */
+/** The actor's display name, or for a person with no name, their id: `"User u_1"`. */
 export function actorName(event: Pick<AuditEvent, "actor"> & Partial<Pick<AuditEvent, "erased">>): string {
   const { actor } = event;
   if (actor.name) return actor.name;
@@ -46,6 +46,8 @@ export function actorName(event: Pick<AuditEvent, "actor"> & Partial<Pick<AuditE
       return "An API key";
     case "agent":
       return "An agent";
+    case "user":
+      return `User ${actor.id}`;
     default:
       return "Someone";
   }
@@ -120,7 +122,9 @@ type Builder = (event: AuditEvent, actor: Segment, target: Segment[]) => Segment
 
 /** The wording for the actions the Better Auth plugin records. */
 const builtIn: Record<string, Builder> = {
-  "user.signed_up": (_e, actor) => [actor, text(" signed up")],
+  // An admin who creates a user is the actor, and the new user the target.
+  "user.signed_up": (e, actor, target) =>
+    isSelf(e) || !e.target ? [actor, text(" signed up")] : [actor, text(" created an account for "), ...target],
   "user.signed_in": (e, actor) =>
     e.outcome === "failure"
       ? e.actor.id === "unknown"
@@ -216,18 +220,38 @@ function generic(event: AuditEvent, actor: Segment, target: Segment[], showTarge
 }
 
 /**
+ * "Sara (on behalf of Abebe) updated invoice INV-1": the person the actor acted
+ * for, after the actor. Named when they are the event's target, else by id.
+ */
+function onBehalf(event: AuditEvent, sentence: Segment[]): Segment[] {
+  const id = event.actor.onBehalfOf;
+  const at = sentence.findIndex((s) => s.kind === "actor");
+  if (!id || at === -1) return sentence;
+  const t = event.target;
+  const name = t?.type === "user" && t.id === id && t.name ? t.name : `user ${id}`;
+  return [
+    ...sentence.slice(0, at + 1),
+    text(" (on behalf of "),
+    { kind: "actor", text: name },
+    text(")"),
+    ...sentence.slice(at + 1),
+  ];
+}
+
+/**
  * The sentence for one event, in pieces. The message from `defineActions` wins,
  * then the built-in wording for auth events, then a sentence built from the action name.
  */
 export function describeEvent(event: AuditEvent, options: DescribeOptions = {}): Segment[] {
   const showTarget = options.showTarget ?? true;
   const template = options.actions?.[event.action]?.message;
-  if (template) return fromTemplate(template, event);
+  if (template) return onBehalf(event, fromTemplate(template, event));
   const actor: Segment = { kind: "actor", text: actorName(event) };
   const build = builtIn[event.action];
   // Auth events happen to people, so they always name the person: "Abebe removed Sara".
-  if (build) return build(event, actor, event.target ? [{ kind: "target", text: targetName(event) }] : []);
-  return generic(event, actor, targetPart(event, showTarget), showTarget);
+  if (build)
+    return onBehalf(event, build(event, actor, event.target ? [{ kind: "target", text: targetName(event) }] : []));
+  return onBehalf(event, generic(event, actor, targetPart(event, showTarget), showTarget));
 }
 
 /** The sentence for one event as plain text, e.g. `"Abebe changed price from 100 to 120"`. */

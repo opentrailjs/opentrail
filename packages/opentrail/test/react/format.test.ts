@@ -63,6 +63,7 @@ describe("formatEvent", () => {
     const other = { type: "user", id: sara.id, name: "Sara" };
     const cases: [Partial<AuditEvent> & Pick<AuditEvent, "action">, string][] = [
       [{ action: "user.signed_up", target: self }, "Abebe signed up"],
+      [{ action: "user.signed_up", actor: sara, target: self }, "Sara created an account for Abebe"],
       [{ action: "user.signed_in", target: self }, "Abebe signed in"],
       [{ action: "user.signed_in", outcome: "failure", target: self }, "Failed sign-in for Abebe"],
       [
@@ -106,9 +107,32 @@ describe("formatEvent", () => {
     for (const [partial, sentence] of cases) expect(formatEvent(ev(partial))).toBe(sentence);
   });
 
-  it("falls back to a neutral name when the actor has none", () => {
-    expect(formatEvent(ev({ action: "user.signed_in", actor: { type: "user", id: "u_x" } }))).toBe("Someone signed in");
+  it("names a person with no name by their id, and other actors in general", () => {
+    expect(formatEvent(ev({ action: "user.signed_in", actor: { type: "user", id: "u_x" } }))).toBe(
+      "User u_x signed in",
+    );
     expect(formatEvent(ev({ action: "key.used", actor: { type: "api_key", id: "k" } }))).toBe("An API key used key");
+  });
+});
+
+describe("formatEvent on someone's behalf", () => {
+  const invoice = { type: "invoice", id: "inv_1", name: "INV-1" };
+  const forAbebe = { ...sara, onBehalfOf: abebe.id };
+
+  it("says whose behalf the actor acted on", () => {
+    expect(formatEvent(ev({ action: "invoice.deleted", actor: forAbebe, target: invoice }))).toBe(
+      "Sara (on behalf of user u_abebe) deleted invoice INV-1",
+    );
+    expect(
+      formatEvent(ev({ action: "user.email_changed", actor: forAbebe, target: { ...abebe } }), { showTarget: false }),
+    ).toBe("Sara (on behalf of Abebe) changed the email of Abebe");
+  });
+
+  it("says it in a message from defineActions too", () => {
+    const actions = { "invoice.sent": { message: "{actor} sent invoice {target}" } };
+    expect(formatEvent(ev({ action: "invoice.sent", actor: forAbebe, target: invoice }), { actions })).toBe(
+      "Sara (on behalf of user u_abebe) sent invoice INV-1",
+    );
   });
 });
 
@@ -129,7 +153,7 @@ describe("formatValue", () => {
 describe("actorName", () => {
   it("names an erased person without their name", () => {
     const actor = { type: "user" as const, id: "user_1" };
-    expect(actorName({ actor })).toBe("Someone");
+    expect(actorName({ actor })).toBe("User user_1");
     expect(actorName({ actor, erased: ["actor"] })).toBe("An erased person");
     expect(actorName({ actor: { ...actor, name: "Ada" }, erased: ["target"] })).toBe("Ada");
   });
