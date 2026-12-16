@@ -1,7 +1,8 @@
 // The shadcn/ui components in registry/, which apps copy into their own code.
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ActivityFeed } from "../../registry/activity-feed";
+import { LogExplorer } from "../../registry/log-explorer";
 import { defineActions, memoryAdapter, opentrail } from "../../src/index";
 import { createOpentrailClient } from "../../src/react";
 
@@ -11,7 +12,7 @@ const actions = defineActions({ "invoice.created": { target: "invoice" }, "invoi
 const abebe = { type: "user" as const, id: "u_abebe", name: "Abebe" };
 const invoice = { type: "invoice" as const, id: "inv_1", name: "INV-1" };
 
-function setup() {
+function feedSetup() {
   const audit = opentrail({
     database: memoryAdapter(),
     actions,
@@ -25,11 +26,36 @@ function setup() {
   return { audit, client };
 }
 
+describe("registry LogExplorer", () => {
+  async function setup() {
+    const { audit, client } = feedSetup();
+    for (let i = 0; i < 4; i++) await audit.log({ action: "invoice.created", actor: abebe, target: invoice });
+    return { client };
+  }
+  const rows = () => screen.getAllByRole("row").slice(1);
+
+  it("moves focus to the details it opens, named in the row's aria-controls, and back when they close", async () => {
+    const { client } = await setup();
+    render(<LogExplorer client={client} searchDelay={0} />);
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    const open = within(rows()[0] as HTMLElement).getByRole("button");
+    expect(open.getAttribute("aria-controls")).toBeNull();
+    fireEvent.click(open);
+    const detail = screen.getByRole("region", { name: "Event details" });
+    expect(detail.id).not.toBe("");
+    expect(open.getAttribute("aria-controls")).toBe(detail.id);
+    expect(document.activeElement).toBe(detail);
+    fireEvent.click(within(detail).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("region", { name: "Event details" })).toBeNull();
+    expect(document.activeElement).toBe(open);
+  });
+});
+
 describe("registry ActivityFeed", () => {
   it("keeps the time since each event true as time passes", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
-      const { audit, client } = setup();
+      const { audit, client } = feedSetup();
       await audit.log({ action: "invoice.created", actor: abebe, target: invoice });
       render(<ActivityFeed client={client} />);
       const [item] = await screen.findAllByRole("listitem");
@@ -46,7 +72,7 @@ describe("registry ActivityFeed", () => {
   });
 
   it("says in words that an event failed, not only by colour", async () => {
-    const { audit, client } = setup();
+    const { audit, client } = feedSetup();
     await audit.log({ action: "invoice.created", actor: abebe, target: invoice });
     await audit.log({ action: "invoice.paid", actor: abebe, target: invoice, outcome: "failure" });
     render(<ActivityFeed client={client} />);

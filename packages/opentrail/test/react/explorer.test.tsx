@@ -156,6 +156,22 @@ describe("LogExplorer", () => {
     expect(screen.getByText(/Record: INV-1/)).toBeTruthy();
   });
 
+  it("moves focus to the details it opens, named in the row's aria-controls, and back when they close", async () => {
+    const { client } = await setup();
+    render(<LogExplorer client={client} searchDelay={0} />);
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    const open = within(rows()[0] as HTMLElement).getByRole("button");
+    expect(open.getAttribute("aria-controls")).toBeNull();
+    fireEvent.click(open);
+    const detail = screen.getByRole("region", { name: "Event details" });
+    expect(detail.id).not.toBe("");
+    expect(open.getAttribute("aria-controls")).toBe(detail.id);
+    expect(document.activeElement).toBe(detail);
+    fireEvent.click(within(detail).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("region", { name: "Event details" })).toBeNull();
+    expect(document.activeElement).toBe(open);
+  });
+
   it("lets an admin pick the organization, inside what authorize allows", async () => {
     const { client } = await setup(() => ({ all: true }));
     render(<LogExplorer client={client} searchDelay={0} showOrganization />);

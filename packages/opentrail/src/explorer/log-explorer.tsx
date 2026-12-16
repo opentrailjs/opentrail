@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import type { ActionMap, AuditEvent } from "../index";
 import type { OpentrailClient } from "../react/client";
 import { ChangeList, type MessageRenderer } from "../react/components";
@@ -65,6 +65,7 @@ function Chip({ label, onRemove }: { label: string; onRemove: () => void }) {
 }
 
 function Detail({
+  id,
   event,
   actions,
   messages,
@@ -72,6 +73,8 @@ function Detail({
   onFilter,
   onClose,
 }: {
+  /** The id the open row's button names in `aria-controls`. */
+  id: string;
   event: AuditEvent;
   actions: ActionMap;
   messages?: Record<string, MessageRenderer>;
@@ -96,8 +99,14 @@ function Detail({
     ["Event id", event.id],
   ];
   const metadata = event.metadata && Object.keys(event.metadata).length > 0 ? event.metadata : undefined;
+  // Each event opened takes focus, so a keyboard or screen reader user lands on what they opened.
+  const panel = useRef<HTMLElement>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: focus moves when another event opens.
+  useEffect(() => {
+    panel.current?.focus();
+  }, [event.id]);
   return (
-    <section data-opentrail="explorer-detail" aria-label="Event details">
+    <section ref={panel} id={id} tabIndex={-1} data-opentrail="explorer-detail" aria-label="Event details">
       <h3 data-opentrail="explorer-detail-title">
         <Sentence event={event} actions={actions} {...(messages ? { messages } : {})} />
       </h3>
@@ -179,6 +188,14 @@ export function LogExplorer({
   const [downloadFailed, setDownloadFailed] = useState(false);
   // The last file was cut: more events matched than one file holds.
   const [cut, setCut] = useState<{ format: "csv" | "ndjson"; count: number; nextCursor: string } | null>(null);
+  const detailId = useId();
+  // The button that opened the details: focus goes back to it when they close, if its row is still there.
+  const opener = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (selected || !opener.current) return;
+    if (opener.current.isConnected) opener.current.focus();
+    opener.current = null;
+  }, [selected]);
 
   const download = async (format: "csv" | "ndjson", cursor?: string) => {
     setDownloading(true);
@@ -254,7 +271,11 @@ export function LogExplorer({
                   type="button"
                   data-opentrail="explorer-open"
                   aria-expanded={selected?.id === event.id}
-                  onClick={() => explorer.select(selected?.id === event.id ? null : event)}
+                  aria-controls={selected?.id === event.id ? detailId : undefined}
+                  onClick={(e) => {
+                    opener.current = e.currentTarget;
+                    explorer.select(selected?.id === event.id ? null : event);
+                  }}
                 >
                   <Sentence event={event} actions={feed.actions} {...(messages ? { messages } : {})} />
                 </button>
@@ -397,6 +418,7 @@ export function LogExplorer({
       )}
       {selected && (
         <Detail
+          id={detailId}
           event={selected}
           actions={feed.actions}
           {...(messages ? { messages } : {})}
