@@ -11,6 +11,7 @@ import {
   or,
   Param,
   Placeholder,
+  QueryPromise,
   SQL,
   Table,
 } from "drizzle-orm";
@@ -900,6 +901,32 @@ function withValues(builder: AnyDrizzle, values: Record<string, unknown> = {}): 
   return Object.assign(Object.create(Object.getPrototypeOf(builder)), builder, { config });
 }
 
+/**
+ * What a prepared statement's `execute()` gives on a synchronous driver: as
+ * with Drizzle's own, the write runs once it is awaited. Its `sync()` can't
+ * record the write, so it throws before running anything.
+ */
+class AwaitedWrite extends QueryPromise<unknown> {
+  private readonly start: () => Promise<unknown>;
+  private readonly error: () => OpentrailError;
+  private started: Promise<unknown> | undefined;
+
+  constructor(start: () => Promise<unknown>, error: () => OpentrailError) {
+    super();
+    this.start = start;
+    this.error = error;
+  }
+
+  override execute(): Promise<unknown> {
+    this.started ??= this.start();
+    return this.started;
+  }
+
+  sync(): never {
+    throw this.error();
+  }
+}
+
 function syncError(info: TableInfo, kind: string, method: string): OpentrailError {
   return new OpentrailError(
     "CONFIG",
@@ -1414,7 +1441,9 @@ function wrapBuilder(
                 return (values?: Record<string, unknown>, ...rest: unknown[]) => {
                   if (!records(target)) return run.call(p, values, ...rest);
                   if (method !== "execute" && scope.raw.resultKind === "sync") throw syncError(info, kind, method);
-                  return capture(withValues(target, values), () => run.call(p, values, ...rest), method);
+                  const go = () => capture(withValues(target, values), () => run.call(p, values, ...rest), method);
+                  if (scope.raw.resultKind !== "sync") return go();
+                  return new AwaitedWrite(go, () => syncError(info, kind, "execute().sync"));
                 };
               },
             });

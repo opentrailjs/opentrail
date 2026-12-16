@@ -583,6 +583,26 @@ for (const target of testDatabases) {
       expect(warned()).toBe(1);
     });
 
+    it("runs a prepared execute() once awaited on a synchronous driver, and says why sync() can't", async ({
+      skip,
+    }) => {
+      if (!tdb.syncTransactions) skip();
+      const byId = eq(schema.invoices.id, "inv_e");
+      await raw.insert(schema.invoices).values({ id: "inv_e", ...newInvoice() });
+      const update = db
+        .update(schema.invoices)
+        .set({ amount: sql.placeholder("amount") })
+        .where(byId)
+        .prepare();
+      const pending = update.execute({ amount: 5 });
+      expect(() => pending.sync()).toThrow("only when the query is awaited");
+      // Nothing ran: as with Drizzle's own, the write waits until it is awaited.
+      expect(await all()).toEqual([]);
+      expect((await raw.select().from(schema.invoices).where(byId))[0]?.amount).toBe(100);
+      await pending;
+      expect((await all()).map((e) => e.changes)).toEqual([{ amount: { before: 100, after: 5 } }]);
+    });
+
     if (target.name.includes("libsql")) {
       it("refuses db.batch with captured writes", async () => {
         expect(() => db.batch([db.insert(schema.invoices).values(newInvoice())])).toThrow(/batch/);
