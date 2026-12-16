@@ -347,6 +347,51 @@ describe("plugin endpoints", () => {
     }
   });
 
+  it("are refused when they would never answer, or authorize couldn't tell them apart", () => {
+    const handler = () => null;
+    const make =
+      (...plugins: OpentrailPlugin[]) =>
+      () =>
+        setup({ plugins });
+    const one = (id: string, endpoints: OpentrailPlugin["endpoints"]): OpentrailPlugin => ({ id, endpoints });
+    expect(make(one("a", { mine: { path: "/feed", handler } }))).toThrow(/overlaps the built-in route \/feed/);
+    expect(make(one("a", { mine: { path: "/events/stats", handler } }))).toThrow(/built-in route \/events\/:id/);
+    expect(make(one("a", { mine: { method: "POST", path: "/actions", handler } }))).toThrow(/built-in route \/actions/);
+    expect(
+      make(one("a", { one: { path: "/stats/:id", handler } }), one("b", { two: { path: "/stats/today", handler } })),
+    ).toThrow(/GET \/stats\/today overlaps Plugin "a", endpoint "one"/);
+    expect(make(one("a", { feed: { path: "/mine", handler } }))).toThrow(
+      /the name authorize gets for the built-in feed route/,
+    );
+    expect(make(one("a", { stats: { path: "/a", handler } }), one("b", { stats: { path: "/b", handler } }))).toThrow(
+      /has the same name/,
+    );
+    expect(make(one("a", { mine: { path: "stats", handler } }))).toThrow(/must start with "\/"/);
+    expect(make(one("a", { mine: { path: "/stats//today", handler } }))).toThrow(/empty segment/);
+    // The same path with another method is fine.
+    expect(
+      make(
+        one("a", { read: { path: "/notes", handler } }),
+        one("b", { write: { method: "POST", path: "/notes", handler } }),
+      ),
+    ).not.toThrow();
+  });
+
+  it("can share a path with another method", async () => {
+    const { audit } = setup({
+      authorize: () => ({ all: true }),
+      plugins: [
+        { id: "a", endpoints: { read: { path: "/notes", handler: () => "read" } } },
+        { id: "b", endpoints: { write: { method: "POST", path: "/notes", handler: () => "written" } } },
+      ],
+    });
+    expect(await (await audit.handler(get("/api/audit/notes"))).json()).toBe("read");
+    expect(await (await audit.handler(get("/api/audit/notes", { method: "POST" }))).json()).toBe("written");
+    const put = await audit.handler(get("/api/audit/notes", { method: "PUT" }));
+    expect(put.status).toBe(405);
+    expect(put.headers.get("allow")).toBe("GET, POST");
+  });
+
   it("are refused without authorize and keep their method", async () => {
     const { audit } = setup({ plugins: [counts] });
     expect((await audit.handler(get("/api/audit/counts/invoice.updated"))).status).toBe(403);

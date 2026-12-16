@@ -48,6 +48,7 @@ import { createRedactor, type RedactOptions } from "./redact";
 import { requestContext, truncateIp } from "./request";
 import type { Holds, PruneOptions, PruneReport } from "./retention";
 import { isRetentionAction, type RetentionOptions, resolveRetentionOptions } from "./retention-config";
+import { checkEndpoints } from "./routes";
 import { checkFieldValues, DEFAULT_DEAD_LETTER_TABLE, DEFAULT_DELIVERY_TABLE, opentrailSchema } from "./schema";
 import { MAX_SEARCH_LENGTH } from "./search";
 import { fromStoredEvent, toStoredEvent } from "./stored";
@@ -521,6 +522,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   // Reads match text exactly, even on a database that ignores case (see exact.ts).
   const adapter = withExactQuery(options.database);
   const plugins = options.plugins ?? [];
+  checkEndpoints(plugins);
   const logger: Logger = options.logger ?? console;
   const store = createContextStore();
   const redactor = createRedactor(options.redact);

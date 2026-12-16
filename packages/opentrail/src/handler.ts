@@ -580,12 +580,17 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
       return json({ event: hideFields(event, scope.hide), actions: pickActions(deps.actions, [event]) });
     }
 
+    // Endpoints can share a path with different methods: 405 only when none takes this one.
+    const allowed = new Set<string>();
     for (const plugin of deps.plugins) {
       for (const [key, endpoint] of Object.entries(plugin.endpoints ?? {})) {
         const params = matchPath(endpoint.path, sub);
         if (!params) continue;
         const want = endpoint.method ?? "GET";
-        if (method !== want) return errorResponse(405, "METHOD_NOT_ALLOWED", `Use ${want}.`, { allow: want });
+        if (method !== want) {
+          allowed.add(want);
+          continue;
+        }
         const auth = await authorized(request, url, key, params);
         if (auth instanceof Response) return auth;
         const { query, scope } = auth;
@@ -602,6 +607,10 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
         });
         return out instanceof Response ? out : json(out ?? null);
       }
+    }
+    if (allowed.size > 0) {
+      const methods = [...allowed];
+      return errorResponse(405, "METHOD_NOT_ALLOWED", `Use ${methods.join(" or ")}.`, { allow: methods.join(", ") });
     }
 
     return errorResponse(404, "NOT_FOUND", "Not found.");

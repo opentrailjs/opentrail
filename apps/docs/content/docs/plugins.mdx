@@ -33,7 +33,7 @@ opentrail({ database, plugins: [region("eu-west")] });
 | `init(ctx)`    | Runs once, before the first event is written                                    |
 | `hooks.before` | Runs before the write, in list order. Return a changed event, or `null` to drop |
 | `hooks.after`  | Runs after the write with the stored events                                     |
-| `endpoints`    | Extra routes served by `audit.handler`. Each one passes `authorize` first, and its `queryEvents` leaves out what `authorize` [hides](/docs/feed#hiding-fields-from-some-readers). A `path` such as `/counts/:action` matches segment by segment: `:action` takes one segment that isn't empty, so `//counts/x` and `/counts//x` don't match |
+| `endpoints`    | Extra routes served by `audit.handler`. Each one passes `authorize` first, and its `queryEvents` leaves out what `authorize` [hides](/docs/feed#hiding-fields-from-some-readers). A `path` such as `/counts/:action` matches segment by segment: `:action` takes one segment that isn't empty, so `//counts/x` and `/counts//x` don't match. `opentrail()` refuses an endpoint that would never answer, because a built-in route (`/feed`, `/export`, `/actions`, `/events/:id`) or an earlier endpoint with the same method takes its path, and one named like a built-in route (`feed`, `export`, `actions`, `event`) or another endpoint, since `authorize` tells them apart by name. Endpoints can share a path with different methods |
 | `schema`       | Extra columns on the event table. Set them in `event.fields`                    |
 | `tables`       | Tables of the plugin's own, created by the CLI                                  |
 | `sink`         | Sends events somewhere after they commit. See [Sinks and delivery](/docs/delivery) |
