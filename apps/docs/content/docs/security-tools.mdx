@@ -300,7 +300,7 @@ Pick `retain` to match your [retention](/docs/retention) setting. `audit.prune()
 
 ### Checkpoints in S3
 
-With [checkpoints](/docs/tamper-proof) on, copy each new checkpoint to the same locked bucket. Someone who can rewrite both the events and the checkpoint table still can't rewrite this copy, so comparing them shows the change:
+With [checkpoints](/docs/tamper-evident) on, copy each new checkpoint to the same locked bucket. Someone who can rewrite both the events and the checkpoint table still can't rewrite this copy, so comparing them shows the change:
 
 ```ts title="jobs/checkpoint.ts"
 import { archiveCheckpoints } from "opentrail/s3";

@@ -18,7 +18,7 @@ One `log()` call writes one row. It adds about as much time as any other single 
 
 Writing in batches with `logMany()` stores 7,000 to 13,000 events per second.
 
-The [append-only guard](/docs/tamper-proof#the-append-only-guard) makes no measurable difference: its triggers only fire on `UPDATE` and `DELETE`, never on an insert. Checkpoints don't run inside `log()` at all.
+The [append-only guard](/docs/tamper-evident#the-append-only-guard) makes no measurable difference: its triggers only fire on `UPDATE` and `DELETE`, never on an insert. Checkpoints don't run inside `log()` at all.
 
 ## Checkpoints and verify
 

@@ -4,7 +4,7 @@ description: Lock each person's names, IP addresses and changes with their own k
 icon: UserX
 ---
 
-Audit events usually hold personal data: a name, an IP address, an email in a change. The [append-only guard and checkpoints](/docs/tamper-proof) stop anyone from editing or deleting events, so you can't remove one person's details from them either.
+Audit events usually hold personal data: a name, an IP address, an email in a change. The [append-only guard and checkpoints](/docs/tamper-evident) stop anyone from editing or deleting events, so you can't remove one person's details from them either.
 
 With `personalData` on, Opentrail encrypts each person's details with a key of their own. Erasing a person deletes their key. Their events stay where they are, unchanged, so the guard never has to let a change through and `opentrail verify` still passes. Nobody can read the erased details again, not even with the database and the secret.
 

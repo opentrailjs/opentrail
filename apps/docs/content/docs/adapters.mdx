@@ -44,7 +44,7 @@ Plugins can add columns to the event table and tables of their own. `createAdapt
 | `getRow(table, key)`       | One row of a plugin table, by primary key                      |
 | `upsertRow(table, row)`    | Inserts or replaces one row of a plugin table. A `null` value stores NULL, in a `json` field too |
 
-[Checkpoints](/docs/tamper-proof) need `readAfter` and `getRow` too, and two more:
+[Checkpoints](/docs/tamper-evident) need `readAfter` and `getRow` too, and two more:
 
 | Method                                   | What it does                                                   |
 | ---------------------------------------- | -------------------------------------------------------------- |

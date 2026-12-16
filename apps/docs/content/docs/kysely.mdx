@@ -50,7 +50,7 @@ Events are never updated. Where your database allows it, give the app's database
 
 ## Details
 
-- **SQL Server** is supported by the Kysely adapter only. Dates are stored as `datetime2(3)` in UTC. The [append-only guard](/docs/tamper-proof#the-append-only-guard) works on it too: `opentrail guard --provider mssql`.
+- **SQL Server** is supported by the Kysely adapter only. Dates are stored as `datetime2(3)` in UTC. The [append-only guard](/docs/tamper-evident#the-append-only-guard) works on it too: `opentrail guard --provider mssql`.
 - **MySQL** long text fields that aren't indexed, such as the actor and target names, are `TEXT` columns.
 - **MySQL and SQL Server dates** are written and read as UTC, whatever the server's or the app's time zone.
 - **MySQL and SQL Server keys compare with case.** Their default collations ignore case, which would make `org_a` and `ORG_A` one organization. `migrate` gives the key columns (ids, action, actor, target, organization, trace and idempotency key) a binary collation: `utf8mb4_bin` on MySQL, `Latin1_General_100_BIN2` on SQL Server. Search still ignores case. SQL Server's `=` ignores trailing spaces under every collation, so don't end ids or keys with spaces. On a table made another way, Opentrail checks every read again in JavaScript, so results stay exact.

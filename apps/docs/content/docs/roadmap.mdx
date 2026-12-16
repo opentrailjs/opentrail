@@ -14,7 +14,7 @@ icon: Map
 - **Queues**: a signed context header that carries the actor and trace through Kafka, RabbitMQ or any queue.
 - **Sinks and delivery**: send events after they commit, with retries and catch-up, to a webhook, Kafka, RabbitMQ, Datadog, Splunk or S3, in OCSF or CloudEvents.
 - **Delivery health**: `audit.deliveryHealth()`, `opentrail health` and OpenTelemetry metrics.
-- **Tamper-proof checkpoints**: signed checkpoints, `opentrail verify`, and an append-only guard for Postgres, MySQL and SQLite.
+- **Tamper-evident checkpoints**: signed checkpoints, `opentrail verify`, and an append-only guard for Postgres, MySQL and SQLite.
 - **Retention, export and legal holds**: `audit.prune()`, `audit.export()` as CSV or NDJSON, and holds that keep the events a case needs.
 - **Per-person erasure**: each person's details locked with their own key, and `audit.erase()`, which keeps checkpoints valid.
 - **Activity feed and log explorer**: `opentrail/react` and `opentrail/explorer`, with search, filters and download.

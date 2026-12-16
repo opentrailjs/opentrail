@@ -29,8 +29,8 @@ A feature only helps once you turn it on. The last column names the page that sh
 | Row changes with before and after values | CC7.2, CC8.1 | 8.15 | 164.312(b), 164.312(c)(1) | Art. 5(2) | [Drizzle](/docs/drizzle), [Prisma](/docs/prisma) |
 | Reads need `authorize`, limited to one organization or one person | CC6.1, CC6.3 | 5.15, 8.3 | 164.312(a)(1) | Art. 5(1)(f), Art. 32 | [The feed](/docs/feed#who-can-read-what) |
 | Redaction, hash mode, IP truncation | C1.1, P4.2 | 8.11 | 164.502(b) | Art. 5(1)(c), Art. 25 | [Concepts](/docs/concepts#redaction) |
-| Append-only guard | CC6.1, CC7.2 | 8.15, 5.33 | 164.312(c)(1) | Art. 5(1)(f) | [Tamper-proof log](/docs/tamper-proof#the-append-only-guard) |
-| Signed checkpoints and `opentrail verify` | CC7.2, CC4.1 | 8.15, 5.28, 5.33 | 164.312(c)(2) | Art. 5(1)(f) | [Tamper-proof log](/docs/tamper-proof) |
+| Append-only guard | CC6.1, CC7.2 | 8.15, 5.33 | 164.312(c)(1) | Art. 5(1)(f) | [Tamper-evident log](/docs/tamper-evident#the-append-only-guard) |
+| Signed checkpoints and `opentrail verify` | CC7.2, CC4.1 | 8.15, 5.28, 5.33 | 164.312(c)(2) | Art. 5(1)(f) | [Tamper-evident log](/docs/tamper-evident) |
 | Signed context headers and webhooks | CC6.7 | 8.24 | 164.312(e)(2)(i) | Art. 32 | [Queues](/docs/queues), [Delivery](/docs/delivery#webhook-sink) |
 | Retention with `prune()` | C1.2, P4.2, P4.3 | 5.33, 8.10 | | Art. 5(1)(e) | [Retention](/docs/retention) |
 | Legal holds | | 5.28, 5.33 | | | [Retention](/docs/retention#legal-holds) |
@@ -50,7 +50,7 @@ These are the audit-log questions that come up most in security questionnaires, 
 
 **What does each event contain?** The action, the result (success or failure), the actor and who they acted for, the record it happened to, the organization, the time, the IP address, the user agent, the request id and the trace id. See [The event](/docs/concepts#the-event).
 
-**Can anyone change or delete the logs?** With the [append-only guard](/docs/tamper-proof#the-append-only-guard), the database refuses `UPDATE` and `DELETE` on the audit tables, for the app's own user too. With [checkpoints](/docs/tamper-proof), `opentrail verify` finds any event that was changed, added or deleted by someone who got past the guard, and names it. Give the app's database role only `INSERT` and `SELECT` on the event table, not `UPDATE`. Only the role that runs `prune()` needs `DELETE` on it, and the delivery, legal-hold and subject-key tables, if you use those features, also need `UPDATE`. Events are never updated; they are only deleted by `prune()` under your retention policy, which leaves a signed record with checkpoints on.
+**Can anyone change or delete the logs?** With the [append-only guard](/docs/tamper-evident#the-append-only-guard), the database refuses `UPDATE` and `DELETE` on the audit tables, for the app's own user too. With [checkpoints](/docs/tamper-evident), `opentrail verify` finds any event that was changed, added or deleted by someone who got past the guard, and names it. Give the app's database role only `INSERT` and `SELECT` on the event table, not `UPDATE`. Only the role that runs `prune()` needs `DELETE` on it, and the delivery, legal-hold and subject-key tables, if you use those features, also need `UPDATE`. Events are never updated; they are only deleted by `prune()` under your retention policy, which leaves a signed record with checkpoints on.
 
 **Who can read the logs?** Nobody, until you pass `authorize`. Customers see only their own organization, or only their own activity. Your own staff see more only through a separate handler whose `authorize` you limit to admins. See [The feed](/docs/feed#who-can-read-what).
 
@@ -85,7 +85,7 @@ These are the audit-log questions that come up most in security questionnaires, 
 - Review the events. SOC 2 asks that someone looks at them; Opentrail only records and sends them. Set alerts in your security tool.
 - Run `checkpoint()`, `prune()` and `startDelivery()` on a schedule, and keep evidence that they ran.
 - Keep the checkpoint secret, the redaction hash key and the context secret in a secret manager, and limit who can read them.
-- Keep a copy of the newest checkpoint hash outside the database. See [Keep a copy of the newest hash](/docs/tamper-proof#keep-a-copy-of-the-newest-hash).
+- Keep a copy of the newest checkpoint hash outside the database. See [Keep a copy of the newest hash](/docs/tamper-evident#keep-a-copy-of-the-newest-hash).
 
 ## ISO 27001
 

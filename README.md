@@ -234,7 +234,7 @@ The docs live in [apps/docs](apps/docs/content/docs) and will be published at [o
 - [Concepts](https://opentrailjs.github.io/opentrail/docs/concepts): the event, actions, context, redaction and querying
 - [Drizzle](https://opentrailjs.github.io/opentrail/docs/drizzle), [Prisma](https://opentrailjs.github.io/opentrail/docs/prisma), [Kysely](https://opentrailjs.github.io/opentrail/docs/kysely) and [Better Auth](https://opentrailjs.github.io/opentrail/docs/better-auth)
 - [Frameworks](https://opentrailjs.github.io/opentrail/docs/frameworks), [Queues](https://opentrailjs.github.io/opentrail/docs/queues) and [Sinks and delivery](https://opentrailjs.github.io/opentrail/docs/delivery)
-- [Tamper-proof log](https://opentrailjs.github.io/opentrail/docs/tamper-proof), [Retention](https://opentrailjs.github.io/opentrail/docs/retention) and [Personal data](https://opentrailjs.github.io/opentrail/docs/personal-data)
+- [Tamper-evident log](https://opentrailjs.github.io/opentrail/docs/tamper-evident), [Retention](https://opentrailjs.github.io/opentrail/docs/retention) and [Personal data](https://opentrailjs.github.io/opentrail/docs/personal-data)
 - [Security](https://opentrailjs.github.io/opentrail/docs/security) and [Compliance](https://opentrailjs.github.io/opentrail/docs/compliance)
 - [Roadmap](https://opentrailjs.github.io/opentrail/docs/roadmap)
 
