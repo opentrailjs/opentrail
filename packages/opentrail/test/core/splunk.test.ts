@@ -29,6 +29,14 @@ class FakeHec {
   url = "";
   token = "hec-token";
   ackEnabled = false;
+  /**
+   * Behind a load balancer with two indexers, as on Splunk Cloud: events go to
+   * the indexer the sticky cookie names, and an ack query without that cookie
+   * reaches the other one, which knows none of the acks.
+   */
+  sticky = false;
+  /** The cookie header of each request. */
+  cookies: (string | undefined)[] = [];
   /** Answers to give the next event requests, as [status, body]. */
   refuse: [number, unknown][] = [];
   /** How many ack queries an acknowledgment stays pending for. */
@@ -40,6 +48,8 @@ class FakeHec {
 
   reset() {
     this.ackEnabled = false;
+    this.sticky = false;
+    this.cookies = [];
     this.refuse = [];
     this.indexDelay = 0;
     this.received = [];
@@ -66,8 +76,18 @@ class FakeHec {
     raw: string,
     res: import("node:http").ServerResponse,
   ) {
+    this.cookies.push(headers.cookie as string | undefined);
+    const routed = this.sticky && /(?:^|;\s*)AWSALB=indexer-1(?:;|$)/.test((headers.cookie as string) ?? "");
     const reply = (status: number, body: unknown) => {
-      res.writeHead(status, { "content-type": "application/json" });
+      const head: Record<string, string | string[]> = { "content-type": "application/json" };
+      // Two cookies, one with a date that holds a comma, as AWS load balancers send them.
+      if (this.sticky && !routed) {
+        head["set-cookie"] = [
+          "AWSALB=indexer-1; Expires=Wed, 21 Oct 2037 07:28:00 GMT; Path=/",
+          "AWSALBCORS=indexer-1; Expires=Wed, 21 Oct 2037 07:28:00 GMT; Path=/; SameSite=None; Secure",
+        ];
+      }
+      res.writeHead(status, head);
       res.end(JSON.stringify(body));
     };
     if (headers.authorization !== `Splunk ${this.token}`) return reply(403, { text: "Invalid token", code: 4 });
@@ -77,6 +97,7 @@ class FakeHec {
       this.ackQueries++;
       const { acks } = JSON.parse(raw) as { acks: number[] };
       const answer: Record<string, boolean> = {};
+      if (this.sticky && !routed) return reply(200, { acks: Object.fromEntries(acks.map((id) => [id, false])) });
       for (const id of acks) {
         const key = `${channel}:${id}`;
         const left = this.pending.get(key);
@@ -254,6 +275,18 @@ describe("splunkSink() against a stand-in HTTP Event Collector", () => {
     expect(channels.size).toBe(1);
     expect([...channels][0]).toMatch(/^[0-9a-f-]{36}$/);
     expect(hec.ackQueries).toBeGreaterThanOrEqual(3);
+  });
+
+  it("sends back the load balancer's cookies, so acknowledgments reach the indexer that has the events", async () => {
+    hec.ackEnabled = true;
+    hec.sticky = true;
+    const audit = auditWith(
+      splunkSink({ url: hec.url, token: hec.token, ack: { timeout: 200, interval: 10 }, retry: { base: 0 } }),
+    );
+    await audit.log({ action: "invoice.created" });
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 1 });
+    expect(hec.cookies[0]).toBeUndefined();
+    expect(hec.cookies.slice(1)).toEqual(["AWSALB=indexer-1; AWSALBCORS=indexer-1"]);
   });
 
   it("sends the batch again when Splunk doesn't confirm in time", async () => {

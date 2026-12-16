@@ -189,6 +189,33 @@ const INVALID_EVENT_CODES = new Set([6, 12, 13, 15]);
  * endpoint, invalid events and a request too large are refused for good; a
  * wrong token, index or acknowledgment setting is retried until it is fixed.
  */
+/** Every Set-Cookie header of a response, one string each. */
+function setCookies(headers: Headers): string[] {
+  if (typeof headers.getSetCookie === "function") return headers.getSetCookie();
+  // An older fetch joins them with commas; a date's comma is followed by a day, not a name and "=".
+  const joined = headers.get("set-cookie");
+  return joined ? joined.split(/,(?=\s*[^;,=\s]+=)/) : [];
+}
+
+/** Keeps the cookies a response sets, and forgets those it ends. */
+function keepCookies(cookies: Map<string, string>, headers: Headers): void {
+  for (const line of setCookies(headers)) {
+    const [pair = "", ...attributes] = line.split(";");
+    const at = pair.indexOf("=");
+    if (at < 1) continue;
+    const name = pair.slice(0, at).trim();
+    const value = pair.slice(at + 1).trim();
+    const ended = attributes.some((a) => {
+      const [key = "", given = ""] = a.split("=").map((x) => x.trim());
+      if (/^max-age$/i.test(key)) return Number(given) <= 0;
+      if (/^expires$/i.test(key)) return Date.parse(given) <= Date.now();
+      return false;
+    });
+    if (ended || value === "") cookies.delete(name);
+    else cookies.set(name, value);
+  }
+}
+
 async function refusal(response: Response, events: boolean): Promise<Error> {
   if (isRedirect(response)) {
     await response.body?.cancel().catch(() => {});
@@ -273,15 +300,21 @@ export function splunkSink(options: SplunkSinkOptions): OpentrailPlugin {
     "content-type": "application/json",
   };
   if (channel) headers["x-splunk-request-channel"] = channel;
+  // Behind a load balancer, Splunk Cloud's included, only the indexer that took
+  // a request can confirm it. The load balancer names that indexer in a cookie:
+  // sending its cookies back takes the ack questions to it.
+  const cookies = new Map<string, string>();
 
   async function post(to: string, body: string): Promise<Response> {
+    const cookie = [...cookies].map(([name, value]) => `${name}=${value}`).join("; ");
     const response = await send(to, {
       ...NO_REDIRECT,
       method: "POST",
-      headers,
+      headers: cookie ? { ...headers, cookie } : headers,
       body,
       signal: AbortSignal.timeout(timeout),
     });
+    keepCookies(cookies, response.headers);
     if (!response.ok) throw await refusal(response, to === url.event);
     return response;
   }

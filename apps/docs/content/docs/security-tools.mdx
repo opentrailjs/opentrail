@@ -233,7 +233,7 @@ splunkSink({ url, token, ack: true });
 splunkSink({ url, token, ack: { timeout: "2m", interval: "2s" } });
 ```
 
-The sink opens one channel for as long as it runs, sends the batch, then asks Splunk every `interval` (default 1s) until every request is confirmed. If they aren't within `timeout` (default 1m), the batch is sent again, so Splunk may get it twice. Behind your own load balancer, Splunk asks for sticky sessions, so the questions reach the indexer that has the events.
+The sink opens one channel for as long as it runs, sends the batch, then asks Splunk every `interval` (default 1s) until every request is confirmed. If they aren't within `timeout` (default 1m), the batch is sent again, so Splunk may get it twice. Only the indexer that took a request can confirm it. Behind a load balancer, Splunk Cloud's included, the sink sends back the cookies the load balancer sets (such as `AWSALB`), so its questions reach that indexer. Behind your own load balancer, turn on sticky sessions with a cookie.
 
 ### Your own certificate
 
