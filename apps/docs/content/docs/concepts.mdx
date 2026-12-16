@@ -145,6 +145,21 @@ An audit write should not take your app down, so by default a failed write logs 
 
 An event that isn't valid (`VALIDATION`) or a missing option (`CONFIG`) always throws, even with the default `onError: "warn"`, because it is a bug to fix, not an outage to ride out.
 
+Opentrail throws its errors as an `OpentrailError`, exported from `opentrail`, with one of these codes in `error.code`:
+
+| Code | Meaning |
+| --- | --- |
+| `VALIDATION` | An event, or a value given to a method, that isn't valid |
+| `CONFIG` | A missing or wrong option: a table or model name, a provider, a plugin table, a secret |
+| `WRITE_FAILED` | The database didn't take a write. Its own error is in `error.cause` |
+| `INVALID_QUERY` | A query or export that can't be run as given |
+| `INVALID_CURSOR` | A cursor that Opentrail didn't make |
+| `PLUGIN` | A plugin failed to start or in its `before` hook. Its error is in `error.cause` |
+| `NOT_FOUND` | A legal hold or other record that doesn't exist |
+| `LEGAL_HOLD` | An erasure that a [legal hold](/docs/retention) stops |
+
+Check `error instanceof OpentrailError` and `error.code`, not the message, which may change.
+
 If you need a complete log for compliance, write in the transaction. `withAudit` and `opentrailExtension` do this for you inside a transaction.
 
 ## IP addresses

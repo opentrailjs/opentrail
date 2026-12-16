@@ -7,6 +7,7 @@
 
 import { checkpointTable } from "./checkpoint-config";
 import { parseDuration } from "./duration";
+import { OpentrailError } from "./errors";
 import { identifier, TABLE_NAME_PATTERN } from "./identifier";
 import type { Duration } from "./plugin";
 import { retentionTable } from "./retention-config";
@@ -249,16 +250,16 @@ export function appendOnlyGuard(options: AppendOnlyGuardOptions): string {
   ];
   for (const name of names) {
     if (!TABLE_NAME_PATTERN.test(name)) {
-      throw new Error(`[opentrail] Invalid table name "${name}". Use letters, digits and underscores.`);
+      throw new OpentrailError("CONFIG", `Invalid table name "${name}". Use letters, digits and underscores.`);
     }
   }
   if (new Set(names).size !== names.length) {
-    throw new Error("[opentrail] The event, checkpoint and retention tables need different names.");
+    throw new OpentrailError("CONFIG", "The event, checkpoint and retention tables need different names.");
   }
   let keep: number | undefined;
   if (options.keep !== undefined) {
     keep = Math.floor(parseDuration(options.keep, "keep"));
-    if (keep < 1) throw new Error("[opentrail] keep must be more than zero.");
+    if (keep < 1) throw new OpentrailError("CONFIG", "keep must be more than zero.");
   }
   let body: string;
   switch (options.provider) {
@@ -271,7 +272,8 @@ export function appendOnlyGuard(options: AppendOnlyGuardOptions): string {
     case "mssql":
       // Room for "_no_truncate_empty" within SQL Server's 128-character names.
       for (const name of names) {
-        if (name.length > 110) throw new Error(`[opentrail] The table name "${name}" is too long for SQL Server.`);
+        if (name.length > 110)
+          throw new OpentrailError("CONFIG", `The table name "${name}" is too long for SQL Server.`);
       }
       body = `${mssql(names, keep)}\nGO`;
       break;
@@ -288,8 +290,9 @@ export function appendOnlyGuard(options: AppendOnlyGuardOptions): string {
       break;
     }
     default:
-      throw new Error(
-        `[opentrail] Unknown provider "${String(options.provider)}". Use "pg", "mysql", "sqlite" or "mssql".`,
+      throw new OpentrailError(
+        "CONFIG",
+        `Unknown provider "${String(options.provider)}". Use "pg", "mysql", "sqlite" or "mssql".`,
       );
   }
   let header =

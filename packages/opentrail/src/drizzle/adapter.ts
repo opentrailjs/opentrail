@@ -231,7 +231,7 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
       }
       const changed = affectedRows(await update, -1);
       if (changed < 0) {
-        throw new Error("[opentrail] The MySQL driver didn't say how many rows the update changed.");
+        throw new OpentrailError("WRITE_FAILED", "The MySQL driver didn't say how many rows the update changed.");
       }
       return changed > 0;
     },

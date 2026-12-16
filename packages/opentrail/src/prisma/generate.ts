@@ -4,6 +4,8 @@
  * without loading the app's client.
  */
 
+// With its extension, as above.
+import { OpentrailError } from "../errors.ts";
 // With its extension: test/prisma/setup/prepare.ts runs this file in plain Node.
 import { identifier, TABLE_NAME_PATTERN } from "../identifier.ts";
 import type { FieldDef, OpentrailSchema, TableDef } from "../types";
@@ -53,7 +55,7 @@ const MYSQL_NOTE = `
  */
 export function prismaMysqlKeyCollation(tableName = "audit_event"): string {
   if (!TABLE_NAME_PATTERN.test(tableName)) {
-    throw new Error(`[opentrail] Invalid table name "${tableName}". Use letters, digits and underscores.`);
+    throw new OpentrailError("CONFIG", `Invalid table name "${tableName}". Use letters, digits and underscores.`);
   }
   return [
     `ALTER TABLE \`${tableName}\``,
@@ -182,22 +184,28 @@ ${indexes.map((l) => `${l}\n`).join("")}  @@map("${table}")
 export function generatePrismaModel(options: GeneratePrismaModelOptions): string {
   const tableName = options.tableName ?? "audit_event";
   if (!TABLE_NAME_PATTERN.test(tableName)) {
-    throw new Error(`[opentrail] Invalid table name "${tableName}". Use letters, digits and underscores.`);
+    throw new OpentrailError("CONFIG", `Invalid table name "${tableName}". Use letters, digits and underscores.`);
   }
   const modelName = options.modelName ?? modelNameFor(tableName);
   if (!MODEL_NAME_PATTERN.test(modelName)) {
-    throw new Error(`[opentrail] Invalid model name "${modelName}". Start with a letter; use letters, digits and _.`);
+    throw new OpentrailError(
+      "CONFIG",
+      `Invalid model name "${modelName}". Start with a letter; use letters, digits and _.`,
+    );
   }
   if (options.provider !== "pg" && options.provider !== "mysql" && options.provider !== "sqlite") {
-    throw new Error(`[opentrail] Unknown provider "${String(options.provider)}". Use "pg", "mysql" or "sqlite".`);
+    throw new OpentrailError(
+      "CONFIG",
+      `Unknown provider "${String(options.provider)}". Use "pg", "mysql" or "sqlite".`,
+    );
   }
   const tables = Object.entries(options.schema?.tables ?? {});
   for (const [table] of tables) {
     if (!TABLE_NAME_PATTERN.test(table)) {
-      throw new Error(`[opentrail] Invalid plugin table name "${table}". Use letters, digits and underscores.`);
+      throw new OpentrailError("CONFIG", `Invalid plugin table name "${table}". Use letters, digits and underscores.`);
     }
     if (table === tableName || modelNameFor(table) === modelName) {
-      throw new Error(`[opentrail] A plugin table is named like the event table ("${table}").`);
+      throw new OpentrailError("CONFIG", `A plugin table is named like the event table ("${table}").`);
     }
   }
   return [

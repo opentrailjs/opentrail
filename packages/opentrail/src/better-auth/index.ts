@@ -1,6 +1,6 @@
 import type { BetterAuthPlugin } from "better-auth";
 import { createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
-import { type Actor, type Authorize, defineActions, headersContext, parseTraceparent } from "../index";
+import { type Actor, type Authorize, defineActions, headersContext, OpentrailError, parseTraceparent } from "../index";
 
 /**
  * The actions this plugin records. Spread them into `defineActions` when the
@@ -337,8 +337,9 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
       const later = ids.slice(at + 1).find((id): id is string => typeof id === "string" && id in DECIDES_SIGN_IN);
       if (at !== -1 && later) {
         const name = DECIDES_SIGN_IN[later];
-        throw new Error(
-          `[opentrail] List opentrailAudit() after ${name} in Better Auth's plugins. ` +
+        throw new OpentrailError(
+          "CONFIG",
+          `List opentrailAudit() after ${name} in Better Auth's plugins. ` +
             `Listed before it, the password step of a sign-in that still needs a second factor would be recorded as a sign-in.`,
         );
       }

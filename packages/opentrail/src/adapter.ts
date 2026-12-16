@@ -178,7 +178,7 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
 
   const tableDef = (table: string) => {
     const def = schema.tables[table];
-    if (!def) throw new Error(`[opentrail] No plugin table named "${table}".`);
+    if (!def) throw new OpentrailError("CONFIG", `No plugin table named "${table}".`);
     return def;
   };
 
@@ -292,14 +292,16 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
       const def = tableDef(table);
       const where = def.fields[opts.where.field];
       if (where?.type !== "string" || opts.where.field === def.primaryKey) {
-        throw new Error(
-          `[opentrail] updateRow needs a string field of "${table}" other than its key, not "${opts.where.field}".`,
+        throw new OpentrailError(
+          "CONFIG",
+          `updateRow needs a string field of "${table}" other than its key, not "${opts.where.field}".`,
         );
       }
       const out: Record<string, unknown> = {};
       for (const [name, value] of Object.entries(values)) {
         const fd = def.fields[name];
-        if (!fd || name === def.primaryKey) throw new Error(`[opentrail] updateRow can't set "${name}" of "${table}".`);
+        if (!fd || name === def.primaryKey)
+          throw new OpentrailError("CONFIG", `updateRow can't set "${name}" of "${table}".`);
         out[name] = encodeValue(fd, value, json, dates);
       }
       return updateRow(table, key, out, { where: opts.where });

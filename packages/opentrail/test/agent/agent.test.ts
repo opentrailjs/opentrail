@@ -160,6 +160,7 @@ describe("auditTool", () => {
     const audit = make();
     const run = auditTool(audit, "ping", () => "pong");
     await expect(run(undefined)).rejects.toThrow(/No agent for the "ping" tool call/);
+    await expect(run(undefined)).rejects.toMatchObject({ name: "OpentrailError", code: "CONFIG" });
     expect(await events(audit)).toHaveLength(0);
   });
 

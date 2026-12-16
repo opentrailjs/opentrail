@@ -4,6 +4,7 @@
  * the CLI can use it without loading the app's database driver.
  */
 
+import { OpentrailError } from "../errors";
 import { identifier, TABLE_NAME_PATTERN } from "../identifier";
 import { camelName, columnName } from "../schema";
 import type { FieldDef, OpentrailSchema } from "../types";
@@ -246,16 +247,16 @@ export function generateDrizzleSchema(options: GenerateDrizzleSchemaOptions): st
   const tableName = options.tableName ?? "audit_event";
   const exportName = options.exportName ?? "auditEvent";
   if (!TABLE_NAME_PATTERN.test(tableName)) {
-    throw new Error(`[opentrail] Invalid table name "${tableName}". Use letters, digits and underscores.`);
+    throw new OpentrailError("CONFIG", `Invalid table name "${tableName}". Use letters, digits and underscores.`);
   }
   if (!EXPORT_NAME_PATTERN.test(exportName)) {
-    throw new Error(`[opentrail] Invalid export name "${exportName}".`);
+    throw new OpentrailError("CONFIG", `Invalid export name "${exportName}".`);
   }
   const schema = options.schema ?? {};
   for (const name of Object.keys(schema.tables ?? {})) {
-    if (!TABLE_NAME_PATTERN.test(name)) throw new Error(`[opentrail] Invalid table name "${name}".`);
+    if (!TABLE_NAME_PATTERN.test(name)) throw new OpentrailError("CONFIG", `Invalid table name "${name}".`);
     if (camelName(name) === exportName || name === tableName) {
-      throw new Error(`[opentrail] The plugin table "${name}" has the same name as the event table.`);
+      throw new OpentrailError("CONFIG", `The plugin table "${name}" has the same name as the event table.`);
     }
   }
   switch (options.provider) {
@@ -266,6 +267,9 @@ export function generateDrizzleSchema(options: GenerateDrizzleSchemaOptions): st
     case "sqlite":
       return sqlite(tableName, exportName, schema);
     default:
-      throw new Error(`[opentrail] Unknown provider "${String(options.provider)}". Use "pg", "mysql" or "sqlite".`);
+      throw new OpentrailError(
+        "CONFIG",
+        `Unknown provider "${String(options.provider)}". Use "pg", "mysql" or "sqlite".`,
+      );
   }
 }

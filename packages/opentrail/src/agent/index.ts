@@ -1,3 +1,4 @@
+import { OpentrailError } from "../errors";
 import type { MaybePromise } from "../integrations";
 import type { LogInput, OpentrailOptions } from "../opentrail";
 import type { Actor, RequestContext, Target } from "../types";
@@ -109,8 +110,9 @@ async function resolveActor<Extra>(
   const agent =
     (typeof options.agent === "function" ? await options.agent(call) : options.agent) ?? fallback(call) ?? undefined;
   if (!agent || typeof agent.id !== "string" || agent.id.length === 0) {
-    throw new TypeError(
-      `[opentrail] No agent for the "${call.tool}" tool call. Pass agent: { id: "..." } to the agent helper.`,
+    throw new OpentrailError(
+      "CONFIG",
+      `No agent for the "${call.tool}" tool call. Pass agent: { id: "..." } to the agent helper.`,
     );
   }
   const outerActor = outer?.actor;

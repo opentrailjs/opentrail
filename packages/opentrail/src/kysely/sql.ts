@@ -8,6 +8,7 @@
  * and every feature work the same on them.
  */
 
+import { OpentrailError } from "../errors";
 import { identifier, TABLE_NAME_PATTERN } from "../identifier";
 import { camelName, columnName } from "../schema";
 import type { FieldDef, OpentrailSchema, TableDef } from "../types";
@@ -19,7 +20,7 @@ export const KYSELY_PROVIDERS: readonly KyselyProvider[] = ["pg", "mysql", "sqli
 
 export function checkTableName(name: string): void {
   if (!TABLE_NAME_PATTERN.test(name)) {
-    throw new Error(`[opentrail] Invalid table name "${name}". Use letters, digits and underscores.`);
+    throw new OpentrailError("CONFIG", `Invalid table name "${name}". Use letters, digits and underscores.`);
   }
 }
 
@@ -222,7 +223,7 @@ function tablePlans(tableName: string, schema: Partial<OpentrailSchema>): TableP
   for (const [name, def] of Object.entries(schema.tables ?? {}) as [string, TableDef][]) {
     checkTableName(name);
     if (name === tableName || camelName(name) === camelName(tableName)) {
-      throw new Error(`[opentrail] The plugin table "${name}" has the same name as the event table.`);
+      throw new OpentrailError("CONFIG", `The plugin table "${name}" has the same name as the event table.`);
     }
     plans.push({
       name,
@@ -243,7 +244,10 @@ export function kyselySchemaPlan(options: KyselySchemaOptions): KyselySchemaPlan
   checkTableName(tableName);
   const { provider } = options;
   if (!KYSELY_PROVIDERS.includes(provider)) {
-    throw new Error(`[opentrail] Unknown provider "${String(provider)}". Use "pg", "mysql", "sqlite" or "mssql".`);
+    throw new OpentrailError(
+      "CONFIG",
+      `Unknown provider "${String(provider)}". Use "pg", "mysql", "sqlite" or "mssql".`,
+    );
   }
   const statements: string[] = [];
   const notes: string[] = [];
@@ -257,8 +261,9 @@ export function kyselySchemaPlan(options: KyselySchemaOptions): KyselySchemaPlan
     for (const column of plan.columns) {
       if (have.has(column.name.toLowerCase())) continue;
       if (column.primaryKey) {
-        throw new Error(
-          `[opentrail] The table "${plan.name}" exists without its key column "${column.name}". Rename or drop the old table first.`,
+        throw new OpentrailError(
+          "CONFIG",
+          `The table "${plan.name}" exists without its key column "${column.name}". Rename or drop the old table first.`,
         );
       }
       statements.push(addColumnSql(provider, plan.name, column));
