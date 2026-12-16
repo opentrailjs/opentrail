@@ -143,10 +143,18 @@ function mysql(tables: { name: string; columns: string[] }[], keep: number | und
     // changes nothing; that is how a repeated idempotency key is skipped, so
     // an update that leaves every column as it was is let through.
     const same = columns.map((c) => `OLD.\`${c}\` <=> NEW.\`${c}\``).join("\n      AND ");
+    // A column added later isn't in that list, so it could change freely: while the table has
+    // other columns than the guard was made for, every update is refused. Inside a trigger,
+    // DATABASE() is the trigger's own database.
+    const known = `(SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '${t}') = ${columns.length}`;
+    const other = `Opentrail: ${t} has columns the append-only guard was not made for. Generate the guard again.`;
     parts.push(
       `DROP TRIGGER IF EXISTS \`${identifier(`${t}_no_update`)}\`;`,
       `CREATE TRIGGER \`${identifier(`${t}_no_update`)}\` BEFORE UPDATE ON \`${t}\` FOR EACH ROW
 BEGIN
+  IF NOT ${known} THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${(other.length <= 128 ? other : "Opentrail: the append-only guard was not made for these columns. Generate the guard again.").slice(0, 128)}';
+  END IF;
   IF NOT (${same}) THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${mysqlMessage("UPDATE", t)}';
   END IF;

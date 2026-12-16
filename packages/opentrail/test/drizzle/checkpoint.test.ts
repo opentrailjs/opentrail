@@ -161,6 +161,19 @@ for (const target of testDatabases) {
       expect(await audit.verify()).toMatchObject({ ok: true, events: 1 });
     });
 
+    it("refuses every update on MySQL once a table has a column the guard wasn't made for", async ({ skip }) => {
+      if (target.provider !== "mysql") return skip();
+      const { audit, exec } = await setup(true);
+      await logSome(audit, 1);
+      await audit.checkpoint();
+      // The guard lets an update through when every column it knows stays the same.
+      for (const table of [TABLE, CHECKPOINTS]) {
+        await exec(`ALTER TABLE \`${table}\` ADD COLUMN \`extra\` varchar(10) NULL`);
+        await expect(exec(`UPDATE \`${table}\` SET \`extra\` = 'x'`)).rejects.toThrow(/Generate the guard again/);
+      }
+      expect(await audit.verify()).toMatchObject({ ok: true, events: 1 });
+    });
+
     it("accepts a late event with a revision that reads back right after its checkpoint", async () => {
       const { audit, db } = await setup(true);
       await logSome(audit, 3);
