@@ -114,13 +114,17 @@ $$;`,
   for (const [i, t] of tables.entries()) {
     // The event table is first; with a keep, its function lets old events go.
     const fn = i === 0 && keep !== undefined ? `opentrail_append_only_keep('${keep}')` : "opentrail_append_only()";
+    // ENABLE ALWAYS: the triggers fire even with session_replication_role = replica, which turns
+    // ordinary triggers off for replication tools.
     parts.push(
       `DROP TRIGGER IF EXISTS "${identifier(`${t}_append_only`)}" ON "${t}";`,
       `CREATE TRIGGER "${identifier(`${t}_append_only`)}" BEFORE UPDATE OR DELETE ON "${t}"
 FOR EACH ROW EXECUTE FUNCTION ${fn};`,
+      `ALTER TABLE "${t}" ENABLE ALWAYS TRIGGER "${identifier(`${t}_append_only`)}";`,
       `DROP TRIGGER IF EXISTS "${identifier(`${t}_no_truncate`)}" ON "${t}";`,
       `CREATE TRIGGER "${identifier(`${t}_no_truncate`)}" BEFORE TRUNCATE ON "${t}"
 FOR EACH STATEMENT EXECUTE FUNCTION opentrail_append_only();`,
+      `ALTER TABLE "${t}" ENABLE ALWAYS TRIGGER "${identifier(`${t}_no_truncate`)}";`,
     );
   }
   return parts.join(`\n${BREAK}\n`);

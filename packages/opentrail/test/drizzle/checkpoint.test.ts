@@ -136,6 +136,31 @@ for (const target of testDatabases) {
       expect(await audit.verify()).toMatchObject({ ok: true, events: 2 });
     });
 
+    it("blocks changes on Postgres with session_replication_role = replica", async ({ skip }) => {
+      if (target.provider !== "pg") return skip();
+      const { audit, db } = await setup(true);
+      await logSome(audit, 1);
+      await audit.checkpoint();
+      // Replica mode turns ordinary triggers off, for replication tools; a superuser can set it.
+      for (const change of [
+        `UPDATE "${TABLE}" SET "action" = 'invoice.deleted'`,
+        `DELETE FROM "${CHECKPOINTS}"`,
+        `TRUNCATE "${TABLE}"`,
+      ]) {
+        const outcome = await db
+          .transaction(async (tx: { execute(q: unknown): Promise<unknown> }) => {
+            await tx.execute(sql.raw("SET LOCAL session_replication_role = replica"));
+            return tx.execute(sql.raw(change)).then(
+              () => "changed",
+              () => "blocked",
+            );
+          })
+          .catch(() => "blocked");
+        expect(outcome).toBe("blocked");
+      }
+      expect(await audit.verify()).toMatchObject({ ok: true, events: 1 });
+    });
+
     it("accepts a late event with a revision that reads back right after its checkpoint", async () => {
       const { audit, db } = await setup(true);
       await logSome(audit, 3);
