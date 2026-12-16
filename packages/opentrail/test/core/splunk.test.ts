@@ -178,6 +178,7 @@ describe("toSplunkEvent()", () => {
     expect(action("invoice.renamed")).toBe("updated");
     expect(action("file.removed")).toBe("deleted");
     expect(action("invoice.paid")).toBeUndefined();
+    expect(action("invoice.constructor")).toBeUndefined();
   });
 
   it("sets user to the person an agent acted for, and to nobody for a system", () => {

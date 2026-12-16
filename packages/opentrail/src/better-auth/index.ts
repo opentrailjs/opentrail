@@ -334,7 +334,10 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
       // plugin would see the password step's session before two-factor takes it back.
       const ids: unknown[] = (ctx?.options?.plugins ?? []).map((p: { id?: unknown }) => p?.id);
       const at = ids.indexOf("opentrail-audit");
-      const later = ids.slice(at + 1).find((id): id is string => typeof id === "string" && id in DECIDES_SIGN_IN);
+      // Own keys only: "constructor" is in every object.
+      const later = ids
+        .slice(at + 1)
+        .find((id): id is string => typeof id === "string" && Object.hasOwn(DECIDES_SIGN_IN, id));
       if (at !== -1 && later) {
         const name = DECIDES_SIGN_IN[later];
         throw new OpentrailError(

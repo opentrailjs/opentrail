@@ -24,5 +24,7 @@ const VERBS: Record<string, Verb> = {
 
 /** The verb the action's last word stands for, or `undefined` for any other word. */
 export function verbOf(action: string): Verb | undefined {
-  return VERBS[action.slice(action.lastIndexOf(".") + 1)];
+  const word = action.slice(action.lastIndexOf(".") + 1);
+  // Only the table's own words: "constructor" is a valid word and an Object built-in.
+  return Object.hasOwn(VERBS, word) ? VERBS[word] : undefined;
 }

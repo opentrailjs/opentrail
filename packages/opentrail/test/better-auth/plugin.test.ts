@@ -382,6 +382,17 @@ describe("two-factor", () => {
     });
     await expect(auth.$context).rejects.toThrow(/List opentrailAudit\(\) after twoFactor\(\)/);
   });
+
+  it("starts with any other plugin after it, whatever its id", async () => {
+    const audit = opentrail({ database: memoryAdapter() });
+    const auth = betterAuth({
+      database: authMemoryAdapter({}),
+      emailAndPassword: { enabled: true },
+      // Names an Object has built in, which a lookup must not take for twoFactor.
+      plugins: [opentrailAudit({ audit }), { id: "constructor" }, { id: "toString" }],
+    });
+    await expect(auth.$context).resolves.toBeDefined();
+  });
 });
 
 /** RFC 4648 base32, as in a TOTP URI, to the text it encodes. */

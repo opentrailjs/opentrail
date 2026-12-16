@@ -140,6 +140,19 @@ describe("ocsf()", () => {
     expect(["a.created", "a.viewed", "a.changed", "a.removed", "a.paid"].map(ocsfActivity)).toEqual([1, 2, 3, 4, 99]);
   });
 
+  it("reads only its own words, not an object's built-in names", () => {
+    expect(ocsfActivity("invoice.constructor")).toBe(99);
+    const out = ocsf().format({
+      id: event.id,
+      occurredAt: event.occurredAt,
+      action: "invoice.constructor",
+      outcome: "success",
+      actor: { type: "user", id: "user_1" },
+      schemaVersion: 1,
+    });
+    expect(out).toMatchObject({ activity_id: 99, type_uid: 300499 });
+  });
+
   it("leaves out what the event doesn't have, and maps failures, agents and events with no record", () => {
     const out = ocsf().format({
       id: event.id,
