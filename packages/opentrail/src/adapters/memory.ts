@@ -2,9 +2,15 @@ import { type AdapterRow, createAdapter } from "../adapter";
 import { SEARCH_FIELDS } from "../search";
 import type { NormalizedQuery, OpentrailAdapter, StoredEvent } from "../types";
 
+/**
+ * An event as the memory adapter keeps it: a stored event whose plugin
+ * columns sit at the top, as in a database row, not under `fields`.
+ */
+export type MemoryRow = Omit<StoredEvent, "fields"> & { [column: string]: unknown };
+
 export interface MemoryAdapter extends OpentrailAdapter {
-  /** Every stored event, oldest first. For tests. */
-  readonly events: readonly StoredEvent[];
+  /** Every stored row, oldest first. For tests. */
+  readonly events: readonly MemoryRow[];
   /** Rows of the plugin tables, by table name. For tests. */
   readonly tables: ReadonlyMap<string, ReadonlyMap<string, Record<string, unknown>>>;
   /** Removes every event and every plugin row. For tests. */
@@ -132,7 +138,8 @@ export function memoryAdapter(): MemoryAdapter {
   return {
     ...base,
     get events() {
-      return rows as unknown as StoredEvent[];
+      // The adapter stores Dates and JSON values as they are, so each row is a MemoryRow.
+      return rows as MemoryRow[];
     },
     tables,
     clear() {

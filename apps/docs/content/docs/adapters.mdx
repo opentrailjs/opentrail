@@ -16,6 +16,8 @@ import { memoryAdapter, opentrail } from "opentrail";
 const audit = opentrail({ database: memoryAdapter(), actions });
 ```
 
+In a test, read what it stored from its `events`, oldest first. Each is a `MemoryRow`: the row as a database would hold it, so plugin columns sit at the top (`row.region`), not under `fields`. Use `audit.query()` or `audit.get()` to read events as your app sees them.
+
 ## Writing an adapter
 
 An adapter has three methods: `insert`, `query` and `get`. `insert` skips an event whose `idempotencyKey` is already stored, or repeated in the same batch, without an error, and a fourth method, `getByIdempotencyKeys(keys)`, returns the stored events for those keys so `log()` can hand back the first one. Leave it out and `log()` refuses events with a key. `createAdapter` handles table names, JSON and dates for databases without those types, and cursor paging, so most adapters are short.

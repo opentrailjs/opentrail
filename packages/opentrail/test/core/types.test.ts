@@ -1,7 +1,8 @@
-import { describe, expectTypeOf, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import { defineActions } from "../../src/actions";
 import { memoryAdapter } from "../../src/adapters/memory";
 import { opentrail } from "../../src/opentrail";
+import { definePlugin } from "../../src/plugin";
 import type { AuditEvent } from "../../src/types";
 
 const actions = defineActions({
@@ -13,6 +14,27 @@ const audit = opentrail({ database: memoryAdapter(), actions });
 const strict = opentrail({ database: memoryAdapter(), actions, strictActions: true });
 
 describe("types", () => {
+  it("types memoryAdapter().events as the rows it keeps, with plugin columns at the top", async () => {
+    const database = memoryAdapter();
+    const regional = opentrail({
+      database,
+      plugins: [
+        definePlugin({
+          id: "region",
+          schema: { region: { type: "string" } },
+          hooks: { before: (event) => ({ ...event, fields: { ...event.fields, region: "eu" } }) },
+        }),
+      ],
+    });
+    await regional.log({ action: "invoice.updated" });
+    const [row] = database.events;
+    expect(row?.region).toBe("eu");
+    expect(row).not.toHaveProperty("fields");
+    expect(row?.occurredAt).toBeInstanceOf(Date);
+    expectTypeOf(row?.occurredAt).toEqualTypeOf<Date | undefined>();
+    expectTypeOf(row?.region).toEqualTypeOf<unknown>();
+  });
+
   it("types declared actions and their targets", () => {
     // Compile-time only: these functions are never called.
     const _check = async () => {

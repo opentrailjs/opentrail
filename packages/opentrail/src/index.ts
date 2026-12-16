@@ -1,6 +1,6 @@
 export { type ActionDefinition, type ActionMap, defineActions, isValidActionName } from "./actions";
 export { type AdapterOptions, type AdapterRow, type CreateAdapterConfig, createAdapter } from "./adapter";
-export { type MemoryAdapter, memoryAdapter } from "./adapters/memory";
+export { type MemoryAdapter, type MemoryRow, memoryAdapter } from "./adapters/memory";
 export type {
   AcceptLateReport,
   AcceptLateRequest,
