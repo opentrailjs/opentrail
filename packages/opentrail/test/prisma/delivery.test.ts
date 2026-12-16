@@ -3,7 +3,7 @@ import { definePlugin, type OpentrailPlugin, opentrail, opentrailSchema } from "
 import { prismaAdapter } from "../../src/prisma/index";
 import type { AuditEvent } from "../../src/types";
 import { checkDeadLetters, skippingSink } from "../core/dead-letter-checks";
-import { checkJsonValues } from "../core/json-checks";
+import { checkJsonNull, checkJsonValues, notesPlugin } from "../core/json-checks";
 import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
 import { OUTBOX_SCHEMA } from "./setup/prepare-schema";
@@ -40,7 +40,7 @@ function sinkPlugin() {
 it("the test schema matches what the plugins ask for", () => {
   expect(
     opentrailSchema({
-      plugins: [region, sinkPlugin().plugin],
+      plugins: [region, sinkPlugin().plugin, notesPlugin("outbox_note")],
       delivery: { tableName: "outbox_delivery", deadLetterTableName: "outbox_dead_letter" },
     }),
   ).toEqual(OUTBOX_SCHEMA);
@@ -85,6 +85,20 @@ for (const target of testDatabases) {
     it("keeps JSON values as they went in, strings that look like JSON too", async () => {
       const { audit } = await setup();
       await checkJsonValues(audit.options.database, "outbox_delivery");
+    });
+
+    it("sets an optional JSON field of a plugin table back to null", async () => {
+      const { prisma } = await setup();
+      const audit = opentrail({
+        database: prismaAdapter(prisma, { tableName: "outbox_event" }),
+        plugins: [notesPlugin("outbox_note")],
+      });
+      await checkJsonNull(audit.options.database, "outbox_note");
+      // Stored as SQL NULL, which Prisma reads back as null just like the JSON value null.
+      const [row] = (await prisma.$queryRawUnsafe("SELECT COUNT(*) AS n FROM outbox_note WHERE data IS NULL")) as {
+        n: unknown;
+      }[];
+      expect(Number(row?.n)).toBe(1);
     });
 
     it("sends each event once when two processes deliver at the same time", async () => {

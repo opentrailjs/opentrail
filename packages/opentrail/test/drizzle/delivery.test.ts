@@ -6,7 +6,7 @@ import { definePlugin, type OpentrailPlugin, opentrail, opentrailSchema, rejecte
 import { toStoredEvent } from "../../src/stored";
 import type { AuditEvent } from "../../src/types";
 import { checkDeadLetters, skippingSink } from "../core/dead-letter-checks";
-import { checkJsonValues } from "../core/json-checks";
+import { checkJsonNull, checkJsonValues, NOTE_TABLE, notesPlugin } from "../core/json-checks";
 import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
 import { idAt } from "../core/old-events";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
@@ -46,6 +46,7 @@ const region = definePlugin({
 const TABLE = "outbox_event";
 const MARKS = "outbox_delivery";
 const LETTERS = "outbox_dead_letter";
+const NOTES = "outbox_note";
 
 for (const target of testDatabases) {
   const schema = opentrailSchema({
@@ -55,14 +56,15 @@ for (const target of testDatabases) {
   const events = auditTable(target.provider, TABLE, schema.fields);
   const marks = pluginTable(target.provider, MARKS, schema.tables[MARKS] as never);
   const letters = pluginTable(target.provider, LETTERS, schema.tables[LETTERS] as never);
+  const notes = pluginTable(target.provider, NOTES, NOTE_TABLE as never);
   let tdb: TestDatabase | undefined;
   const ready = async () => {
     if (!tdb) {
       tdb = await openDatabase(target);
       open.push(tdb);
-      await tdb.createTables({ events, marks, letters });
+      await tdb.createTables({ events, marks, letters, notes });
     }
-    await tdb.truncate([events, marks, letters]);
+    await tdb.truncate([events, marks, letters, notes]);
     return tdb;
   };
   const setup = async () => {
@@ -102,6 +104,12 @@ for (const target of testDatabases) {
         const logged = await audit.log({ action: "invoice.updated", fields: { tags } });
         expect((await audit.get(logged?.id as string))?.fields?.tags).toEqual(tags);
       }
+    });
+
+    it("sets an optional JSON field of a plugin table back to null", async () => {
+      const { db } = await ready();
+      const audit = opentrail({ database: drizzleAdapter(db, { tableName: TABLE }), plugins: [notesPlugin(NOTES)] });
+      await checkJsonNull(audit.options.database, NOTES);
     });
 
     it("sends each event once when two processes deliver at the same time", async () => {

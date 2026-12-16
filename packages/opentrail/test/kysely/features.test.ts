@@ -11,7 +11,7 @@ import {
 import { kyselyAdapter } from "../../src/kysely/index";
 import type { AuditEvent } from "../../src/types";
 import { checkDeadLetters, skippingSink } from "../core/dead-letter-checks";
-import { checkJsonValues } from "../core/json-checks";
+import { checkJsonNull, checkJsonValues, notesPlugin } from "../core/json-checks";
 import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
 import { oldEvents } from "../core/old-events";
 import { type KyselyTestDatabase, kyselyDatabases, openKysely } from "./setup/databases";
@@ -72,6 +72,7 @@ const TABLES = [
   "k_retention",
   "k_hold",
   "k_subject_key",
+  "k_note",
   "m_event",
   "m_delivery",
 ];
@@ -159,6 +160,11 @@ for (const target of kyselyDatabases) {
         const logged = await audit.log({ action: "invoice.updated", fields: { tags } });
         expect((await audit.get(logged?.id as string))?.fields?.tags).toEqual(tags);
       }
+    });
+
+    it("sets an optional JSON field of a plugin table back to null", async () => {
+      const audit = await fresh({ plugins: [notesPlugin("k_note")] }, "k_event");
+      await checkJsonNull(audit.options.database, "k_note");
     });
 
     it("sends each event once when two processes deliver at the same time", async () => {

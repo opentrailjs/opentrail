@@ -9,7 +9,7 @@ import { definePlugin, type OpentrailSink } from "../../src/plugin";
 import { deliveryTable, opentrailSchema } from "../../src/schema";
 import { toStoredEvent } from "../../src/stored";
 import type { AuditEvent, StoredEvent } from "../../src/types";
-import { checkJsonValues } from "./json-checks";
+import { checkJsonNull, checkJsonValues, notesPlugin } from "./json-checks";
 import { checkUpdateRow } from "./lease-checks";
 
 /** An event id made at `ms`, which generateId can't do for a time in the past. */
@@ -686,6 +686,11 @@ describe("several processes", () => {
   it("keeps JSON values as they went in, strings that look like JSON too", async () => {
     const { audit } = setup(recorder().plugin);
     await checkJsonValues(audit.options.database, "audit_delivery");
+  });
+
+  it("sets an optional JSON field of a plugin table back to null", async () => {
+    const audit = opentrail({ database: memoryAdapter(), plugins: [notesPlugin("audit_note")] });
+    await checkJsonNull(audit.options.database, "audit_note");
   });
 
   it("keeps one row per sink in the mark table, which says who is sending", async () => {

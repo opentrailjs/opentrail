@@ -1,3 +1,5 @@
+// The browser runtime: it holds Prisma's null values without loading the query engine or Node modules.
+import * as prismaRuntime from "@prisma/client/runtime/index-browser";
 import {
   type AdapterOptions,
   type AdapterRow,
@@ -157,6 +159,13 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
 
   let schema: OpentrailSchema = { fields: {}, tables: {} };
   let jsonFields: string[] = [...JSON_FIELDS];
+  /** Prisma's value for a NULL Json column. Every runtime of a client shares it. */
+  const dbNull = (): unknown => {
+    const value = (prismaRuntime as { DbNull?: unknown }).DbNull;
+    if (value === undefined)
+      throw new OpentrailError("CONFIG", "This version of @prisma/client has no DbNull. Use Prisma 7 or later.");
+    return value;
+  };
   const pluginTable = (table: string, client: AnyPrisma = prisma): { d: AnyPrisma; def: TableDef } => {
     const def = schema.tables[table];
     if (!def) throw new OpentrailError("CONFIG", `No plugin adds a table named "${table}".`);
@@ -317,9 +326,12 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
     async upsertRow(table, row) {
       const { d, def } = pluginTable(table);
       const data: Record<string, unknown> = { ...row };
-      // Prisma refuses a plain null for a Json field. Leaving it out stores NULL on create and keeps the old value on update.
+      // Prisma refuses a plain null for a Json field: DbNull stores NULL, on create and on update.
+      // A field left out stays out: NULL on create, its old value on update, as with the other adapters.
       for (const [field, f] of Object.entries(def.fields)) {
-        if (f.type === "json" && (data[field] === null || data[field] === undefined)) delete data[field];
+        if (f.type !== "json") continue;
+        if (data[field] === null) data[field] = dbNull();
+        else if (data[field] === undefined) delete data[field];
       }
       const { [def.primaryKey]: _key, ...update } = data;
       await d.upsert({ where: { [def.primaryKey]: row[def.primaryKey] }, create: data, update });
@@ -327,9 +339,9 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
     async updateRow(table, key, values, { where }) {
       const { d, def } = pluginTable(table);
       const data: Record<string, unknown> = { ...values };
-      // As in upsertRow: a null Json field is left out, so it keeps its value.
+      // As in upsertRow: a null Json field is set with DbNull.
       for (const [field, f] of Object.entries(def.fields)) {
-        if (f.type === "json" && data[field] === null) delete data[field];
+        if (f.type === "json" && data[field] === null) data[field] = dbNull();
       }
       const { count } = await d.updateMany({
         where: { [def.primaryKey]: key, [where.field]: where.equals },

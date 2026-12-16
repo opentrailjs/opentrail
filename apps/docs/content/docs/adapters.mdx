@@ -40,7 +40,7 @@ Plugins can add columns to the event table and tables of their own. `createAdapt
 | -------------------------- | -------------------------------------------------------------- |
 | `readAfter({ after, limit })` | Rows with an id above `after`, oldest first                 |
 | `getRow(table, key)`       | One row of a plugin table, by primary key                      |
-| `upsertRow(table, row)`    | Inserts or replaces one row of a plugin table                  |
+| `upsertRow(table, row)`    | Inserts or replaces one row of a plugin table. A `null` value stores NULL, in a `json` field too |
 
 [Checkpoints](/docs/tamper-proof) need `readAfter` and `getRow` too, and two more:
 
@@ -53,7 +53,7 @@ So that only one server sends to a sink at a time, delivery also uses `insertRow
 
 | Method                                               | What it does                                                   |
 | ---------------------------------------------------- | -------------------------------------------------------------- |
-| `updateRow(table, key, values, { where: { field, equals } })` | Sets `values` on the row with this key, in one statement, only while the string field `field` holds `equals`, or is empty when `equals` is `null`. Returns whether it wrote the row |
+| `updateRow(table, key, values, { where: { field, equals } })` | Sets `values` on the row with this key, in one statement, only while the string field `field` holds `equals`, or is empty when `equals` is `null`. A `null` value stores NULL, as in `upsertRow`. Returns whether it wrote the row |
 
 [Retention](/docs/retention) needs all of those, `upsertRow` for releasing a hold, and `deleteEvents(ids)`, which deletes the events with these ids and returns how many it deleted. `createAdapter` passes it at most 500 ids at a time, or fewer when you set `maxParameters` lower: the most values your database binds in one statement.
 

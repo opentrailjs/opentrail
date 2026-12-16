@@ -33,6 +33,15 @@ export const OUTBOX_SCHEMA: OpentrailSchema = {
         resentAt: { type: "date" },
       },
     },
+    // A plugin table with an optional JSON field (NOTE_TABLE in test/core/json-checks.ts).
+    outbox_note: {
+      primaryKey: "id",
+      fields: {
+        id: { type: "string", required: true },
+        owner: { type: "string" },
+        data: { type: "json" },
+      },
+    },
   },
 };
 
