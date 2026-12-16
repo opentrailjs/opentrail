@@ -181,6 +181,20 @@ export function runAdapterTests(source: AdapterSource, options: AdapterTestOptio
       expect(await ids("go!")).toEqual([bang.id]);
     });
 
+    it("finds text as it was stored, whatever its letters", async () => {
+      const name = makeEvent({ actorName: "ÉMILE" });
+      const key = makeEvent({ targetId: "INV_É" });
+      const word = makeEvent({ targetName: "straße" });
+      await adapter.insert([name, key, word]);
+      const ids = async (search: string) => (await adapter.query({ limit: 10, search })).events.map((e) => e.id);
+
+      expect(await ids("ÉMILE")).toEqual([name.id]);
+      expect(await ids("INV_É")).toEqual([key.id]);
+      expect(await ids("straße")).toEqual([word.id]);
+      // MySQL ignores accents in names, so it finds "straße" too.
+      expect(await ids("É")).toEqual(expect.arrayContaining([key.id, name.id]));
+    });
+
     it("keeps the search while paging", async () => {
       const matching = [
         makeEvent({ actorName: "Sara" }),

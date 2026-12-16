@@ -277,7 +277,9 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
       if (q.search !== undefined) {
         const pattern = searchPattern(q.search);
         qb = qb.where((eb: AnyKysely) =>
-          eb.or(SEARCH_FIELDS.map((f) => sql<boolean>`lower(${sql.ref(columnName(f))}) like ${pattern} escape '!'`)),
+          eb.or(
+            SEARCH_FIELDS.map((f) => sql<boolean>`lower(${sql.ref(columnName(f))}) like lower(${pattern}) escape '!'`),
+          ),
         );
       }
       if (q.from !== undefined) qb = qb.where("occurred_at", ">=", at(q.from));

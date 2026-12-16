@@ -100,7 +100,7 @@ CREATE INDEX audit_event_actor_name_trgm ON audit_event USING gin (lower(actor_n
 Two limits to know:
 
 - With Prisma on SQLite, `%` and `_` in a search still match any text, because Prisma can't escape them there.
-- SQLite ignores case for the letters A to Z only. A search for "É" won't find "é".
+- SQLite ignores case for the letters A to Z only. A search for "É" finds "É" but not "é".
 
 ## Your own design
 

@@ -5,13 +5,16 @@ export const SEARCH_FIELDS = ["action", "actorId", "actorName", "targetType", "t
 export const MAX_SEARCH_LENGTH = 100;
 
 /**
- * The `LIKE` pattern for a search, in lower case, with `!`, `%`, `_` and `[`
- * escaped by `!`. The same SQL works in Postgres, MySQL, SQLite and SQL Server:
+ * The `LIKE` pattern for a search, with `!`, `%`, `_` and `[` escaped by `!`.
+ * Lower both sides with the database's own `LOWER`, so a search always finds
+ * the text as it was stored: SQLite's folds A to Z only, while JavaScript's
+ * `toLowerCase` folds every letter. The same SQL works in Postgres, MySQL,
+ * SQLite and SQL Server:
  *
  * ```sql
- * LOWER(actor_name) LIKE ? ESCAPE '!'
+ * LOWER(actor_name) LIKE LOWER(?) ESCAPE '!'
  * ```
  */
 export function searchPattern(search: string): string {
-  return `%${search.toLowerCase().replace(/[!%_[]/g, "!$&")}%`;
+  return `%${search.replace(/[!%_[]/g, "!$&")}%`;
 }

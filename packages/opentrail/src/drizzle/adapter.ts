@@ -140,7 +140,7 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
       if (q.outcome !== undefined) where.push(eq(table.outcome, q.outcome));
       if (q.search !== undefined) {
         const pattern = searchPattern(q.search);
-        where.push(or(...SEARCH_FIELDS.map((f) => sql`lower(${table[f]}) like ${pattern} escape '!'`)));
+        where.push(or(...SEARCH_FIELDS.map((f) => sql`lower(${table[f]}) like lower(${pattern}) escape '!'`)));
       }
       if (q.from !== undefined) where.push(gte(table.occurredAt, q.from));
       if (q.to !== undefined) where.push(lt(table.occurredAt, q.to));
