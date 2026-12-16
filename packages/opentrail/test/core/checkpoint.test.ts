@@ -20,6 +20,14 @@ const region = definePlugin({
   hooks: { before: (event) => ({ ...event, fields: { region: "eu-west", ...event.fields } }) },
 });
 
+/** A new Ed25519 key pair, as base64 PKCS#8 and SPKI, the way `opentrail keygen` prints them. */
+async function keyPair(): Promise<{ privateKey: string; publicKey: string }> {
+  const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+  const b64 = async (format: "pkcs8" | "spki", key: CryptoKey) =>
+    Buffer.from(await crypto.subtle.exportKey(format, key)).toString("base64");
+  return { privateKey: await b64("pkcs8", pair.privateKey), publicKey: await b64("spki", pair.publicKey) };
+}
+
 function setup(options: { maxEvents?: number; secret?: string | string[]; delay?: number } = {}) {
   const database = memoryAdapter();
   const make = (secret: string | string[] = options.secret ?? SECRET) =>
@@ -35,7 +43,7 @@ function setup(options: { maxEvents?: number; secret?: string | string[]; delay?
 }
 
 /** Logs `n` events and waits a moment, so they are older than a delay of 0. */
-async function logEvents(audit: ReturnType<typeof setup>["audit"], n: number, from = 0) {
+async function logEvents(audit: Pick<ReturnType<typeof setup>["audit"], "log">, n: number, from = 0) {
   for (let i = from; i < from + n; i++) {
     await audit.log({
       action: "invoice.updated",
@@ -315,6 +323,82 @@ describe("checkpoints", () => {
     expect((await make(OTHER).verify()).problem).toMatchObject({ kind: "checkpoint", checkpoint: 1 });
     expect((await make(OTHER).verify()).problem?.message).toContain("signed");
     expect((await make([OTHER, SECRET]).verify()).ok).toBe(true);
+  });
+
+  describe("signed with an Ed25519 key pair", () => {
+    const withKeys = (
+      database: ReturnType<typeof memoryAdapter>,
+      checkpoints: { secret?: string; privateKey?: string; publicKey?: string | string[] },
+    ) => opentrail({ database, plugins: [region], checkpoints: { delay: 0, maxEvents: 2, ...checkpoints } });
+
+    it("signs with the private key, and verifies with the public key alone", async () => {
+      const { privateKey, publicKey } = await keyPair();
+      const database = memoryAdapter();
+      const app = withKeys(database, { privateKey });
+      await logEvents(app, 3);
+      expect((await app.checkpoint()).created).toHaveLength(2);
+      const stored = [...(database.tables.get(DEFAULT_CHECKPOINT_TABLE)?.values() ?? [])];
+      expect(stored.map((r) => r.signature)).toEqual([
+        expect.stringMatching(/^ed25519:[A-Za-z0-9_-]{86}$/),
+        expect.stringMatching(/^ed25519:[A-Za-z0-9_-]{86}$/),
+      ]);
+      expect(await app.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 3 });
+
+      // An auditor checks the log, and can't sign a checkpoint.
+      const auditor = withKeys(database, {
+        publicKey: `-----BEGIN PUBLIC KEY-----\n${publicKey}\n-----END PUBLIC KEY-----\n`,
+      });
+      expect(await auditor.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 3 });
+      await logEvents(app, 1, 3);
+      await expect(auditor.checkpoint()).rejects.toThrow(/can only verify/);
+    });
+
+    it("refuses checkpoints signed with another key", async () => {
+      const ours = await keyPair();
+      const theirs = await keyPair();
+      const database = memoryAdapter();
+      await logEvents(withKeys(database, { privateKey: theirs.privateKey }), 2);
+      await withKeys(database, { privateKey: theirs.privateKey }).checkpoint();
+      const result = await withKeys(database, { publicKey: ours.publicKey }).verify();
+      expect(result.problem).toMatchObject({ kind: "checkpoint", checkpoint: 1 });
+      expect(result.problem?.message).toContain("wasn't signed with any of the checkpoint keys");
+      // A rotated list accepts both.
+      expect((await withKeys(database, { publicKey: [ours.publicKey, theirs.publicKey] }).verify()).ok).toBe(true);
+    });
+
+    it("moves from a secret to a key pair, keeping the secret for older checkpoints", async () => {
+      const { privateKey, publicKey } = await keyPair();
+      const database = memoryAdapter();
+      await logEvents(withKeys(database, { secret: SECRET }), 2);
+      await withKeys(database, { secret: SECRET }).checkpoint();
+      const both = withKeys(database, { secret: SECRET, privateKey });
+      await logEvents(both, 2, 2);
+      await both.checkpoint();
+      const stored = [...(database.tables.get(DEFAULT_CHECKPOINT_TABLE)?.values() ?? [])];
+      expect(stored.map((r) => String(r.signature).startsWith("ed25519:"))).toEqual([false, true]);
+      expect(await both.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 4 });
+      expect(await withKeys(database, { secret: SECRET, publicKey }).verify()).toMatchObject({ ok: true });
+      // Without the secret, the older checkpoint can't be checked.
+      expect((await withKeys(database, { publicKey }).verify()).problem).toMatchObject({ checkpoint: 1 });
+    });
+
+    it("refuses keys that aren't Ed25519 keys, and needs something to sign or check with", async () => {
+      const { privateKey, publicKey } = await keyPair();
+      expect(() => opentrail({ database: memoryAdapter(), checkpoints: { privateKey: "not a key!" } })).toThrow(
+        /privateKey/,
+      );
+      expect(() => opentrail({ database: memoryAdapter(), checkpoints: { publicKey: [publicKey, "%%"] } })).toThrow(
+        /publicKey/,
+      );
+      expect(() => opentrail({ database: memoryAdapter(), checkpoints: {} })).toThrow(
+        /secret, a privateKey or a publicKey/,
+      );
+      // Base64 of something else fails when the key is first used.
+      const swapped = opentrail({ database: memoryAdapter(), checkpoints: { privateKey: publicKey, delay: 0 } });
+      await logEvents(swapped, 1);
+      await expect(swapped.checkpoint()).rejects.toThrow(/isn't an Ed25519 private key/);
+      expect(privateKey).not.toBe(publicKey);
+    });
   });
 
   it("names the first problem across a forged chain", async () => {

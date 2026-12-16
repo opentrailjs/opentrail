@@ -40,6 +40,9 @@ Commands:
   health       Show each sink's delivery lag, waiting events and failed tries.
                Exits with 1 when a sink is failing or behind, for cron jobs and
                health probes. Needs --config.
+  keygen       Print a new Ed25519 key pair for checkpoints, as environment
+               variables: the private key for checkpoints.privateKey, the
+               public key for checkpoints.publicKey.
   erase <id>   Forget one person: delete their key, so the personal data in
                their events can't be read again. Asks first. Needs --config,
                and the personalData option in it.
@@ -126,6 +129,8 @@ export async function run(argv: string[], io: Io): Promise<number> {
       return exportEvents(values, io);
     case "health":
       return health(values, io);
+    case "keygen":
+      return keygen(io);
     case "erase":
       return erase(positionals.slice(1), values, io);
     case "rewrap-keys":
@@ -622,6 +627,19 @@ async function health(values: Values, io: Io): Promise<number> {
     io.err(errorText(error));
     return 1;
   }
+}
+
+async function keygen(io: Io): Promise<number> {
+  const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+  const base64 = async (format: "pkcs8" | "spki", key: CryptoKey) =>
+    Buffer.from(await crypto.subtle.exportKey(format, key)).toString("base64");
+  io.out(
+    `OPENTRAIL_CHECKPOINT_PRIVATE_KEY=${await base64("pkcs8", pair.privateKey)}\nOPENTRAIL_CHECKPOINT_PUBLIC_KEY=${await base64("spki", pair.publicKey)}\n`,
+  );
+  io.err(
+    "Pass the private key as checkpoints.privateKey and keep it out of the database. Give auditors the public key, as checkpoints.publicKey: they can verify the log, but not sign it.\n",
+  );
+  return 0;
 }
 
 async function erase(ids: string[], values: Values, io: Io): Promise<number> {

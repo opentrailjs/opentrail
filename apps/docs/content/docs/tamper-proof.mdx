@@ -44,12 +44,42 @@ Or from a terminal or a cron job, with the CLI:
 
 | `checkpoints` option | Default            | Meaning                                                                 |
 | -------------------- | ------------------ | ----------------------------------------------------------------------- |
-| `secret`             |                    | Signs each checkpoint. Required. A list rotates: the first one signs, all of them verify |
+| `secret`             |                    | Signs each checkpoint with HMAC. A list rotates: the first one signs, all of them verify |
+| `privateKey`         |                    | An Ed25519 private key that signs new checkpoints instead of `secret`. See [Sign with a key pair](#sign-with-a-key-pair) |
+| `publicKey`          |                    | Ed25519 public keys `verify` accepts, besides the private key's own. A list rotates |
 | `tableName`          | `audit_checkpoint` | The checkpoint table                                                    |
 | `maxEvents`          | `1000`             | Most events in one checkpoint, up to 10000                              |
 | `delay`              | `"5m"`             | Only events older than this are covered, so a transaction that commits late, or a server with a slow clock, isn't missed. Keep it above your longest transaction plus clock skew |
 
 Two processes can run `checkpoint()` at the same time. Only one of them stores each checkpoint, and the other carries on from it.
+
+One of `secret`, `privateKey` or `publicKey` is required.
+
+### Sign with a key pair
+
+With `secret`, whoever can verify the log can also sign a checkpoint: an auditor you give the secret to, or someone who takes over the app server. Sign with an Ed25519 key pair instead, and give out only the public key. Make a pair with the CLI:
+
+<Run command="opentrail keygen" />
+
+It prints `OPENTRAIL_CHECKPOINT_PRIVATE_KEY` and `OPENTRAIL_CHECKPOINT_PUBLIC_KEY`, as base64. PEM works too.
+
+```ts title="lib/audit.ts"
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  checkpoints: { privateKey: process.env.OPENTRAIL_CHECKPOINT_PRIVATE_KEY },
+});
+```
+
+An auditor's copy has only the public key. It runs `verify()` and `opentrail verify`, and can't make a checkpoint:
+
+```ts title="auditor.ts"
+export const audit = opentrail({
+  database: drizzleAdapter(readOnlyDb),
+  checkpoints: { publicKey: process.env.OPENTRAIL_CHECKPOINT_PUBLIC_KEY },
+});
+```
+
+To move from a secret to a key pair, set `privateKey` and keep `secret`: new checkpoints are signed with the key, and the older ones still verify with the secret. Every runtime Opentrail supports has Ed25519: Node 22 and later, Bun, Deno and Cloudflare Workers.
 
 ## Verify
 
@@ -111,9 +141,9 @@ Each event is hashed (SHA-256) over all its columns, plugin columns included, in
 - a hash over the hashes of those events;
 - the first 8 bytes of each event's hash, so `verify` can name the one that changed;
 - the hash of the previous checkpoint, which links them into a chain;
-- an HMAC-SHA256 signature of all of it, made with your secret.
+- a signature of all of it: HMAC-SHA256 with your secret, or Ed25519 with your private key.
 
-To change an event without being caught, someone would have to rebuild every checkpoint after it, and they can't sign them without the secret. Events newer than the last checkpoint aren't covered yet, so run `checkpoint()` often enough for your needs.
+To change an event without being caught, someone would have to rebuild every checkpoint after it, and they can't sign them without the secret or the private key. Events newer than the last checkpoint aren't covered yet, so run `checkpoint()` often enough for your needs.
 
 ## The append-only guard
 

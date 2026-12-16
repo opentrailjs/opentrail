@@ -662,6 +662,25 @@ interface Deps {
 type CheckpointAdapter = OpentrailAdapter &
   Required<Pick<OpentrailAdapter, "readAfter" | "readRows" | "insertRow" | "getRow">>;
 
+const ED25519 = { name: "Ed25519" };
+/** An Ed25519 signature starts with this; an HMAC signature has no prefix. */
+const ED25519_PREFIX = "ed25519:";
+
+async function importEd(format: "pkcs8" | "spki", bytes: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
+  const kind = format === "pkcs8" ? "private" : "public";
+  try {
+    // The private key is extractable so its public key can be read from it.
+    return await crypto.subtle.importKey(format, bytes, ED25519, format === "pkcs8", [
+      format === "pkcs8" ? "sign" : "verify",
+    ]);
+  } catch {
+    throw new OpentrailError(
+      "CONFIG",
+      `checkpoints.${kind}Key isn't an Ed25519 ${kind} key. Make a pair with \`opentrail keygen\`.`,
+    );
+  }
+}
+
 /**
  * Checkpoints: every so often, the events written since the last checkpoint
  * are hashed together with the last checkpoint's hash, and the result is
@@ -669,7 +688,22 @@ type CheckpointAdapter = OpentrailAdapter &
  * or checkpoint that doesn't match. Nothing here runs inside `log()`.
  */
 export function createCheckpoints(deps: Deps) {
-  const { secrets, tableName, maxEvents, delay } = deps.config;
+  const { secrets, privateKey, publicKeys, tableName, maxEvents, delay } = deps.config;
+
+  let edKeys: Promise<{ sign?: CryptoKey; verify: CryptoKey[] }> | undefined;
+  /** The Ed25519 keys: the private key, and every public key, the private key's own included. */
+  const getEdKeys = () => {
+    edKeys ??= (async () => {
+      const verify = await Promise.all(publicKeys.map((k) => importEd("spki", k)));
+      if (!privateKey) return { verify };
+      const sign = await importEd("pkcs8", privateKey);
+      // A private key's JWK holds its public key as x.
+      const { x } = await crypto.subtle.exportKey("jwk", sign);
+      verify.push(await crypto.subtle.importKey("jwk", { kty: "OKP", crv: "Ed25519", x }, ED25519, false, ["verify"]));
+      return { sign, verify };
+    })();
+    return edKeys;
+  };
 
   let keys: Promise<CryptoKey[]> | undefined;
   const getKeys = () => {
@@ -682,11 +716,30 @@ export function createCheckpoints(deps: Deps) {
   };
 
   async function sign(hash: string): Promise<string> {
+    if (privateKey) {
+      const { sign: key } = await getEdKeys();
+      const signature = await crypto.subtle.sign(ED25519, key as CryptoKey, encoder.encode(hash));
+      return ED25519_PREFIX + toBase64Url(new Uint8Array(signature));
+    }
     const [key] = await getKeys();
-    return toBase64Url(new Uint8Array(await crypto.subtle.sign("HMAC", key as CryptoKey, encoder.encode(hash))));
+    if (!key) {
+      throw new OpentrailError(
+        "CONFIG",
+        "This instance can only verify checkpoints: it has checkpoints.publicKey, but no privateKey or secret to sign with.",
+      );
+    }
+    return toBase64Url(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(hash))));
   }
 
   async function signedByUs(hash: string, signature: string): Promise<boolean> {
+    if (signature.startsWith(ED25519_PREFIX)) {
+      const bytes = fromBase64Url(signature.slice(ED25519_PREFIX.length));
+      if (bytes?.length !== 64) return false;
+      for (const key of (await getEdKeys()).verify) {
+        if (await crypto.subtle.verify(ED25519, key, bytes, encoder.encode(hash))) return true;
+      }
+      return false;
+    }
     const mac = fromBase64Url(signature);
     if (!mac) return false;
     for (const key of await getKeys()) {
@@ -850,7 +903,7 @@ export function createCheckpoints(deps: Deps) {
     }
     if (!(await signedByUs(cp.hash, cp.signature))) {
       return bad(
-        `Checkpoint ${cp.seq} wasn't signed with any of the checkpoint secrets. Check checkpoints.secret; otherwise it was forged.`,
+        `Checkpoint ${cp.seq} wasn't signed with any of the checkpoint keys. Check checkpoints.secret and publicKey; otherwise it was forged.`,
       );
     }
     const digests = splitDigests(parsed.digestData);
@@ -877,7 +930,7 @@ export function createCheckpoints(deps: Deps) {
       return bad(`Revision ${r.run} of checkpoint ${cp.seq} was changed after it was made.`);
     }
     if (!(await signedByUs(r.hash, r.signature))) {
-      return bad(`Revision ${r.run} of checkpoint ${cp.seq} wasn't signed with any of the checkpoint secrets.`);
+      return bad(`Revision ${r.run} of checkpoint ${cp.seq} wasn't signed with any of the checkpoint keys.`);
     }
     const digests = splitDigests(r.digestData);
     if (
@@ -939,7 +992,7 @@ export function createCheckpoints(deps: Deps) {
         return bad(`The retention record for checkpoint ${cp.seq} was changed after it was made.`);
       }
       if (!(await signedByUs(r.hash, r.signature))) {
-        return bad(`The retention record for checkpoint ${cp.seq} wasn't signed with any of the checkpoint secrets.`);
+        return bad(`The retention record for checkpoint ${cp.seq} wasn't signed with any of the checkpoint keys.`);
       }
       let last = -1;
       for (const k of r.kept) {

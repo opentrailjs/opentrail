@@ -102,7 +102,7 @@ These are the audit-log questions that come up most in security questionnaires, 
 - **8.10 Information deletion**: `prune()` deletes events past `keep`, and records each removal.
 - **8.11 Data masking**: redaction, hash mode and IP truncation.
 - **8.13 Information backup**: the S3 archive keeps a copy outside the database.
-- **8.24 Use of cryptography**: SHA-256 hashes, HMAC-SHA256 signatures and constant-time checks through Web Crypto. The checkpoint and context secrets can be rotated by passing a list: the first one signs, all of them verify.
+- **8.24 Use of cryptography**: SHA-256 hashes, HMAC-SHA256 or Ed25519 signatures and constant-time checks through Web Crypto. The checkpoint and context secrets can be rotated by passing a list: the first one signs, all of them verify.
 
 ### What you still do
 

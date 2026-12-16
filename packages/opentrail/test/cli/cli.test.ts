@@ -2,7 +2,9 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { memoryAdapter } from "../../src/adapters/memory";
 import { run } from "../../src/cli/run";
+import { opentrail } from "../../src/opentrail";
 
 function io(cwd: string) {
   const out: string[] = [];
@@ -639,6 +641,25 @@ export const audit = opentrail({ database: memoryAdapter() });
     const none = io(cwd);
     expect(await run(["health", "--config", "plain.mjs"], none)).toBe(0);
     expect(none.stdout.join("")).toBe("There are no sink plugins to deliver to.\n");
+  });
+});
+
+describe("opentrail keygen", () => {
+  it("prints an Ed25519 key pair that signs and verifies checkpoints", async () => {
+    const t = io(tmpdir());
+    expect(await run(["keygen"], t)).toBe(0);
+    const out = t.stdout.join("");
+    const privateKey = /^OPENTRAIL_CHECKPOINT_PRIVATE_KEY=(\S+)$/m.exec(out)?.[1];
+    const publicKey = /^OPENTRAIL_CHECKPOINT_PUBLIC_KEY=(\S+)$/m.exec(out)?.[1];
+    expect(privateKey).toBeDefined();
+    expect(publicKey).toBeDefined();
+    expect(t.stderr.join("")).toContain("public key");
+    const database = memoryAdapter();
+    const app = opentrail({ database, checkpoints: { privateKey, delay: 0 } });
+    await app.log({ action: "invoice.paid" });
+    await new Promise((r) => setTimeout(r, 5));
+    await app.checkpoint();
+    expect(await opentrail({ database, checkpoints: { publicKey } }).verify()).toMatchObject({ ok: true, events: 1 });
   });
 });
 

@@ -321,9 +321,10 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
   redeliver(req: RedeliverRequest): Promise<RedeliverReport>;
   /**
    * Hashes the events written since the last checkpoint together with that
-   * checkpoint's hash, signs the result with `checkpoints.secret` and stores
-   * it. Run it from a cron job, every hour for example. Writes don't slow
-   * down: `log()` never hashes anything.
+   * checkpoint's hash, signs the result with `checkpoints.privateKey`, or
+   * `checkpoints.secret` without one, and stores it. Run it from a cron job,
+   * every hour for example. Writes don't slow down: `log()` never hashes
+   * anything.
    *
    * ```ts
    * export async function GET() {
