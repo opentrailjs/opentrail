@@ -826,17 +826,26 @@ function syncError(info: TableInfo, kind: string, method: string): OpentrailErro
 
 // ---------- insert ----------
 
-/** Fills $defaultFn primary keys now (Drizzle would do it while building the SQL), so we know the ids. */
-function fillDefaultKeys(info: TableInfo, values: Record<string, unknown>[]): void {
+/**
+ * Fills $defaultFn primary keys now (Drizzle would do it while building the SQL), so we know the ids.
+ * They go in the builder's own values, which Drizzle reads; the function returned takes them out
+ * again, so the builder run a second time gets new ids, as it does without Opentrail.
+ */
+function fillDefaultKeys(info: TableInfo, values: Record<string, unknown>[]): () => void {
+  const filled: [Record<string, unknown>, string][] = [];
   for (const row of values) {
     for (const p of info.pk) {
       const col = p.column as AnyDrizzle;
       if (row[p.key] === undefined && typeof col.defaultFn === "function") {
         const v = col.defaultFn();
         row[p.key] = is(v, SQL) ? v : new Param(v, p.column);
+        filled.push([row, p.key]);
       }
     }
   }
+  return () => {
+    for (const [row, key] of filled) delete row[key];
+  };
 }
 
 function paramValue(value: unknown): { known: boolean; value?: unknown } {
@@ -895,9 +904,18 @@ async function captureInsert(
   scope: Scope,
   info: TableInfo,
   builder: AnyDrizzle,
-  run: () => Promise<unknown>,
+  execute: () => Promise<unknown>,
 ): Promise<unknown> {
   const cfg = builder.config;
+  // Takes out the ids fillDefaultKeys put in, once the insert has run.
+  let restore = () => {};
+  const run = async () => {
+    try {
+      return await execute();
+    } finally {
+      restore();
+    }
+  };
   const values: Record<string, unknown>[] | undefined = Array.isArray(cfg.values) ? cfg.values : undefined;
   const summary = async (reason: string, count?: number) => {
     const result = await run();
@@ -909,7 +927,7 @@ async function captureInsert(
   if (!values || cfg.select || (cfg.withList?.length ?? 0) > 0) return summary("insert from a select or a WITH clause");
   if (values.length > shared.maxRows) return summary(`more than ${shared.maxRows} rows`, values.length);
 
-  fillDefaultKeys(info, values);
+  restore = fillDefaultKeys(info, values);
   const given = values.map((row) => info.pk.map((p) => paramValue(row[p.key])));
   const allKnown = given.every((k) => k.every((v) => v.known));
   const keys = allKnown ? given.map((k) => k.map((v) => v.value)) : undefined;

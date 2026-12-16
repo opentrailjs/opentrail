@@ -72,6 +72,17 @@ for (const target of testDatabases) {
       });
     });
 
+    it("gives an insert awaited twice a new $defaultFn id each time, as Drizzle does", async () => {
+      const insert = db.insert(schema.invoices).values(newInvoice());
+      await insert;
+      await insert;
+      const rows = await raw.select().from(schema.invoices);
+      expect(rows).toHaveLength(2);
+      const ids = new Set(rows.map((r: { id: string }) => r.id));
+      expect(ids.size).toBe(2);
+      expect(new Set((await all()).map((e) => e.target?.id))).toEqual(ids);
+    });
+
     it("records an update with only the fields that changed", async () => {
       await raw.insert(schema.invoices).values({ id: "inv_a", ...newInvoice() });
       await db
