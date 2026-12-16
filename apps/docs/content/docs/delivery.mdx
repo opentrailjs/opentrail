@@ -63,7 +63,7 @@ webhookSink({ url, retry: { base: "2s", max: "10m" } });
 
 When a receiver asks for a longer wait, for example with a `Retry-After` header on a 429 or 503, the sink waits at least that long.
 
-The built-in HTTP sinks (webhook, Datadog, Splunk and S3) never follow redirects: a redirect is a failure that tells you to update the url. A 4xx answer that refuses the events themselves, such as 400, 413 or 422, refuses them for good. 401, 403, 404, 405, 407, 408, 409, 410, 425 and 429 mean the setup is wrong or to try later, so they are retried and nothing is lost once you fix it.
+The built-in HTTP sinks (webhook, Datadog, Splunk and S3) never follow redirects: a redirect is a failure that tells you to update the url. A 4xx answer that refuses the events themselves, such as 400, 413 or 422, refuses them for good. When a receiver refuses a batch but takes all of its parts, as one with a size limit does with 413, the batch was too large, not an event in it: the sink then sends batches no larger than the parts it took, until the process restarts, and logs a warning once. Set a smaller `batchSize` to keep it that way. 401, 403, 404, 405, 407, 408, 409, 410, 425 and 429 mean the setup is wrong or to try later, so they are retried and nothing is lost once you fix it.
 
 ## Delivery health
 

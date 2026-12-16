@@ -108,6 +108,29 @@ describe("webhookSink", () => {
     expect(new Set(ids).size).toBe(1);
   });
 
+  it("sends smaller batches after the receiver answers 413 to one but takes its halves", async () => {
+    const sizes: number[] = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => {
+        body += c;
+      });
+      req.on("end", () => {
+        const n = (JSON.parse(body) as WebhookPayload).events.length;
+        sizes.push(n);
+        res.statusCode = n > 2 ? 413 : 200;
+        res.end();
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    servers.push(server);
+    const audit = setup(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`, { batchSize: 4 });
+    for (let i = 0; i < 8; i++) await audit.log({ action: "invoice.created" });
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 8, caughtUp: true });
+    // The first batch of 4 is refused and its halves taken; the rest go 2 at a time.
+    expect(sizes).toEqual([4, 2, 2, 2, 2]);
+  });
+
   it("catches up after the receiver was unreachable", async () => {
     const audit = setup("http://127.0.0.1:9/never", { timeout: "1s" });
     await audit.log({ action: "invoice.created" });

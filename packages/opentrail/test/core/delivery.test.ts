@@ -470,6 +470,39 @@ describe("refused events", () => {
     expect(stopping.received).toEqual([ids[0]]);
   });
 
+  it("sends smaller batches once the receiver refuses a batch whole but takes its parts", async () => {
+    const sizes: number[] = [];
+    const plugin = definePlugin({
+      id: "limited",
+      sink: {
+        batchSize: 8,
+        retry: { base: 0, max: 0 },
+        async send(events) {
+          sizes.push(events.length);
+          if (events.length > 4) throw rejected("413 Payload Too Large");
+        },
+      },
+    });
+    const { audit, logger, log } = setup(plugin as never);
+    await log(16);
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 16, caughtUp: true });
+    expect(sizes).toEqual([8, 4, 4, 4, 4]);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("at most 4 events a batch"));
+    // Later runs keep the smaller size.
+    await log(8);
+    await audit.deliver();
+    expect(sizes.slice(5)).toEqual([4, 4]);
+  });
+
+  it("keeps the batch size when the receiver refused an event, not the batch", async () => {
+    const s = picky("one-bad", { batchSize: 4, onRejected: "skip" });
+    const { audit } = setup(s.plugin as never);
+    for (let i = 0; i < 8; i++) await audit.log({ action: i === 1 ? "bad.event" : "a.good" });
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 7, skipped: 1 });
+    // 0-3 refused, 0-1 refused, 0 sent, 1 refused, 2-3 sent, then 4-7 in one batch.
+    expect(s.calls()).toBe(6);
+  });
+
   it("makes errors that mark a refusal", () => {
     const error = rejected("nope", { cause: "x" });
     expect(error).toBeInstanceOf(Error);

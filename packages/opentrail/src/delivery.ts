@@ -265,6 +265,17 @@ export function createDelivery(deps: Deps) {
   for (const s of sinks) if (s.sink.maxWait !== undefined) parseDuration(s.sink.maxWait, `Sink "${s.id}" maxWait`);
   /** Whether any sink passes over refused events, and so keeps dead letters. */
   const skipping = sinks.some((s) => s.sink.onRejected === "skip");
+  /**
+   * Smaller batch sizes, by sink, for receivers that refused a batch whole
+   * but took its parts, such as one that answers 413 above a size. Kept for
+   * the life of the process.
+   */
+  const smaller = new Map<string, number>();
+  /** The batch size to use for a sink: its own, or a smaller one its receiver asked for. */
+  const batchSizeOf = (plugin: OpentrailPlugin & { sink: OpentrailSink }) => {
+    const size = Math.max(1, Math.floor(plugin.sink.batchSize ?? DEFAULT_BATCH));
+    return Math.min(size, smaller.get(plugin.id) ?? size);
+  };
   let queue: Promise<unknown> = Promise.resolve();
 
   function requireAdapter() {
@@ -558,7 +569,7 @@ export function createDelivery(deps: Deps) {
     lease: Lease | undefined,
   ): Promise<void> {
     const { sink } = plugin;
-    const size = Math.max(1, Math.floor(sink.batchSize ?? DEFAULT_BATCH));
+    let size = batchSizeOf(plugin);
     const maxBatches = Math.max(1, Math.floor(opts.maxBatches ?? DEFAULT_MAX_BATCHES));
     const base = parseDuration(sink.retry?.base ?? "1s", `Sink "${plugin.id}" retry.base`);
     const max = parseDuration(sink.retry?.max ?? "5m", `Sink "${plugin.id}" retry.max`);
@@ -638,6 +649,9 @@ export function createDelivery(deps: Deps) {
           break;
         }
         let failed = batch;
+        // What the halves found: events refused, and the largest part the receiver took.
+        let refusedEvents = 0;
+        let largestPart = 0;
         const last = batch[batch.length - 1];
         // Every event below a part's last one was sent already; past the batch's last one, the read got to `scanned`.
         // Not so in a batch sent again, which an event that committed late can sit among.
@@ -654,6 +668,7 @@ export function createDelivery(deps: Deps) {
         const halves = async (rows: StoredEvent[], refusal: unknown): Promise<unknown> => {
           if (rows.length === 1) {
             const row = rows[0] as StoredEvent;
+            refusedEvents++;
             if (!skip) {
               failed = rows;
               return refusal;
@@ -672,6 +687,7 @@ export function createDelivery(deps: Deps) {
           for (const part of [rows.slice(0, middle), rows.slice(middle)]) {
             const partError = await send(part, (mark as DeliveryMark).attempts + 1);
             if (partError === undefined) {
+              largestPart = Math.max(largestPart, part.length);
               report.sent += part.length;
               mark = await advance(mark as DeliveryMark, part, upTo(part), now);
               continue;
@@ -692,6 +708,14 @@ export function createDelivery(deps: Deps) {
         } else if (isRejected(error)) {
           // The receiver refused something for good: find what, and send the rest.
           error = await halves(batch, error);
+          // Every part went: the receiver refused the batch for its size, not for an event in it.
+          if (error === undefined && refusedEvents === 0 && largestPart < size) {
+            size = largestPart;
+            smaller.set(plugin.id, size);
+            deps.logger.warn(
+              `[opentrail] Sink "${plugin.id}" had a batch of ${batch.length} events refused, but its parts taken. It sends at most ${size} events a batch from now on, until the process restarts.`,
+            );
+          }
         }
         if (error !== undefined) {
           const attempts = mark.attempts + 1;
@@ -827,7 +851,7 @@ export function createDelivery(deps: Deps) {
       else missing.push(id);
     }
     rows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    const size = Math.max(1, Math.floor(sink.batchSize ?? DEFAULT_BATCH));
+    const size = batchSizeOf(plugin as OpentrailPlugin & { sink: OpentrailSink });
     const report: RedeliverReport = { sent: 0, missing };
     for (let i = 0; i < rows.length; i += size) {
       const batch = rows.slice(i, i + size);
