@@ -87,12 +87,14 @@ ocsf({
   "subject": "invoice/inv_12",
   "datacontenttype": "application/json",
   "data": { "action": "invoice.updated", "actor": { "type": "user", "id": "user_1" } },
-  "traceid": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-8000000000000001-01",
   "organizationid": "org_1"
 }
 ```
 
 `data` holds the whole event. `source` defaults to `"/opentrail"` and can be a function of the event. `typePrefix` defaults to `"opentrail."`.
+
+The trace goes in `traceparent`, the CloudEvents [Distributed Tracing extension](https://github.com/cloudevents/spec/blob/main/cloudevents/extensions/distributed-tracing.md), so Knative, Dapr and other receivers carry the trace on. It has the event's trace id, and the last 16 hex digits of the event id stand for the span, since Opentrail keeps no span id. A trace id that isn't a W3C one (32 hex digits) has no standard attribute: it stays in `data.context.traceId`. The organization goes in the extension `organizationid`.
 
 The Kafka and RabbitMQ sinks set each message's content type to the format's own (`application/cloudevents+json` for CloudEvents). The webhook sink sends a CloudEvents batch: a bare JSON array as `application/cloudevents-batch+json`. With any other format, a webhook body stays `{ "events": [...] }`, with each event in the format.
 

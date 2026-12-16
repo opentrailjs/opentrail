@@ -234,8 +234,11 @@ export interface CloudEvent {
   datacontenttype: "application/json";
   /** The Opentrail event, with `occurredAt` as an ISO string. */
   data: Omit<AuditEvent, "occurredAt"> & { occurredAt: string };
-  /** The event's trace id, so one piece of work can be followed across systems. */
-  traceid?: string;
+  /**
+   * The event's trace, as the Distributed Tracing extension carries it: a W3C
+   * `traceparent` with the event's trace id. Only for a W3C trace id.
+   */
+  traceparent?: string;
   /** The event's organization, for routing per customer. */
   organizationid?: string;
 }
@@ -251,13 +254,28 @@ export interface CloudEventsOptions {
  * Writes each event as a CloudEvent (version 1.0, structured JSON), the
  * envelope that queues, Knative, Azure Event Grid and many webhook receivers
  * read. `id` is the event id, `type` the action with a prefix, `subject` the
- * record the event happened to, and `data` the whole event. The trace id and
- * organization are added as the extensions `traceid` and `organizationid`.
+ * record the event happened to, and `data` the whole event. A W3C trace id
+ * goes in `traceparent`, the Distributed Tracing extension, and the
+ * organization in the extension `organizationid`.
  *
  * ```ts
  * webhookSink({ url, format: cloudEvents({ source: "https://billing.acme.com" }) })
  * ```
  */
+/**
+ * A W3C `traceparent` for the event, or `undefined` when its trace id isn't a
+ * W3C one. Opentrail keeps no span id, so the event stands for one: the last
+ * 16 hex digits of its id. The flags mark it sampled, so tools that follow the
+ * trace keep what comes after.
+ */
+function traceparent(event: AuditEvent): string | undefined {
+  const traceId = event.context?.traceId;
+  if (!traceId || !/^[0-9a-f]{32}$/.test(traceId) || /^0+$/.test(traceId)) return undefined;
+  const hex = event.id.toLowerCase().replace(/[^0-9a-f]/g, "");
+  const span = hex.length >= 16 && !/^0+$/.test(hex.slice(-16)) ? hex.slice(-16) : "0000000000000001";
+  return `00-${traceId}-${span}-01`;
+}
+
 export function cloudEvents(options: CloudEventsOptions = {}): EventFormat<CloudEvent> {
   const prefix = options.typePrefix ?? "opentrail.";
   const source = options.source ?? "/opentrail";
@@ -278,7 +296,7 @@ export function cloudEvents(options: CloudEventsOptions = {}): EventFormat<Cloud
         subject: event.target ? `${event.target.type}/${event.target.id}` : undefined,
         datacontenttype: "application/json",
         data: { ...event, occurredAt: time },
-        traceid: event.context?.traceId,
+        traceparent: traceparent(event),
         organizationid: event.organizationId,
       } as CloudEvent);
     },

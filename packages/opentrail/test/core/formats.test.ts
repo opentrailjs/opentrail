@@ -183,9 +183,19 @@ describe("cloudEvents()", () => {
       subject: "invoice/inv_12",
       datacontenttype: "application/json",
       data: { ...event, occurredAt: "2026-12-13T10:00:00.123Z" },
-      traceid: "trace_1",
       organizationid: "org_1",
     });
+  });
+
+  it("carries a W3C trace id as traceparent, with the event id's last 16 hex digits as the span", () => {
+    const traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+    const out = cloudEvents().format({ ...event, context: { traceId } });
+    expect(out.traceparent).toBe(`00-${traceId}-8000000000000001-01`);
+    expect(Object.keys(out)).not.toContain("traceid");
+    // Any other trace id has no standard attribute: it stays in data.
+    const other = cloudEvents().format(event);
+    expect(Object.keys(other)).not.toContain("traceparent");
+    expect(other.data.context?.traceId).toBe("trace_1");
   });
 
   it("takes a type prefix and a source per event, and leaves out empty attributes", () => {
@@ -193,7 +203,7 @@ describe("cloudEvents()", () => {
     const out = format.format({ ...event, target: undefined, organizationId: undefined, context: undefined });
     expect(out).toMatchObject({ type: "com.acme.invoice.updated", source: "/orgs/none" });
     expect(Object.keys(out)).not.toContain("subject");
-    expect(Object.keys(out)).not.toContain("traceid");
+    expect(Object.keys(out)).not.toContain("traceparent");
     expect(format.contentType).toBe("application/cloudevents+json");
   });
 });
