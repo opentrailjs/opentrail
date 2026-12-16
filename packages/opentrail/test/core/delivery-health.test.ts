@@ -61,6 +61,20 @@ function setup(...plugins: ReturnType<typeof recorder>["plugin"][]) {
   return { audit, database, logger, log, logOld };
 }
 
+describe("audit.deliveryHealth() with maxWait", () => {
+  it("gives a sink that holds small batches its maxWait before it counts as behind", async () => {
+    const held = recorder("held", { maxWait: "10m" });
+    const plain = recorder("plain");
+    const { audit, logOld } = setup(held.plugin, plain.plugin);
+    await logOld(1, 5 * 60_000);
+    const health = await audit.deliveryHealth({ behindAfter: "1m" });
+    expect(health.sinks.map((s) => [s.id, s.status])).toEqual([
+      ["held", "ok"],
+      ["plain", "behind"],
+    ]);
+  });
+});
+
 describe("audit.deliveryHealth()", () => {
   it("is ok with no sinks", async () => {
     const { audit } = setup();

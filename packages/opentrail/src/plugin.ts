@@ -31,6 +31,12 @@ export interface OpentrailSink {
   /** Most events per batch. Default 100. */
   batchSize?: number;
   /**
+   * Holds a batch smaller than `batchSize` until its oldest event is this
+   * old, so a quiet time sends a few full batches instead of many small ones.
+   * The report counts the events held in `held`. Default `0`: send at once.
+   */
+  maxWait?: Duration;
+  /**
    * Where a new sink starts: every event already in the table, or only
    * events from about now on. Default `"beginning"`.
    */

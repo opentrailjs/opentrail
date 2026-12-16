@@ -71,6 +71,24 @@ describe("audit.deliver()", () => {
     expect(r.ids()).toHaveLength(9);
   });
 
+  it("holds a batch smaller than batchSize until its oldest event is maxWait old", async () => {
+    const r = recorder("recorder", { maxWait: "500ms" });
+    const { audit, log } = setup(r.plugin);
+    await log(2);
+    expect((await audit.deliver()).sinks[0]).toEqual({ id: "recorder", sent: 0, held: 2, caughtUp: true });
+    await log(2);
+    // A full batch goes at once, and the event left over waits.
+    expect((await audit.deliver()).sinks[0]).toEqual({ id: "recorder", sent: 3, held: 1, caughtUp: true });
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect((await audit.deliver()).sinks[0]).toEqual({ id: "recorder", sent: 1, caughtUp: true });
+    expect(r.received.map((b) => b.length)).toEqual([3, 1]);
+  });
+
+  it("says a wrong maxWait when opentrail() starts, not each time the sink sends", () => {
+    const r = recorder("recorder", { maxWait: "soon" as never });
+    expect(() => setup(r.plugin)).toThrow('Sink "recorder" maxWait must be milliseconds');
+  });
+
   it("sends whole events, as log() returned them", async () => {
     const r = recorder();
     const { audit } = setup(r.plugin);

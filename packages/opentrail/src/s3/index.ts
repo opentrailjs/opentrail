@@ -53,6 +53,12 @@ export interface S3SinkOptions extends S3Options {
   format?: EventFormat;
   /** Events per object. Default 1000. */
   batchSize?: number;
+  /**
+   * Holds a batch smaller than `batchSize` until its oldest event is this
+   * old, so a quiet time doesn't make many tiny objects. Default `"5m"`;
+   * `0` writes each run's events at once.
+   */
+  maxWait?: Duration;
   /** Where to start the first time: every stored event, or only new ones. Default `"beginning"`. */
   startFrom?: "beginning" | "now";
   /** Waits between tries after a failure. Default 1s, doubling up to 5m. */
@@ -163,7 +169,8 @@ function day(date: Date): string {
 }
 
 /**
- * Archives events to S3 after they commit: one object per batch, with one
+ * Archives events to S3 after they commit: one object per batch of up to
+ * `batchSize` events, or what `maxWait` (5 minutes) gathered, with one
  * JSON event per line (NDJSON), under
  * `<prefix>events/<yyyy>/<mm>/<dd>/<first id>_<last id>.ndjson`. With
  * `objectLock`, each object is locked for the time you set, so nobody can
@@ -192,6 +199,7 @@ export function s3Sink(options: S3SinkOptions): OpentrailPlugin {
     id: options.id ?? "s3",
     sink: {
       batchSize: options.batchSize ?? 1000,
+      maxWait: options.maxWait ?? "5m",
       startFrom: options.startFrom,
       retry: options.retry,
       async send(events: AuditEvent[]) {

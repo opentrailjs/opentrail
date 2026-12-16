@@ -88,8 +88,10 @@ export interface SinkReport {
   sent: number;
   /** Events the receiver refused for good and the sink passed over, with `onRejected: "skip"`. Only when there were some. */
   skipped?: number;
-  /** `true` when nothing was left to send. */
+  /** `true` when nothing was left to send, or only a batch `maxWait` holds. */
   caughtUp: boolean;
+  /** Events in a batch smaller than `batchSize` that the sink's `maxWait` held back. Only when there were some. */
+  held?: number;
   /** The error from `send`, when the last try failed. */
   error?: unknown;
   /** When the sink will be tried again, after a failure. */
@@ -242,6 +244,7 @@ function errorText(error: unknown): string {
 export function createDelivery(deps: Deps) {
   const sinks = deps.plugins.filter((p): p is OpentrailPlugin & { sink: OpentrailSink } => Boolean(p.sink));
   if (!(deps.lease > 0)) throw new OpentrailError("CONFIG", "delivery.lease must be longer than 0.");
+  for (const s of sinks) if (s.sink.maxWait !== undefined) parseDuration(s.sink.maxWait, `Sink "${s.id}" maxWait`);
   /** Whether any sink passes over refused events, and so keeps dead letters. */
   const skipping = sinks.some((s) => s.sink.onRejected === "skip");
   let queue: Promise<unknown> = Promise.resolve();
@@ -512,6 +515,7 @@ export function createDelivery(deps: Deps) {
     const base = parseDuration(sink.retry?.base ?? "1s", `Sink "${plugin.id}" retry.base`);
     const max = parseDuration(sink.retry?.max ?? "5m", `Sink "${plugin.id}" retry.max`);
     const skip = sink.onRejected === "skip";
+    const maxWait = parseDuration(sink.maxWait ?? 0, `Sink "${plugin.id}" maxWait`);
     /** Renews the lease once a third of it has passed. Throws LOST when another process took the sink over. */
     const keep = async () => {
       if (!lease || Date.now() - lease.renewedAt < deps.lease / 3) return;
@@ -567,6 +571,13 @@ export function createDelivery(deps: Deps) {
           if (moved.position !== mark.position || moved.recent.length !== mark.recent.length) {
             mark = await advance(mark, [], scanned, now);
           }
+          report.caughtUp = true;
+          break;
+        }
+        // A batch that isn't full waits for more events, until its oldest one is maxWait old.
+        const oldest = (batch[0] as StoredEvent).id;
+        if (batch.length < size && maxWait > 0 && now - idTimestamp(oldest) < maxWait) {
+          report.held = batch.length;
           report.caughtUp = true;
           break;
         }

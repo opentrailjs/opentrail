@@ -88,6 +88,7 @@ describe("s3Sink", () => {
           endpoint,
           credentials,
           batchSize: 2,
+          maxWait: 0,
           objectLock: { mode: "COMPLIANCE", retain: "400d" },
         }),
       ],
@@ -124,7 +125,15 @@ describe("s3Sink", () => {
     const audit = opentrail({
       database: memoryAdapter(),
       plugins: [
-        s3Sink({ bucket: "audit-archive", region: "auto", endpoint, credentials, format: ocsf(), retry: { base: 0 } }),
+        s3Sink({
+          bucket: "audit-archive",
+          region: "auto",
+          endpoint,
+          credentials,
+          format: ocsf(),
+          maxWait: 0,
+          retry: { base: 0 },
+        }),
       ],
       logger: { warn: () => {} },
     });
@@ -134,6 +143,18 @@ describe("s3Sink", () => {
     expect((await audit.deliver({ force: true })).sinks[0]).toMatchObject({ sent: 1, caughtUp: true });
     expect(puts[1]?.url).toBe(puts[0]?.url);
     expect(JSON.parse(puts[1]?.body ?? "")).toMatchObject({ class_uid: 3004, activity_id: 1 });
+  });
+
+  it("holds a small batch for 5 minutes by default, so a quiet time doesn't make many tiny objects", async () => {
+    const { endpoint, puts } = await fakeS3();
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [s3Sink({ bucket: "audit-archive", region: "auto", endpoint, credentials })],
+      logger: { warn: () => {} },
+    });
+    await audit.log({ action: "invoice.created" });
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 0, held: 1, caughtUp: true });
+    expect(puts).toHaveLength(0);
   });
 
   it("uses the bucket in the host name for Amazon S3, and checks its options", async () => {
@@ -229,6 +250,7 @@ describe.skipIf(!S3_URL)("s3Sink on a real S3 server", () => {
           region: "us-east-1",
           endpoint: S3_URL,
           credentials: minio,
+          maxWait: 0,
           objectLock: { mode: "GOVERNANCE", retain: "1d" },
         }),
       ],

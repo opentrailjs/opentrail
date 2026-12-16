@@ -19,7 +19,8 @@ export interface DeliveryHealthOptions {
 
 /**
  * - `ok`: no failed tries, and nothing waiting longer than `behindAfter`.
- * - `behind`: sends work, but the oldest waiting event is older than `behindAfter`.
+ * - `behind`: sends work, but the oldest waiting event is older than `behindAfter`,
+ *   plus the sink's `maxWait`.
  * - `failing`: the last try failed. `failures`, `lastError` and `retryAt` say more.
  */
 export type SinkHealthStatus = "ok" | "behind" | "failing";
@@ -113,9 +114,11 @@ export async function readDeliveryHealth(
     const oldestAt = oldest === undefined ? undefined : idTimestamp(oldest);
     const lag = oldestAt === undefined ? 0 : Math.max(0, now - oldestAt);
     const failures = mark?.attempts ?? 0;
+    // A sink with maxWait holds a small batch that long on purpose.
+    const held = parseDuration(sink.maxWait ?? 0, `Sink "${id}" maxWait`);
     const health: SinkHealth = {
       id,
-      status: failures > 0 ? "failing" : lag > behindAfter ? "behind" : "ok",
+      status: failures > 0 ? "failing" : lag > behindAfter + held ? "behind" : "ok",
       started: !fresh,
       pending,
       morePending,

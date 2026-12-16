@@ -241,7 +241,7 @@ Splunk Enterprise serves HEC with its own certificate on port 8088 by default, w
 
 ## S3 archive
 
-`s3Sink` writes events to an S3 bucket, one object per batch with one event per line (NDJSON). It is the cheapest place to keep events for years, and with Object Lock nobody can change or delete them, not even a database admin.
+`s3Sink` writes events to an S3 bucket, one object per batch with one event per line (NDJSON). A batch goes once it has `batchSize` events or its oldest event is 5 minutes old, so a quiet time doesn't make many tiny objects. It is the cheapest place to keep events for years, and with Object Lock nobody can change or delete them, not even a database admin.
 
 ```ts title="lib/audit.ts"
 import { s3Sink } from "opentrail/s3";
@@ -285,6 +285,7 @@ s3Sink({ bucket, region: "us-east-1", endpoint: "http://localhost:9000", credent
 | `objectLock`     |                    | `{ mode, retain }`: lock each object for this long                  |
 | `format`         | Opentrail JSON     | `ocsf()` or `cloudEvents()`                                         |
 | `batchSize`      | `1000`             | Events per object                                                   |
+| `maxWait`        | `"5m"`             | Holds a smaller batch until its oldest event is this old, so a quiet time doesn't make many tiny objects. `0` writes at once |
 
 ### Object Lock
 
