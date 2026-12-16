@@ -275,6 +275,20 @@ export const audit = opentrail({
     expect(bad.stderr.join("")).toContain(database.events[1].id);
   });
 
+  it("says how old events must be before a checkpoint covers them", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    for (const [name, delay, says] of [
+      ["set.mjs", '"10m"', "older than checkpoints.delay (10m)"],
+      ["ms.mjs", "90000", "older than checkpoints.delay (90000 ms)"],
+      ["default.mjs", "undefined", "older than checkpoints.delay (5m by default)"],
+    ] as const) {
+      writeFileSync(join(cwd, name), config.replace("delay: 0", `delay: ${delay}`));
+      const out = io(cwd);
+      expect(await run(["checkpoint", "--config", name], out)).toBe(0);
+      expect(out.stdout.join("")).toContain(says);
+    }
+  });
+
   it("accepts a late event with a reason, after which verify passes", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
     const file = join(cwd, "audit.mjs");

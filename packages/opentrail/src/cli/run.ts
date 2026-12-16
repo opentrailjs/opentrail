@@ -423,10 +423,12 @@ async function checkpoint(values: Values, io: Io): Promise<number> {
   try {
     const { created, head } = await audit.checkpoint();
     if (created.length === 0) {
+      const delay = audit.options.checkpoints?.delay;
+      const age = delay === undefined ? "5m by default" : typeof delay === "number" ? `${delay} ms` : String(delay);
       io.out(
         head
           ? `No new events to cover. Checkpoint ${head.seq} is the newest.\n`
-          : "No events to cover yet. Events are covered once they are older than checkpoints.delay (1 minute by default).\n",
+          : `No events to cover yet. Events are covered once they are older than checkpoints.delay (${age}).\n`,
       );
       return 0;
     }
