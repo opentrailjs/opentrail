@@ -1,3 +1,6 @@
+/** A table name Opentrail accepts: letters, digits and _, not starting with a digit, so it needs no quoting rules. */
+export const TABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
 /** The longest name Postgres keeps; MySQL takes 64. Postgres cuts a longer one, so two can end up the same. */
 export const MAX_IDENTIFIER = 63;
 

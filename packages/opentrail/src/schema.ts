@@ -1,5 +1,6 @@
 import { checkpointTable, DEFAULT_CHECKPOINT_TABLE } from "./checkpoint-config";
 import { OpentrailError } from "./errors";
+import { TABLE_NAME_PATTERN } from "./identifier";
 import { DEFAULT_KEY_TABLE, subjectKeyTable } from "./personal-data-config";
 import type { OpentrailPlugin } from "./plugin";
 import { DEFAULT_HOLD_TABLE, DEFAULT_RETENTION_TABLE, holdTable, retentionTable } from "./retention-config";
@@ -9,7 +10,6 @@ import type { FieldDef, FieldValue, OpentrailSchema, TableDef } from "./types";
 export const DEFAULT_DELIVERY_TABLE = "audit_delivery";
 export const DEFAULT_DEAD_LETTER_TABLE = "audit_dead_letter";
 
-const TABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const FIELD_NAME_PATTERN = /^[a-z][A-Za-z0-9]*$/;
 const FIELD_TYPES: readonly FieldDef["type"][] = ["string", "number", "boolean", "date", "json"];
 

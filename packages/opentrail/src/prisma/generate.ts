@@ -5,7 +5,7 @@
  */
 
 // With its extension: test/prisma/setup/prepare.ts runs this file in plain Node.
-import { identifier } from "../identifier.ts";
+import { identifier, TABLE_NAME_PATTERN } from "../identifier.ts";
 import type { FieldDef, OpentrailSchema, TableDef } from "../types";
 
 export type GenerateProvider = "pg" | "mysql" | "sqlite";
@@ -20,8 +20,8 @@ export interface GeneratePrismaModelOptions {
   schema?: Partial<OpentrailSchema>;
 }
 
-const TABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const MODEL_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/;
+/** A Prisma model name: a letter, then letters, digits and _. */
+export const MODEL_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/;
 
 /** `audit_event` -> `AuditEvent`. */
 export function modelNameFor(tableName: string): string {

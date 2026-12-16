@@ -8,7 +8,7 @@
  * and every feature work the same on them.
  */
 
-import { identifier } from "../identifier";
+import { identifier, TABLE_NAME_PATTERN } from "../identifier";
 import { camelName, columnName } from "../schema";
 import type { FieldDef, OpentrailSchema, TableDef } from "../types";
 
@@ -16,8 +16,6 @@ import type { FieldDef, OpentrailSchema, TableDef } from "../types";
 export type KyselyProvider = "pg" | "mysql" | "sqlite" | "mssql";
 
 export const KYSELY_PROVIDERS: readonly KyselyProvider[] = ["pg", "mysql", "sqlite", "mssql"];
-
-const TABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export function checkTableName(name: string): void {
   if (!TABLE_NAME_PATTERN.test(name)) {

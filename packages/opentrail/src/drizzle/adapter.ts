@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNull, lt, lte, or, type SQL, sql } from "drizzle-orm";
 import { checkMaxParameters, chunks } from "../adapter";
+import { TABLE_NAME_PATTERN } from "../identifier";
 import {
   type AdapterOptions,
   createAdapter,
@@ -38,8 +39,6 @@ function affectedRows(result: AnyDrizzle, fallback: number): number {
   }
   return fallback;
 }
-
-const TABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** Most bound values in one statement, by database. Cloudflare D1 allows 100: pass `maxParameters: 100` there. */
 const MAX_PARAMETERS: Record<DrizzleProvider, number> = { pg: 65535, mysql: 65535, sqlite: 999 };

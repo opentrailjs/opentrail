@@ -14,7 +14,7 @@ import {
   type TableDef,
 } from "../index";
 import { type AnyPrisma, delegateName, readProvider } from "./client";
-import { type GenerateProvider, generatePrismaModel, modelNameFor } from "./generate";
+import { type GenerateProvider, generatePrismaModel, MODEL_NAME_PATTERN, modelNameFor } from "./generate";
 
 export interface PrismaAdapterOptions extends AdapterOptions {
   /**
@@ -35,7 +35,6 @@ const hasKey = (row: Record<string, unknown>) => row.idempotencyKey !== null && 
 
 /** Prisma's error for a unique constraint. */
 const isUniqueViolation = (error: unknown) => (error as { code?: unknown } | null)?.code === "P2002";
-const MODEL_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/;
 
 const quoteName = (name: string) => `"${name.replace(/"/g, '""')}"`;
 
