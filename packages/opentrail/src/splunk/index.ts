@@ -145,13 +145,15 @@ export function toSplunkEvent(
   return hec;
 }
 
+const encoder = new TextEncoder();
+
 /** Splits events into request bodies of at most `max` bytes each. Splunk reads events one after another, so they are joined by new lines. */
 function bodies(events: string[], max: number): string[] {
   const out: string[] = [];
   let part: string[] = [];
   let size = 0;
   for (const event of events) {
-    const bytes = new TextEncoder().encode(event).length + 1;
+    const bytes = encoder.encode(event).length + 1;
     if (part.length > 0 && size + bytes > max) {
       out.push(part.join("\n"));
       part = [];

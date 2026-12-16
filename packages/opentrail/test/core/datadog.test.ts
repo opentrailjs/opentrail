@@ -1,5 +1,5 @@
 import { gunzipSync } from "node:zlib";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
 import { DATADOG_MAX_BYTES, type DatadogLog, datadogSink, toDatadogLog } from "../../src/datadog";
 import { ocsf } from "../../src/formats";
@@ -34,7 +34,7 @@ function fakeDatadog(statuses: number[] = []) {
       headers["content-encoding"] === "gzip"
         ? gunzipSync(Buffer.from(raw as ArrayBuffer)).toString("utf8")
         : String(raw);
-    requests.push({ url, headers, logs: JSON.parse(text), bytes: new TextEncoder().encode(text).length });
+    requests.push({ url, headers, logs: JSON.parse(text), bytes: Buffer.byteLength(text) });
     return new Response(null, { status: statuses.shift() ?? 202 });
   }) as unknown as typeof globalThis.fetch;
   return { fetch, requests };
@@ -145,6 +145,19 @@ describe("datadogSink()", () => {
     expect(requests.length).toBeGreaterThan(1);
     for (const r of requests) expect(r.bytes).toBeLessThanOrEqual(DATADOG_MAX_BYTES);
     expect(requests.reduce((n, r) => n + r.logs.length, 0)).toBe(30);
+  });
+
+  it("measures each log without making a TextEncoder for it", async () => {
+    const { fetch } = fakeDatadog();
+    const audit = auditWith(datadogSink({ apiKey: "k", startFrom: "beginning", compress: false, fetch }));
+    for (let i = 0; i < 20; i++) await audit.log({ action: "invoice.created" });
+    const made = vi.spyOn(globalThis, "TextEncoder");
+    try {
+      expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 20 });
+      expect(made).not.toHaveBeenCalled();
+    } finally {
+      made.mockRestore();
+    }
   });
 
   it("sends to a url instead of the site, such as a proxy", async () => {

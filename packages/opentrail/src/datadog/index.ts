@@ -107,13 +107,15 @@ async function gzip(text: string): Promise<ArrayBuffer> {
   return new Response(stream).arrayBuffer();
 }
 
+const encoder = new TextEncoder();
+
 /** Splits logs into request bodies of at most `max` bytes each. */
 function bodies(logs: string[], max: number): string[] {
   const out: string[] = [];
   let part: string[] = [];
   let size = 2;
   for (const log of logs) {
-    const bytes = new TextEncoder().encode(log).length + 1;
+    const bytes = encoder.encode(log).length + 1;
     if (part.length > 0 && size + bytes > max) {
       out.push(`[${part.join(",")}]`);
       part = [];

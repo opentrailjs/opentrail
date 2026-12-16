@@ -1,6 +1,6 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
 import { cloudEvents, ocsf } from "../../src/formats";
 import { opentrail } from "../../src/opentrail";
@@ -252,6 +252,18 @@ describe("splunkSink() against a stand-in HTTP Event Collector", () => {
     const audit = auditWith(splunkSink({ url: hec.url, token: hec.token, index: "nope" }));
     await audit.log({ action: "invoice.created" });
     expect(String((await audit.deliver()).sinks[0]?.error)).toMatch(/Incorrect index \(code 7\)\. Check the index/);
+  });
+
+  it("measures each event without making a TextEncoder for it", async () => {
+    const audit = auditWith(splunkSink({ url: hec.url, token: hec.token }));
+    for (let i = 0; i < 20; i++) await audit.log({ action: "invoice.created" });
+    const made = vi.spyOn(globalThis, "TextEncoder");
+    try {
+      expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 20 });
+      expect(made).not.toHaveBeenCalled();
+    } finally {
+      made.mockRestore();
+    }
   });
 
   it("splits a batch over maxBytes into several requests", async () => {
