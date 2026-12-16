@@ -552,7 +552,16 @@ for (const target of testDatabases) {
 
     describe("foreign keys", () => {
       const c = cascadeSchema(provider);
-      const captured = { teams: true, members: true, tasks: true, badges: true, labels: true } as const;
+      const captured = {
+        teams: true,
+        members: true,
+        tasks: true,
+        badges: true,
+        labels: true,
+        boards: true,
+        cards: true,
+        chairs: true,
+      } as const;
       let cdb: Any;
       const list = (events: AuditEvent[]) => events.map((e) => `${e.action} ${e.target?.id ?? ""}`.trim());
       const deletedWithTeam = [
@@ -618,6 +627,40 @@ for (const target of testDatabases) {
         expect(list(events)).toEqual(["team.updated t1", "label.updated l1"]);
         expect(events[1]?.changes).toEqual({ teamCode: { before: "red", after: "crimson" } });
         expect(events[1]?.metadata).toEqual({ cascadeFrom: "teams" });
+      });
+
+      /** A third team, whose code two chains of foreign keys follow: its board and the board's card, its desk and the desk's chair. */
+      const seedChains = async () => {
+        await raw.insert(c.teams).values({ id: "t3", code: "green", name: "Green" });
+        await raw.insert(c.boards).values({ id: "g1", teamCode: "green" });
+        await raw.insert(c.cards).values({ id: "c1", boardCode: "green" });
+        await raw.insert(c.desks).values({ id: "d1", teamCode: "green" });
+        await raw.insert(c.chairs).values({ id: "h1", deskCode: "green" });
+      };
+
+      it("follows ON UPDATE CASCADE more than one level down, through tables it doesn't capture too", async () => {
+        await seedChains();
+        await cdb.update(c.teams).set({ code: "olive" }).where(eq(c.teams.id, "t3"));
+        const events = await all();
+        expect(events[0]?.action).toBe("team.updated");
+        // The board and its card follow the code; so do the desk, which isn't captured, and its chair.
+        expect(list(events).slice(1).sort()).toEqual(["board.updated g1", "card.updated c1", "chair.updated h1"]);
+        const by = (id: string) => events.find((e) => e.target?.id === id);
+        expect(by("c1")?.changes).toEqual({ boardCode: { before: "green", after: "olive" } });
+        expect(by("c1")?.metadata).toEqual({ cascadeFrom: "teams" });
+        expect(by("h1")?.changes).toEqual({ deskCode: { before: "green", after: "olive" } });
+      });
+
+      it("follows a row ON DELETE SET NULL changes to the foreign keys that point at it", async () => {
+        await seedChains();
+        await cdb.delete(c.teams).where(eq(c.teams.id, "t3"));
+        const events = await all();
+        expect(events[0]?.action).toBe("team.deleted");
+        // The desk loses the team's code, and its chair follows it to null.
+        expect(list(events).slice(1).sort()).toEqual(["board.deleted g1", "card.deleted c1", "chair.updated h1"]);
+        expect(events.find((e) => e.target?.id === "h1")?.changes).toEqual({
+          deskCode: { before: "green", after: null },
+        });
       });
 
       it("records them in the transaction, and rolls them back with it", async ({ skip }) => {

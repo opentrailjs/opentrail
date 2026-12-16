@@ -485,41 +485,74 @@ function readReferences(schema: string | undefined): Map<string, Reference[]> | 
   return out;
 }
 
-function walk(shared: Shared, model: string, kind: "update" | "delete", seen: Set<string>): boolean {
-  if (seen.has(model)) return false;
-  seen.add(model);
+/**
+ * What happens to the rows a relation points at: they are deleted, or some of
+ * their fields change (any of them, when `fields` is left out).
+ */
+interface Change {
+  kind: "update" | "delete";
+  fields?: Set<string>;
+}
+
+/** What a relation does to its own rows when the rows it points at go through `change`, if anything. */
+function stepOf(ref: Reference, change: Change): Verb | null {
+  if (change.kind === "delete") {
+    if (ref.onDelete === "none") return null;
+    return ref.onDelete === "cascade" ? "deleted" : "updated";
+  }
+  if (ref.onUpdate === "none") return null;
+  const { fields } = change;
+  return !fields || ref.to.some((f) => fields.has(f)) ? "updated" : null;
+}
+
+/**
+ * What a relation's own rows go through when it deletes or changes them, which
+ * sets off the relations that point at them in turn: `SetNull`, `SetDefault`
+ * and `onUpdate: Cascade` change its fields.
+ */
+function changeBelow(ref: Reference, verb: Verb): Change {
+  return verb === "deleted" ? { kind: "delete" } : { kind: "update", fields: new Set(ref.fields) };
+}
+
+function changeKey(model: string, change: Change): string {
+  return `${change.kind}:${model}:${change.fields ? [...change.fields].sort().join(",") : "*"}`;
+}
+
+function walk(shared: Shared, model: string, change: Change, seen: Set<string>): boolean {
+  const key = changeKey(model, change);
+  if (seen.has(key)) return false;
+  seen.add(key);
   for (const ref of shared.references?.get(model) ?? []) {
-    const action = kind === "delete" ? ref.onDelete : ref.onUpdate;
-    if (action === "none") continue;
-    if (shared.models.has(ref.model)) return true;
-    if (kind === "delete" && action === "cascade" && walk(shared, ref.model, "delete", seen)) return true;
+    const verb = stepOf(ref, change);
+    if (!verb) continue;
+    if (shared.models.has(ref.model) || walk(shared, ref.model, changeBelow(ref, verb), seen)) return true;
   }
   return false;
 }
 
-/** Whether deleting rows of a model, or changing the fields its foreign keys point at, can change captured rows. */
-function reaches(shared: Shared, model: string, kind: "update" | "delete"): boolean {
-  const memo = `${kind}:${model}`;
+/** Whether a change to rows of a model can change captured rows, through its relations and theirs in turn. */
+function reaches(shared: Shared, model: string, change: Change): boolean {
+  const memo = changeKey(model, change);
   let found = shared.reaches.get(memo);
   if (found === undefined) {
-    found = walk(shared, model, kind, new Set());
+    found = walk(shared, model, change, new Set());
     shared.reaches.set(memo, found);
   }
   return found;
 }
 
+/** The relations a change sets off that can change captured rows. */
+function following(shared: Shared, model: string, change: Change): Reference[] {
+  return (shared.references?.get(model) ?? []).filter((r) => {
+    const verb = stepOf(r, change);
+    return verb !== null && (shared.models.has(r.model) || reaches(shared, r.model, changeBelow(r, verb)));
+  });
+}
+
 /** The foreign keys a write sets off: all of them on a delete, those on the fields it sets on an update. */
 function followed(shared: Shared, model: string, kind: "update" | "delete", data?: unknown): Reference[] {
-  const refs = shared.references?.get(model) ?? [];
-  if (kind === "delete") {
-    return refs.filter(
-      (r) =>
-        r.onDelete !== "none" &&
-        (shared.models.has(r.model) || (r.onDelete === "cascade" && reaches(shared, r.model, "delete"))),
-    );
-  }
-  const keys = new Set(data && typeof data === "object" ? Object.keys(data) : []);
-  return refs.filter((r) => r.onUpdate !== "none" && r.to.some((f) => keys.has(f)) && shared.models.has(r.model));
+  if (kind === "delete") return following(shared, model, { kind });
+  return following(shared, model, { kind, fields: new Set(data && typeof data === "object" ? Object.keys(data) : []) });
 }
 
 function warnWithoutSchema(shared: Shared): void {
@@ -533,9 +566,15 @@ function warnWithoutSchema(shared: Shared): void {
   );
 }
 
+/** A captured row a foreign key will delete or change, as Opentrail read it first. */
+interface Reached {
+  row: Row;
+  verb: Verb;
+}
+
 interface Cascade {
   /** Captured rows a foreign key will delete or change, read before the write, by model and key. */
-  rows: Map<string, { info: ModelInfo; rows: Map<string, Row> }>;
+  rows: Map<string, { info: ModelInfo; rows: Map<string, Reached> }>;
   /** Captured models recorded as one summary: too many rows, or rows Opentrail can't follow. */
   summed: Map<string, { info: ModelInfo; verb: Verb; rows: number | undefined; reason: string }>;
 }
@@ -551,14 +590,16 @@ function sum(cascade: Cascade, info: ModelInfo, verb: Verb, reason: string, rows
   if (rows === undefined) had.reason = NOT_COUNTED;
 }
 
-/** Sums up every captured model below one whose rows Opentrail doesn't follow one by one. */
-function sumBelow(shared: Shared, cascade: Cascade, model: string, seen = new Set<string>()): void {
-  if (seen.has(model)) return;
-  seen.add(model);
-  for (const ref of followed(shared, model, "delete")) {
+/** Sums up every captured model below rows that Opentrail doesn't follow one by one. */
+function sumBelow(shared: Shared, cascade: Cascade, model: string, change: Change, seen = new Set<string>()): void {
+  const key = changeKey(model, change);
+  if (seen.has(key)) return;
+  seen.add(key);
+  for (const ref of following(shared, model, change)) {
+    const verb = stepOf(ref, change) as Verb;
     const child = shared.models.get(ref.model);
-    if (child) sum(cascade, child, ref.onDelete === "cascade" ? "deleted" : "updated", NOT_COUNTED);
-    if (ref.onDelete === "cascade") sumBelow(shared, cascade, ref.model, seen);
+    if (child) sum(cascade, child, verb, NOT_COUNTED);
+    sumBelow(shared, cascade, ref.model, changeBelow(ref, verb), seen);
   }
 }
 
@@ -566,10 +607,12 @@ function sumBelow(shared: Shared, cascade: Cascade, model: string, seen = new Se
 function sumAll(shared: Shared, kind: "update" | "delete", refs: Reference[]): Cascade {
   const cascade: Cascade = { rows: new Map(), summed: new Map() };
   for (const ref of refs) {
+    // The write's fields picked the refs already.
+    const verb = stepOf(ref, { kind });
+    if (!verb) continue;
     const child = shared.models.get(ref.model);
-    const deletes = kind === "delete" && ref.onDelete === "cascade";
-    if (child) sum(cascade, child, deletes ? "deleted" : "updated", NOT_COUNTED);
-    if (deletes) sumBelow(shared, cascade, ref.model);
+    if (child) sum(cascade, child, verb, NOT_COUNTED);
+    sumBelow(shared, cascade, ref.model, changeBelow(ref, verb));
   }
   return cascade;
 }
@@ -586,9 +629,9 @@ function distinctKeys(rows: Row[], fields: string[]): unknown[][] {
 
 /**
  * Reads the captured rows the write's foreign keys will delete or change,
- * level by level: a cascaded delete sets off the foreign keys that point at
- * the rows it removes, through models that aren't captured too. An update
- * follows one level: the rows that point at the fields it changes.
+ * level by level: the rows a foreign key deletes or changes set off the
+ * foreign keys that point at them in turn, through models that aren't
+ * captured too.
  */
 async function readCascade(
   shared: Shared,
@@ -599,17 +642,19 @@ async function readCascade(
 ): Promise<Cascade> {
   const cascade: Cascade = { rows: new Map(), summed: new Map() };
   const followedRows = new Map<string, Set<string>>();
-  let level = [{ rows, refs }];
+  // The write's fields picked the refs already.
+  let level: { rows: Row[]; refs: Reference[]; change: Change }[] = [{ rows, refs, change: { kind } }];
   for (let depth = 0; level.length > 0; depth++) {
-    const next: { rows: Row[]; refs: Reference[] }[] = [];
-    for (const { rows: parents, refs: those } of level) {
+    const next: typeof level = [];
+    for (const { rows: parents, refs: those, change } of level) {
       for (const ref of those) {
+        const verb = stepOf(ref, change);
+        if (!verb) continue;
         const child = shared.models.get(ref.model);
-        const deletes = kind === "delete" && ref.onDelete === "cascade";
-        const verb: Verb = deletes ? "deleted" : "updated";
+        const below = changeBelow(ref, verb);
         if (depth >= MAX_DEPTH) {
           if (child) sum(cascade, child, verb, NOT_COUNTED);
-          if (deletes) sumBelow(shared, cascade, ref.model);
+          sumBelow(shared, cascade, ref.model, below);
           continue;
         }
         const keys = distinctKeys(parents, ref.to);
@@ -623,29 +668,34 @@ async function readCascade(
             const counted = await reader.count({ where });
             sum(cascade, child, verb, `more than ${shared.maxRows} rows changed through a foreign key`, counted);
           }
-          if (deletes) sumBelow(shared, cascade, ref.model);
+          sumBelow(shared, cascade, ref.model, below);
           continue;
         }
         if (child && !cascade.summed.has(child.model)) {
-          const table = cascade.rows.get(child.model) ?? { info: child, rows: new Map<string, Row>() };
+          const table = cascade.rows.get(child.model) ?? { info: child, rows: new Map<string, Reached>() };
           for (const row of found) {
             const key = keyOf(child, row);
-            if (key) table.rows.set(keyString(key), row);
+            if (!key) continue;
+            const id = keyString(key);
+            const had = table.rows.get(id);
+            // A row one foreign key deletes and another changes is deleted.
+            if (had?.verb !== "deleted") table.rows.set(id, { row: had?.row ?? row, verb });
           }
           cascade.rows.set(child.model, table);
         }
-        if (!deletes) continue;
-        // The rows it deletes set off the foreign keys that point at them. Each row is followed once.
-        const seen = followedRows.get(ref.model) ?? new Set<string>();
-        followedRows.set(ref.model, seen);
+        // The rows it deletes or changes set off the foreign keys that point at them. Each row is followed once.
+        const refsBelow = following(shared, ref.model, below);
+        if (refsBelow.length === 0) continue;
+        const mark = changeKey(ref.model, below);
+        const seen = followedRows.get(mark) ?? new Set<string>();
+        followedRows.set(mark, seen);
         const fresh = found.filter((row) => {
           const id = JSON.stringify(normalize(row));
           if (seen.has(id)) return false;
           seen.add(id);
           return true;
         });
-        const below = followed(shared, ref.model, "delete");
-        if (fresh.length > 0 && below.length > 0) next.push({ rows: fresh, refs: below });
+        if (fresh.length > 0) next.push({ rows: fresh, refs: refsBelow, change: below });
       }
     }
     level = next;
@@ -654,13 +704,7 @@ async function readCascade(
 }
 
 /** Records the rows the foreign keys deleted or changed, read again after the write. */
-async function writeCascade(
-  shared: Shared,
-  scope: Scope,
-  from: string,
-  kind: "update" | "delete",
-  cascade: Cascade,
-): Promise<void> {
+async function writeCascade(shared: Shared, scope: Scope, from: string, cascade: Cascade): Promise<void> {
   const tag = (event: Event) => {
     event.metadata = { ...(event.metadata ?? {}), cascadeFrom: from };
     return event;
@@ -670,15 +714,15 @@ async function writeCascade(
     const after = await rowsByKey(
       scope,
       info,
-      before.map((r) => keyOf(info, r) as unknown[]),
+      before.map(({ row }) => keyOf(info, row) as unknown[]),
     );
     const events: Event[] = [];
     let lost = 0;
-    for (const row of before) {
+    for (const { row, verb } of before) {
       const now = after.get(keyString(keyOf(info, row) as unknown[]));
       if (!now) {
-        // Gone: deleted by a foreign key, or, on an update, its key changed with the one it points at.
-        if (kind === "delete") events.push(tag(rowEvent(info, "deleted", row, row, null)));
+        // Gone: deleted by a foreign key, or a change to the key it points at changed its own key too.
+        if (verb === "deleted") events.push(tag(rowEvent(info, "deleted", row, row, null)));
         else lost++;
         continue;
       }
@@ -723,15 +767,15 @@ async function followOnly(shared: Shared, scope: Scope, info: ModelInfo, operati
     : await delegate(scope.reader, info).findMany({ where: args.where ?? {}, take: shared.maxRows + 1 });
   if (before.length > shared.maxRows) {
     const result = await run(args);
-    await writeCascade(shared, scope, info.model, kind, sumAll(shared, kind, refs));
+    await writeCascade(shared, scope, info.model, sumAll(shared, kind, refs));
     return result;
   }
   if (!single) before = await relock(shared, scope, info, before);
   const cascade = before.length > 0 ? await readCascade(shared, scope, kind, before, refs) : undefined;
   const result = await run(args);
-  if (cascade) await writeCascade(shared, scope, info.model, kind, cascade);
+  if (cascade) await writeCascade(shared, scope, info.model, cascade);
   if (!single && unreadRows(countOf(result), before.length) > 0) {
-    await writeCascade(shared, scope, info.model, kind, sumAll(shared, kind, refs));
+    await writeCascade(shared, scope, info.model, sumAll(shared, kind, refs));
   }
   return result;
 }
@@ -916,7 +960,7 @@ interface LevelPlan {
   before: Map<string, Row>;
   /** Set when it has more rows than maxRows, or a path Opentrail can't follow: one summary then. */
   summed: string | undefined;
-  cascades: { kind: "update" | "delete"; cascade: Cascade }[];
+  cascades: Cascade[];
 }
 
 async function readLevel(
@@ -984,7 +1028,7 @@ async function readLevel(
     if (refs.length > 0) {
       const rows = await aimed(level.deletes);
       if (rows.length > 0) {
-        plan.cascades.push({ kind: "delete", cascade: await readCascade(shared, scope, "delete", rows, refs) });
+        plan.cascades.push(await readCascade(shared, scope, "delete", rows, refs));
       }
     }
   }
@@ -993,7 +1037,7 @@ async function readLevel(
     if (refs.length > 0) {
       const rows = await aimed(level.updates.length > 0 ? level.updates : [{}]);
       if (rows.length > 0) {
-        plan.cascades.push({ kind: "update", cascade: await readCascade(shared, scope, "update", rows, refs) });
+        plan.cascades.push(await readCascade(shared, scope, "update", rows, refs));
       }
     }
   }
@@ -1062,8 +1106,8 @@ async function writeLevel(shared: Shared, scope: Scope, plan: LevelPlan, top: Ro
       await write(shared, scope, info, events);
     }
   }
-  for (const { kind, cascade } of plan.cascades) {
-    await writeCascade(shared, scope, level.models.at(-1) as string, kind, cascade);
+  for (const cascade of plan.cascades) {
+    await writeCascade(shared, scope, level.models.at(-1) as string, cascade);
   }
 }
 
@@ -1204,7 +1248,7 @@ async function captureUpdate(shared: Shared, scope: Scope, info: ModelInfo, args
     const event = rowEvent(info, "updated", after, before, after);
     if (Object.keys(event.changes ?? {}).length > 0) await write(shared, scope, info, [event]);
   }
-  if (cascade) await writeCascade(shared, scope, info.model, "update", cascade);
+  if (cascade) await writeCascade(shared, scope, info.model, cascade);
   return result;
 }
 
@@ -1215,7 +1259,7 @@ async function captureUpsert(shared: Shared, scope: Scope, info: ModelInfo, args
   const refs = before ? followed(shared, info.model, "update", args.update) : [];
   const cascade = before && refs.length > 0 ? await readCascade(shared, scope, "update", [before], refs) : undefined;
   const result = await upsertEvents(shared, scope, info, args, run, before);
-  if (cascade) await writeCascade(shared, scope, info.model, "update", cascade);
+  if (cascade) await writeCascade(shared, scope, info.model, cascade);
   return result;
 }
 
@@ -1248,7 +1292,7 @@ async function captureDelete(shared: Shared, scope: Scope, info: ModelInfo, args
   const cascade = before && refs.length > 0 ? await readCascade(shared, scope, "delete", [before], refs) : undefined;
   const result = await run(args);
   if (before) await write(shared, scope, info, [rowEvent(info, "deleted", before, before, null)]);
-  if (cascade) await writeCascade(shared, scope, info.model, "delete", cascade);
+  if (cascade) await writeCascade(shared, scope, info.model, cascade);
   return result;
 }
 
@@ -1274,7 +1318,7 @@ async function captureMany(
     await write(shared, scope, info, [
       summaryEvent(info, verb, countOf(result), filterShape(args.where), `more than ${shared.maxRows} rows`),
     ]);
-    if (refs.length > 0) await writeCascade(shared, scope, info.model, kind, sumAll(shared, kind, refs));
+    if (refs.length > 0) await writeCascade(shared, scope, info.model, sumAll(shared, kind, refs));
     return result;
   }
   const cascade =
@@ -1287,7 +1331,7 @@ async function captureMany(
   const sumUnread = async () => {
     if (unread === 0) return;
     await write(shared, scope, info, [summaryEvent(info, verb, unread, filterShape(args.where), UNREAD)]);
-    if (refs.length > 0) await writeCascade(shared, scope, info.model, kind, sumAll(shared, kind, refs));
+    if (refs.length > 0) await writeCascade(shared, scope, info.model, sumAll(shared, kind, refs));
   };
   if (before.length === 0) {
     await sumUnread();
@@ -1316,7 +1360,7 @@ async function captureMany(
     events.push(summaryEvent(info, "updated", missing, filterShape(args.where), "id changed or row removed"));
   }
   await write(shared, scope, info, events);
-  if (cascade) await writeCascade(shared, scope, info.model, kind, cascade);
+  if (cascade) await writeCascade(shared, scope, info.model, cascade);
   await sumUnread();
   return result;
 }
@@ -1429,7 +1473,7 @@ export function opentrailExtension(audit: Opentrail<AnyPrisma>, options: Opentra
             const info = shared.models.get(model);
             const kind = FOLLOWED[operation];
             // Not captured: followed only when its foreign keys may delete or change captured rows.
-            const follows = !info && kind !== undefined && reaches(shared, model, kind);
+            const follows = !info && kind !== undefined && reaches(shared, model, { kind });
             const nested = NESTED.has(operation) ? nestedLevels(shared, model, operation, a) : undefined;
             if (!info && !follows && !nested) return query(args);
             const capture = (scope: Scope, run: Run): Promise<unknown> => {

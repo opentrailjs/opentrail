@@ -97,6 +97,8 @@ model Team {
   members  Member[]
   projects Project[]
   labels   Label[]
+  board    Board?
+  desk     Desk?
 
   @@map("teams")
 }
@@ -146,6 +148,42 @@ model Label {
   team     Team   @relation(fields: [teamCode], references: [code], onDelete: Cascade)
 
   @@map("labels")
+}
+
+/// A team's board follows its code, and the board's cards follow the board.
+model Board {
+  id       String @id
+  teamCode String @unique @map("team_code")
+  team     Team   @relation(fields: [teamCode], references: [code], onDelete: Cascade, onUpdate: Cascade)
+  cards    Card[]
+
+  @@map("boards")
+}
+
+model Card {
+  id        String @id
+  boardCode String @map("board_code")
+  board     Board  @relation(fields: [boardCode], references: [teamCode], onDelete: Cascade, onUpdate: Cascade)
+
+  @@map("cards")
+}
+
+/// A team's desk follows its code, and loses it when the team is deleted; the desk's chairs follow the desk.
+model Desk {
+  id       String  @id
+  teamCode String? @unique @map("team_code")
+  team     Team?   @relation(fields: [teamCode], references: [code], onDelete: SetNull, onUpdate: Cascade)
+  chairs   Chair[]
+
+  @@map("desks")
+}
+
+model Chair {
+  id       String  @id
+  deskCode String? @map("desk_code")
+  desk     Desk?   @relation(fields: [deskCode], references: [teamCode], onUpdate: Cascade)
+
+  @@map("chairs")
 }
 `;
 }

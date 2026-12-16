@@ -143,8 +143,11 @@ export function accountsWithoutUnique(provider: DrizzleProvider) {
 /**
  * Tables tied by foreign keys, for the cascade tests: deleting a team removes
  * its members and projects, a project's tasks go with it, a member's badges
- * lose their member, and a team's labels follow its code. Children come first,
- * so they are dropped and emptied before their parents.
+ * lose their member, and a team's labels follow its code. A team's board
+ * follows its code too, and the board's cards follow the board; a team's desk,
+ * which the tests don't capture, follows it as well and loses it when the team
+ * is deleted, and the desk's chairs follow the desk. Children come first, so
+ * they are dropped and emptied before their parents.
  */
 export function cascadeSchema(provider: DrizzleProvider) {
   if (provider === "pg") {
@@ -188,7 +191,33 @@ export function cascadeSchema(provider: DrizzleProvider) {
         .notNull()
         .references(() => teams.code, { onDelete: "cascade", onUpdate: "cascade" }),
     });
-    return { badges, tasks, labels, members, projects, teams };
+    const boards = pg.pgTable("boards", {
+      id: pg.text("id").primaryKey(),
+      teamCode: pg
+        .text("team_code")
+        .notNull()
+        .unique()
+        .references(() => teams.code, { onDelete: "cascade", onUpdate: "cascade" }),
+    });
+    const cards = pg.pgTable("cards", {
+      id: pg.text("id").primaryKey(),
+      boardCode: pg
+        .text("board_code")
+        .notNull()
+        .references(() => boards.teamCode, { onDelete: "cascade", onUpdate: "cascade" }),
+    });
+    const desks = pg.pgTable("desks", {
+      id: pg.text("id").primaryKey(),
+      teamCode: pg
+        .text("team_code")
+        .unique()
+        .references(() => teams.code, { onDelete: "set null", onUpdate: "cascade" }),
+    });
+    const chairs = pg.pgTable("chairs", {
+      id: pg.text("id").primaryKey(),
+      deskCode: pg.text("desk_code").references(() => desks.teamCode, { onUpdate: "cascade" }),
+    });
+    return { badges, tasks, labels, cards, chairs, boards, desks, members, projects, teams };
   }
   if (provider === "mysql") {
     const id = (name: string) => my.varchar(name, { length: 64 });
@@ -228,7 +257,30 @@ export function cascadeSchema(provider: DrizzleProvider) {
         .notNull()
         .references(() => teams.code, { onDelete: "cascade", onUpdate: "cascade" }),
     });
-    return { badges, tasks, labels, members, projects, teams };
+    const boards = my.mysqlTable("boards", {
+      id: id("id").primaryKey(),
+      teamCode: id("team_code")
+        .notNull()
+        .unique()
+        .references(() => teams.code, { onDelete: "cascade", onUpdate: "cascade" }),
+    });
+    const cards = my.mysqlTable("cards", {
+      id: id("id").primaryKey(),
+      boardCode: id("board_code")
+        .notNull()
+        .references(() => boards.teamCode, { onDelete: "cascade", onUpdate: "cascade" }),
+    });
+    const desks = my.mysqlTable("desks", {
+      id: id("id").primaryKey(),
+      teamCode: id("team_code")
+        .unique()
+        .references(() => teams.code, { onDelete: "set null", onUpdate: "cascade" }),
+    });
+    const chairs = my.mysqlTable("chairs", {
+      id: id("id").primaryKey(),
+      deskCode: id("desk_code").references(() => desks.teamCode, { onUpdate: "cascade" }),
+    });
+    return { badges, tasks, labels, cards, chairs, boards, desks, members, projects, teams };
   }
   const teams = lite.sqliteTable("teams", {
     id: lite.text("id").primaryKey(),
@@ -270,5 +322,31 @@ export function cascadeSchema(provider: DrizzleProvider) {
       .notNull()
       .references(() => teams.code, { onDelete: "cascade", onUpdate: "cascade" }),
   });
-  return { badges, tasks, labels, members, projects, teams };
+  const boards = lite.sqliteTable("boards", {
+    id: lite.text("id").primaryKey(),
+    teamCode: lite
+      .text("team_code")
+      .notNull()
+      .unique()
+      .references(() => teams.code, { onDelete: "cascade", onUpdate: "cascade" }),
+  });
+  const cards = lite.sqliteTable("cards", {
+    id: lite.text("id").primaryKey(),
+    boardCode: lite
+      .text("board_code")
+      .notNull()
+      .references(() => boards.teamCode, { onDelete: "cascade", onUpdate: "cascade" }),
+  });
+  const desks = lite.sqliteTable("desks", {
+    id: lite.text("id").primaryKey(),
+    teamCode: lite
+      .text("team_code")
+      .unique()
+      .references(() => teams.code, { onDelete: "set null", onUpdate: "cascade" }),
+  });
+  const chairs = lite.sqliteTable("chairs", {
+    id: lite.text("id").primaryKey(),
+    deskCode: lite.text("desk_code").references(() => desks.teamCode, { onUpdate: "cascade" }),
+  });
+  return { badges, tasks, labels, cards, chairs, boards, desks, members, projects, teams };
 }

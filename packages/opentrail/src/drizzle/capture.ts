@@ -264,44 +264,73 @@ function readReferences(
   return out;
 }
 
-function walk(shared: Shared, name: string, kind: "update" | "delete", seen: Set<string>): boolean {
-  if (seen.has(name)) return false;
-  seen.add(name);
+/**
+ * What happens to the rows a foreign key points at: they are deleted, or some
+ * of their columns change (any of them, when `columns` is left out).
+ */
+interface Change {
+  kind: "update" | "delete";
+  columns?: Set<string>;
+}
+
+/** What a foreign key does to its own rows when the rows it points at go through `change`, if anything. */
+function stepOf(ref: Reference, change: Change): Verb | null {
+  if (change.kind === "delete") {
+    if (ref.onDelete === "none") return null;
+    return ref.onDelete === "cascade" ? "deleted" : "updated";
+  }
+  if (ref.onUpdate === "none") return null;
+  const { columns } = change;
+  return !columns || ref.referenced.some((p) => columns.has(p.key)) ? "updated" : null;
+}
+
+/**
+ * What a foreign key's own rows go through when it deletes or changes them,
+ * which sets off the foreign keys that point at them in turn: `SET NULL`,
+ * `SET DEFAULT` and `ON UPDATE CASCADE` change its columns.
+ */
+function changeBelow(ref: Reference, verb: Verb): Change {
+  return verb === "deleted" ? { kind: "delete" } : { kind: "update", columns: new Set(ref.columns.map((c) => c.key)) };
+}
+
+function changeKey(name: string, change: Change): string {
+  return `${change.kind}:${name}:${change.columns ? [...change.columns].sort().join(",") : "*"}`;
+}
+
+function walk(shared: Shared, name: string, change: Change, seen: Set<string>): boolean {
+  const key = changeKey(name, change);
+  if (seen.has(key)) return false;
+  seen.add(key);
   for (const ref of shared.references?.get(name) ?? []) {
-    const action = kind === "delete" ? ref.onDelete : ref.onUpdate;
-    if (action === "none") continue;
-    if (describeTable(shared, ref.table)) return true;
-    if (kind === "delete" && action === "cascade" && walk(shared, ref.name, "delete", seen)) return true;
+    const verb = stepOf(ref, change);
+    if (!verb) continue;
+    if (describeTable(shared, ref.table) || walk(shared, ref.name, changeBelow(ref, verb), seen)) return true;
   }
   return false;
 }
 
-/** Whether deleting rows of a table, or changing the columns its foreign keys point at, can change captured rows. */
-function reaches(shared: Shared, name: string, kind: "update" | "delete"): boolean {
-  const memo = `${kind}:${name}`;
+/** Whether a change to rows of a table can change captured rows, through its foreign keys and theirs in turn. */
+function reaches(shared: Shared, name: string, change: Change): boolean {
+  const memo = changeKey(name, change);
   let found = shared.reaches.get(memo);
   if (found === undefined) {
-    found = walk(shared, name, kind, new Set());
+    found = walk(shared, name, change, new Set());
     shared.reaches.set(memo, found);
   }
   return found;
 }
 
+/** The foreign keys a change sets off that can change captured rows. */
+function following(shared: Shared, name: string, change: Change): Reference[] {
+  return (shared.references?.get(name) ?? []).filter((r) => {
+    const verb = stepOf(r, change);
+    return verb !== null && (describeTable(shared, r.table) !== null || reaches(shared, r.name, changeBelow(r, verb)));
+  });
+}
+
 /** The foreign keys a statement sets off: all of them on a delete, those on the columns it sets on an update. */
 function followed(shared: Shared, name: string, kind: "update" | "delete", set?: Row): Reference[] {
-  const refs = shared.references?.get(name) ?? [];
-  if (kind === "delete") {
-    return refs.filter(
-      (r) =>
-        r.onDelete !== "none" &&
-        (describeTable(shared, r.table) !== null || (r.onDelete === "cascade" && reaches(shared, r.name, "delete"))),
-    );
-  }
-  const keys = new Set(Object.keys(set ?? {}));
-  return refs.filter(
-    (r) =>
-      r.onUpdate !== "none" && r.referenced.some((p) => keys.has(p.key)) && describeTable(shared, r.table) !== null,
-  );
+  return following(shared, name, kind === "delete" ? { kind } : { kind, columns: new Set(Object.keys(set ?? {})) });
 }
 
 /** A table that isn't captured, followed only for what its foreign keys change in captured tables. */
@@ -324,7 +353,7 @@ function otherTable(table: Table): TableInfo {
 function infoFor(shared: Shared, table: Table, kind: "insert" | "update" | "delete"): TableInfo | null {
   const info = describeTable(shared, table);
   if (info || kind === "insert") return info;
-  return reaches(shared, getTableName(table), kind) ? otherTable(table) : null;
+  return reaches(shared, getTableName(table), { kind }) ? otherTable(table) : null;
 }
 
 function warnWithoutSchema(shared: Shared, info: TableInfo): void {
@@ -516,9 +545,15 @@ function filterText(builder: AnyDrizzle, where: SQL | undefined): string {
 
 // ---------- rows foreign keys change ----------
 
+/** A captured row a foreign key will delete or change, as Opentrail read it first. */
+interface Reached {
+  row: Row;
+  verb: Verb;
+}
+
 interface Cascade {
   /** Captured rows a foreign key will delete or change, read before the statement, by table and key. */
-  rows: Map<string, { info: TableInfo; rows: Map<string, Row> }>;
+  rows: Map<string, { info: TableInfo; rows: Map<string, Reached> }>;
   /** Captured tables recorded as one summary: too many rows, or rows Opentrail can't follow. */
   summed: Map<string, { info: TableInfo; verb: Verb; rows: number | undefined; reason: string }>;
 }
@@ -534,14 +569,16 @@ function sum(cascade: Cascade, info: TableInfo, verb: Verb, reason: string, rows
   if (rows === undefined) had.reason = NOT_COUNTED;
 }
 
-/** Sums up every captured table below one whose rows Opentrail doesn't follow one by one. */
-function sumBelow(shared: Shared, cascade: Cascade, name: string, seen = new Set<string>()): void {
-  if (seen.has(name)) return;
-  seen.add(name);
-  for (const ref of followed(shared, name, "delete")) {
+/** Sums up every captured table below rows that Opentrail doesn't follow one by one. */
+function sumBelow(shared: Shared, cascade: Cascade, name: string, change: Change, seen = new Set<string>()): void {
+  const key = changeKey(name, change);
+  if (seen.has(key)) return;
+  seen.add(key);
+  for (const ref of following(shared, name, change)) {
+    const verb = stepOf(ref, change) as Verb;
     const child = describeTable(shared, ref.table);
-    if (child) sum(cascade, child, ref.onDelete === "cascade" ? "deleted" : "updated", NOT_COUNTED);
-    if (ref.onDelete === "cascade") sumBelow(shared, cascade, ref.name, seen);
+    if (child) sum(cascade, child, verb, NOT_COUNTED);
+    sumBelow(shared, cascade, ref.name, changeBelow(ref, verb), seen);
   }
 }
 
@@ -549,10 +586,12 @@ function sumBelow(shared: Shared, cascade: Cascade, name: string, seen = new Set
 function sumAll(shared: Shared, kind: "update" | "delete", refs: Reference[]): Cascade {
   const cascade: Cascade = { rows: new Map(), summed: new Map() };
   for (const ref of refs) {
+    // The statement's columns picked the refs already.
+    const verb = stepOf(ref, { kind });
+    if (!verb) continue;
     const child = describeTable(shared, ref.table);
-    const deletes = kind === "delete" && ref.onDelete === "cascade";
-    if (child) sum(cascade, child, deletes ? "deleted" : "updated", NOT_COUNTED);
-    if (deletes) sumBelow(shared, cascade, ref.name);
+    if (child) sum(cascade, child, verb, NOT_COUNTED);
+    sumBelow(shared, cascade, ref.name, changeBelow(ref, verb));
   }
   return cascade;
 }
@@ -569,9 +608,9 @@ function distinctKeys(rows: Row[], columns: { key: string }[]): unknown[][] {
 
 /**
  * Reads the captured rows the statement's foreign keys will delete or change,
- * level by level: a cascaded delete sets off the foreign keys that point at
- * the rows it removes, through tables that aren't captured too. An update
- * follows one level: the rows that point at the columns it changes.
+ * level by level: the rows a foreign key deletes or changes set off the
+ * foreign keys that point at them in turn, through tables that aren't
+ * captured too.
  */
 async function readCascade(
   shared: Shared,
@@ -582,17 +621,19 @@ async function readCascade(
 ): Promise<Cascade> {
   const cascade: Cascade = { rows: new Map(), summed: new Map() };
   const followedRows = new Map<string, Set<string>>();
-  let level = [{ rows, refs }];
+  // The statement's columns picked the refs already.
+  let level: { rows: Row[]; refs: Reference[]; change: Change }[] = [{ rows, refs, change: { kind } }];
   for (let depth = 0; level.length > 0; depth++) {
-    const next: { rows: Row[]; refs: Reference[] }[] = [];
-    for (const { rows: parents, refs: those } of level) {
+    const next: typeof level = [];
+    for (const { rows: parents, refs: those, change } of level) {
       for (const ref of those) {
+        const verb = stepOf(ref, change);
+        if (!verb) continue;
         const child = describeTable(shared, ref.table);
-        const deletes = kind === "delete" && ref.onDelete === "cascade";
-        const verb: Verb = deletes ? "deleted" : "updated";
+        const below = changeBelow(ref, verb);
         if (depth >= MAX_DEPTH) {
           if (child) sum(cascade, child, verb, NOT_COUNTED);
-          if (deletes) sumBelow(shared, cascade, ref.name);
+          sumBelow(shared, cascade, ref.name, below);
           continue;
         }
         const keys = distinctKeys(parents, ref.referenced);
@@ -610,26 +651,32 @@ async function readCascade(
               Number(counted?.n),
             );
           }
-          if (deletes) sumBelow(shared, cascade, ref.name);
+          sumBelow(shared, cascade, ref.name, below);
           continue;
         }
         if (child && !cascade.summed.has(child.name)) {
-          const table = cascade.rows.get(child.name) ?? { info: child, rows: new Map<string, Row>() };
-          for (const row of found) table.rows.set(pkString(pkValues(child, row)), row);
+          const table = cascade.rows.get(child.name) ?? { info: child, rows: new Map<string, Reached>() };
+          for (const row of found) {
+            const id = pkString(pkValues(child, row));
+            const had = table.rows.get(id);
+            // A row one foreign key deletes and another changes is deleted.
+            if (had?.verb !== "deleted") table.rows.set(id, { row: had?.row ?? row, verb });
+          }
           cascade.rows.set(child.name, table);
         }
-        if (!deletes) continue;
-        // The rows it deletes set off the foreign keys that point at them. Each row is followed once.
-        const seen = followedRows.get(ref.name) ?? new Set<string>();
-        followedRows.set(ref.name, seen);
+        // The rows it deletes or changes set off the foreign keys that point at them. Each row is followed once.
+        const refsBelow = following(shared, ref.name, below);
+        if (refsBelow.length === 0) continue;
+        const mark = changeKey(ref.name, below);
+        const seen = followedRows.get(mark) ?? new Set<string>();
+        followedRows.set(mark, seen);
         const fresh = found.filter((row) => {
           const id = stableString(normalize(row));
           if (seen.has(id)) return false;
           seen.add(id);
           return true;
         });
-        const below = followed(shared, ref.name, "delete");
-        if (fresh.length > 0 && below.length > 0) next.push({ rows: fresh, refs: below });
+        if (fresh.length > 0) next.push({ rows: fresh, refs: refsBelow, change: below });
       }
     }
     level = next;
@@ -638,13 +685,7 @@ async function readCascade(
 }
 
 /** Records the rows the foreign keys deleted or changed, read again after the statement. */
-async function writeCascade(
-  shared: Shared,
-  scope: Scope,
-  from: string,
-  kind: "update" | "delete",
-  cascade: Cascade,
-): Promise<void> {
+async function writeCascade(shared: Shared, scope: Scope, from: string, cascade: Cascade): Promise<void> {
   const tag = (event: LogInput<AnyDrizzle, string>) => {
     event.metadata = { ...(event.metadata ?? {}), cascadeFrom: from };
     return event;
@@ -655,15 +696,15 @@ async function writeCascade(
       shared,
       scope,
       info,
-      before.map((r) => pkValues(info, r)),
+      before.map(({ row }) => pkValues(info, row)),
     );
     const events: LogInput<AnyDrizzle, string>[] = [];
     let lost = 0;
-    for (const row of before) {
+    for (const { row, verb } of before) {
       const now = after.get(pkString(pkValues(info, row)));
       if (!now) {
-        // Gone: deleted by a foreign key, or, on an update, its key changed with the one it points at.
-        if (kind === "delete") events.push(tag(rowEvent(info, "deleted", row, diff(info, row, null))));
+        // Gone: deleted by a foreign key, or a change to the key it points at changed its own key too.
+        if (verb === "deleted") events.push(tag(rowEvent(info, "deleted", row, diff(info, row, null))));
         else lost++;
         continue;
       }
@@ -705,7 +746,7 @@ async function captureChange(
         summaryEvent(info, verb, affectedRows(result), filterText(builder, where), reason),
       ]);
     }
-    if (refs.length > 0) await writeCascade(shared, scope, info.name, kind, sumAll(shared, kind, refs));
+    if (refs.length > 0) await writeCascade(shared, scope, info.name, sumAll(shared, kind, refs));
     return result;
   };
   if ((cfg.withList?.length ?? 0) > 0 || cfg.from || (cfg.joins?.length ?? 0) > 0) {
@@ -724,10 +765,10 @@ async function captureChange(
     if (info.captured) {
       await writeEvents(shared, scope, info, [summaryEvent(info, verb, unread, filterText(builder, where), UNREAD)]);
     }
-    if (refs.length > 0) await writeCascade(shared, scope, info.name, kind, sumAll(shared, kind, refs));
+    if (refs.length > 0) await writeCascade(shared, scope, info.name, sumAll(shared, kind, refs));
   };
   if (before.length === 0 || !info.captured) {
-    if (cascade) await writeCascade(shared, scope, info.name, kind, cascade);
+    if (cascade) await writeCascade(shared, scope, info.name, cascade);
     await sumUnread();
     return result;
   }
@@ -768,7 +809,7 @@ async function captureChange(
     }
   }
   await writeEvents(shared, scope, info, events);
-  if (cascade) await writeCascade(shared, scope, info.name, kind, cascade);
+  if (cascade) await writeCascade(shared, scope, info.name, cascade);
   await sumUnread();
   return result;
 }
