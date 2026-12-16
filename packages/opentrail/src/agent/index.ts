@@ -93,10 +93,21 @@ export interface AgentToolOptions<Extra = unknown> {
   /** The record the call was about, e.g. `{ type: "invoice", id: args.invoiceId }`. */
   target?: (call: ToolCallResult<Extra>) => Target | undefined | null;
   /**
-   * Keep the arguments in `metadata.arguments`. Redaction runs on them like on
-   * any metadata. Default `true`; arguments over 8 kB as JSON are left out.
+   * Arguments to keep in `metadata.arguments`: `true` for all of them, or
+   * the names to keep, such as `["invoiceId"]`. Default `false`: free text
+   * such as a prompt can hold anything, and redaction only works on names.
+   * Kept arguments are redacted like any metadata; over 8 kB as JSON, they
+   * are left out and their size is kept.
    */
-  arguments?: boolean;
+  arguments?: boolean | readonly string[];
+  /**
+   * Store a failed call's error message in `metadata.error`. Default
+   * `false`: `metadata.error` is the error's name, such as `TypeError`, or
+   * `isError` for an MCP result that reports an error, since a message can
+   * hold anything, a database URL or a user's input. `metadata.errorCode` is
+   * the error's `code` either way, when it has one.
+   */
+  errorMessages?: boolean;
   /** Extra metadata for the event, e.g. a short summary of the result. */
   metadata?: (call: ToolCallResult<Extra>) => Record<string, unknown> | undefined;
   /** `context.source` for the call and everything it logs. Default `"mcp"` for MCP and `"agent"` otherwise. */
@@ -149,7 +160,17 @@ function actionFor<Extra>(call: ToolCall<Extra>, action: AgentToolOptions<Extra>
   return Object.hasOwn(action, call.tool) ? (action[call.tool] as string) : TOOL_CALLED;
 }
 
-function argumentsFor(value: unknown): unknown {
+function argumentsFor(value: unknown, keep: boolean | readonly string[] | undefined): unknown {
+  if (keep === undefined || keep === false) return undefined;
+  if (keep !== true) {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+    // fromEntries defines own properties, so a name such as __proto__ stays a plain key.
+    value = Object.fromEntries(
+      keep
+        .filter((name) => Object.hasOwn(value as object, name))
+        .map((name) => [name, (value as Record<string, unknown>)[name]]),
+    );
+  }
   let json: string | undefined;
   try {
     json = JSON.stringify(value);
@@ -171,10 +192,28 @@ function errorText(error: unknown): string {
   return text.length > MAX_ERROR_LENGTH ? `${text.slice(0, MAX_ERROR_LENGTH - 3)}...` : text;
 }
 
+/** A name or code short and plain enough that it can't be free text. */
+const PLAIN_WORD = /^[\w$.:-]{1,64}$/;
+
+/** A failed call's error: its name, or its message with `errorMessages`, and its code when it has a plain one. */
+function errorFields(error: unknown, messages: boolean): { error: string; errorCode?: string | number } {
+  const name = error instanceof Error ? error.name : undefined;
+  const out: { error: string; errorCode?: string | number } = {
+    error: messages ? errorText(error) : typeof name === "string" && PLAIN_WORD.test(name) ? name : "Error",
+  };
+  const code = typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;
+  if ((typeof code === "string" && PLAIN_WORD.test(code)) || (typeof code === "number" && Number.isFinite(code))) {
+    out.errorCode = code;
+  }
+  return out;
+}
+
 /** How a helper reads one framework's results. */
 interface RunHooks<Extra> {
   /** A result that means failure without throwing, e.g. MCP's `isError`. Returns the error text. */
   failureOf?: (result: unknown) => string | undefined;
+  /** `metadata.error` for such a result when error messages are off. */
+  failureName?: string;
   /** The agent when the options name none. */
   fallbackAgent?: (call: ToolCall<Extra>) => AgentIdentity | undefined;
   defaultSource: string;
@@ -213,15 +252,17 @@ async function begin<Extra>(
       const finished: ToolCallResult<Extra> = { ...call, ...done, durationMs: Date.now() - started };
       const metadata: Record<string, unknown> = { tool: call.tool };
       if (call.callId !== undefined) metadata.callId = call.callId;
-      if (options.arguments !== false) {
-        const args = argumentsFor(call.arguments);
-        if (args !== undefined) metadata.arguments = args;
-      }
+      const args = argumentsFor(call.arguments, options.arguments);
+      if (args !== undefined) metadata.arguments = args;
       metadata.durationMs = finished.durationMs;
       if (done.stoppedEarly) metadata.stoppedEarly = true;
       if (finished.outcome === "failure") {
-        const failure = done.error !== undefined ? errorText(done.error) : hooks.failureOf?.(done.result);
-        if (failure) metadata.error = failure;
+        const messages = options.errorMessages === true;
+        if (done.error !== undefined) Object.assign(metadata, errorFields(done.error, messages));
+        else {
+          const text = hooks.failureOf?.(done.result);
+          if (text !== undefined) metadata.error = messages ? text : (hooks.failureName ?? "Error");
+        }
       }
       const extra = options.metadata?.(finished);
       const target = options.target?.(finished) ?? undefined;
@@ -490,7 +531,7 @@ export function opentrailMcp<S extends McpServerLike>(
           extra: (extra ?? {}) as McpToolContext,
         },
         options,
-        { defaultSource: "mcp", failureOf: mcpFailure, fallbackAgent },
+        { defaultSource: "mcp", failureOf: mcpFailure, failureName: "isError", fallbackAgent },
         () => cb(...params),
       );
     };

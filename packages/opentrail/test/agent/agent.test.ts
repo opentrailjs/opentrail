@@ -34,7 +34,7 @@ describe("auditTool", () => {
         await audit.log({ action: "invoice.sent", target: { type: "invoice", id: args.invoiceId } });
         return { sent: true };
       },
-      { agent: bot },
+      { agent: bot, arguments: true },
     );
 
     const result = await audit.withContext({ actor: user, organizationId: "org_1", requestId: "r1" }, () =>
@@ -82,7 +82,8 @@ describe("auditTool", () => {
     await expect(refund({})).rejects.toThrow("Card declined");
     const [call] = await events(audit);
     expect(call).toMatchObject({ outcome: "failure", actor: { type: "agent", id: "billing-bot" } });
-    expect(call?.metadata?.error).toBe("Card declined");
+    // The message can hold what the tool was given; by default only the error's name is kept.
+    expect(call?.metadata?.error).toBe("Error");
     expect(call?.actor.onBehalfOf).toBeUndefined();
   });
 
@@ -148,9 +149,48 @@ describe("auditTool", () => {
     expect(looked?.action).toBe("tool.called");
   });
 
+  it("leaves arguments out unless kept, and keeps only the names listed", async () => {
+    const audit = make();
+    const fn = (_args: { invoiceId: string; note: string }) => true;
+    const args = { invoiceId: "inv_1", note: "my password is hunter2" };
+    await auditTool(audit, "plain", fn, { agent: bot })(args);
+    await auditTool(audit, "listed", fn, { agent: bot, arguments: ["invoiceId", "__proto__"] })(args);
+    await auditTool(audit, "all", fn, { agent: bot, arguments: true })({ invoiceId: "inv_1", note: "hi" });
+    await auditTool(audit, "text", (_q: string) => true, { agent: bot, arguments: ["q"] })("free text");
+    const [plain, listed, all, text] = await events(audit);
+    expect(plain?.metadata).not.toHaveProperty("arguments");
+    expect(listed?.metadata?.arguments).toEqual({ invoiceId: "inv_1" });
+    expect(all?.metadata?.arguments).toEqual({ invoiceId: "inv_1", note: "hi" });
+    expect(text?.metadata).not.toHaveProperty("arguments");
+    expect(JSON.stringify([plain, listed, text])).not.toContain("hunter2");
+  });
+
+  it("stores a failed call's error name and code, not its message, unless errorMessages is on", async () => {
+    const audit = make();
+    const fail = () => {
+      throw Object.assign(new TypeError("connect to postgres://app:hunter2@db failed"), { code: "ECONNREFUSED" });
+    };
+    await expect(auditTool(audit, "plain", fail, { agent: bot })({})).rejects.toThrow(TypeError);
+    await expect(auditTool(audit, "told", fail, { agent: bot, errorMessages: true })({})).rejects.toThrow(TypeError);
+    await expect(auditTool(audit, "text", () => Promise.reject("hunter2"), { agent: bot })({})).rejects.toBe("hunter2");
+    const odd = Object.assign(new Error("x"), { name: "a name with hunter2 in it", code: "a code with spaces" });
+    await expect(auditTool(audit, "odd", () => Promise.reject(odd), { agent: bot })({})).rejects.toBe(odd);
+    const [plain, told, text, oddCall] = await events(audit);
+    expect(plain?.metadata).toMatchObject({ error: "TypeError", errorCode: "ECONNREFUSED" });
+    expect(told?.metadata).toMatchObject({
+      error: "connect to postgres://app:hunter2@db failed",
+      errorCode: "ECONNREFUSED",
+    });
+    expect(text?.metadata?.error).toBe("Error");
+    // A name or code that could be free text is not kept.
+    expect(oddCall?.metadata?.error).toBe("Error");
+    expect(oddCall?.metadata).not.toHaveProperty("errorCode");
+    expect(JSON.stringify([plain, text, oddCall])).not.toContain("hunter2");
+  });
+
   it("leaves out arguments over 8 kB", async () => {
     const audit = make();
-    const store = auditTool(audit, "store_note", (_args: { text: string }) => true, { agent: bot });
+    const store = auditTool(audit, "store_note", (_args: { text: string }) => true, { agent: bot, arguments: true });
     await store({ text: "x".repeat(9000) });
     const [call] = await events(audit);
     expect(call?.metadata?.arguments).toBe("[left out: 9011 characters]");
@@ -222,7 +262,7 @@ describe("opentrailTools (AI SDK)", () => {
         // A tool without execute is passed through.
         ask: tool({ description: "Ask the user", inputSchema: z.object({ question: z.string() }) }),
       },
-      { agent: { id: "support-bot" } },
+      { agent: { id: "support-bot" }, arguments: true },
     );
     expect(tools.ask.execute).toBeUndefined();
 
@@ -291,7 +331,7 @@ describe("opentrailTools (AI SDK)", () => {
     expect(await it.next()).toEqual({ value: 1, done: false });
     await expect(it.next()).rejects.toThrow("Out of paper");
     const [call] = await events(audit);
-    expect(call).toMatchObject({ outcome: "failure", metadata: { error: "Out of paper" } });
+    expect(call).toMatchObject({ outcome: "failure", metadata: { error: "Error" } });
   });
 });
 
@@ -353,7 +393,7 @@ describe("opentrailMcp (MCP SDK version 1)", () => {
   }
 
   it("logs a tool call as the connected client when no agent is given", async () => {
-    const { audit, server } = setup();
+    const { audit, server } = setup({ arguments: true });
     const client = await connectV1(server);
     const result = await client.callTool({ name: "send_invoice", arguments: { id: "inv_1", token: "t_1" } });
     expect(result.content).toEqual([{ type: "text", text: "Sent inv_1" }]);
@@ -387,11 +427,21 @@ describe("opentrailMcp (MCP SDK version 1)", () => {
     expect(voidCall).toMatchObject({
       outcome: "failure",
       actor: { id: "billing-bot", name: "Billing bot" },
-      metadata: { tool: "void_invoice", error: "Invoice is already paid" },
+      metadata: { tool: "void_invoice", error: "isError" },
     });
-    expect(crashCall).toMatchObject({ outcome: "failure", metadata: { tool: "crash", error: "Database is down" } });
+    expect(crashCall).toMatchObject({ outcome: "failure", metadata: { tool: "crash", error: "Error" } });
     expect(crashCall?.metadata).not.toHaveProperty("arguments");
     expect(statusCall).toMatchObject({ outcome: "success", metadata: { tool: "status" } });
+  });
+
+  it("stores the error text with errorMessages: true", async () => {
+    const { audit, server } = setup({ agent: bot, errorMessages: true });
+    const client = await connectV1(server);
+    await client.callTool({ name: "void_invoice", arguments: { id: "inv_1" } });
+    await client.callTool({ name: "crash" });
+    const [voidCall, crashCall] = await events(audit);
+    expect(voidCall?.metadata?.error).toBe("Invoice is already paid");
+    expect(crashCall?.metadata?.error).toBe("Database is down");
   });
 
   it("reads the agent and the user from the access token", async () => {
@@ -455,7 +505,10 @@ describe("opentrailMcp (MCP SDK version 1)", () => {
 describe("opentrailMcp (MCP SDK version 2)", () => {
   it("logs tool calls on a @modelcontextprotocol/server McpServer", async () => {
     const audit = make();
-    const server = opentrailMcp(audit, new McpServerV2({ name: "billing", version: "2.0.0" }), { agent: bot });
+    const server = opentrailMcp(audit, new McpServerV2({ name: "billing", version: "2.0.0" }), {
+      agent: bot,
+      arguments: true,
+    });
     server.registerTool("send_invoice", { inputSchema: z.object({ id: z.string() }) }, async ({ id }) => {
       await audit.log({ action: "invoice.sent", target: { type: "invoice", id } });
       return { content: [{ type: "text", text: `Sent ${id}` }] };
@@ -483,6 +536,6 @@ describe("opentrailMcp (MCP SDK version 2)", () => {
       metadata: { tool: "send_invoice", arguments: { id: "inv_1" } },
     });
     expect(sent?.metadata?.callId).toEqual(expect.any(String));
-    expect(voided).toMatchObject({ outcome: "failure", metadata: { error: "Invoice is already paid" } });
+    expect(voided).toMatchObject({ outcome: "failure", metadata: { error: "isError" } });
   });
 });

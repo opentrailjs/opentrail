@@ -9,10 +9,10 @@ When an AI agent sends an invoice or changes a setting, the log should say that 
 Each tool call:
 
 - runs as the agent: events the tool logs, including the row changes that `withAudit` or `opentrailExtension` records, have the actor `{ type: "agent", id, onBehalfOf }`;
-- is logged as `tool.called` when it ends, with the outcome, the tool's name, its arguments and how long it took;
+- is logged as `tool.called` when it ends, with the outcome, the tool's name, how long it took, and the arguments you choose to keep;
 - shares one trace id with the events it caused, so the feed shows the call and its changes as one item.
 
-`onBehalfOf` is the user already in the context, for example the signed-in user that `opentrailHono` or `withOpentrail` set, or else, on an MCP server that checks tokens, the token's user. Arguments go through [redaction](/docs/security#secrets-in-events) like any metadata, so a `token` or `password` argument is stored as `[REDACTED]`.
+`onBehalfOf` is the user already in the context, for example the signed-in user that `opentrailHono` or `withOpentrail` set, or else, on an MCP server that checks tokens, the token's user. Arguments are left out unless you keep them with `arguments`: `true` for all of them, or a list of names such as `["invoiceId"]`. Kept arguments go through [redaction](/docs/security#secrets-in-events) like any metadata, so a `token` or `password` argument is stored as `[REDACTED]`. Redaction works on names, though: a password inside a free-text argument, such as a prompt or a note, is stored as written. Keep only the arguments you need, and use `target` to record which record the call was about.
 
 ## MCP servers
 
@@ -33,7 +33,7 @@ server.registerTool("send_invoice", { inputSchema: { id: z.string() } }, async (
 });
 ```
 
-It works with version 1 of the SDK (`@modelcontextprotocol/sdk`) and version 2 (`@modelcontextprotocol/server`). A result with `isError: true` and a tool that throws are both logged as failures, with the error text.
+It works with version 1 of the SDK (`@modelcontextprotocol/sdk`) and version 2 (`@modelcontextprotocol/server`). A result with `isError: true` and a tool that throws are both logged as failures. See [Failed calls](#failed-calls) for what is stored.
 
 Without `agent`, the agent is the access token's client id when the server checks tokens, then the name the client gave when it connected. Any client can give any name, so a client without a token is recorded as `unverified:<name>`, such as `unverified:claude-desktop`, and can't pass for a real agent id. The user is the token's `extra.sub`, as OAuth names it, or `extra.userId`. When your server keeps it somewhere else:
 
@@ -81,11 +81,18 @@ const sendInvoice = auditTool(audit, "send_invoice", (args: { id: string }) => s
 | `organizationId` | the organization in the context | The tenant. |
 | `action` | `"tool.called"` | One action, a map such as `{ send_invoice: "invoice.sent" }`, or a function of the call. |
 | `target` | none | The record the call was about: `(call) => ({ type: "invoice", id: call.arguments.id })`. |
-| `arguments` | `true` | Keep the arguments in `metadata.arguments`. Arguments over 8 kB as JSON are left out and their size is kept. |
+| `arguments` | `false` | Arguments to keep in `metadata.arguments`: `true` for all, or a list of names such as `["invoiceId"]`. Arguments over 8 kB as JSON are left out and their size is kept. |
+| `errorMessages` | `false` | Store a failed call's error message in `metadata.error` instead of the error's name. See [Failed calls](#failed-calls). |
 | `metadata` | none | Extra metadata from the finished call, such as a short summary of `call.result`. |
 | `source` | `"mcp"` or `"agent"` | `context.source` for the call and everything it logs. |
 
 The functions get the call: `tool`, `arguments`, `callId`, `auth` (MCP) and `extra`, what the framework passed next to the arguments. `target` and `metadata` also get `outcome`, `result`, `error` and `durationMs`.
+
+## Failed calls
+
+A call that throws, or an MCP result with `isError: true`, is logged with `outcome: "failure"`. `metadata.error` is the error's name, such as `TypeError`, or `isError` for an MCP result, and `metadata.errorCode` is the error's `code`, such as `ECONNREFUSED`, when it has one. A name or code that isn't a plain word is left out.
+
+The message isn't stored by default, because it can hold anything: a database URL with its password, or the user's own input. Redaction can't help there, since it works on names. Set `errorMessages: true` to store it, up to 500 characters, when you control what your tools throw.
 
 ## Feed wording and strict actions
 
