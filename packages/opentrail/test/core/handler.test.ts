@@ -115,13 +115,17 @@ describe("GET /feed", () => {
     expect(((await next.json()) as FeedResponse).events.map((e) => e.action)).toEqual(["invoice.updated"]);
   });
 
-  it("forces the organization authorize returns, whatever the request asks for", async () => {
+  it("limits reads to the organization authorize returns, and refuses a request for another one", async () => {
     const { audit } = setup({ authorize: () => ({ organizationId: "org_a" }) });
     await seed(audit);
-    for (const path of ["/api/audit/feed", "/api/audit/feed?organizationId=org_b"]) {
+    for (const path of ["/api/audit/feed", "/api/audit/feed?organizationId=org_a"]) {
       const body = (await (await audit.handler(get(path))).json()) as FeedResponse;
       expect(body.events).toHaveLength(2);
       expect(body.events.every((e) => e.organizationId === "org_a")).toBe(true);
+    }
+    // Answering with org_a's events would show the caller something other than it asked for.
+    for (const path of ["/api/audit/feed?organizationId=org_b", "/api/audit/export?organizationId=org_b"]) {
+      expect((await audit.handler(get(path))).status, path).toBe(403);
     }
   });
 
@@ -403,12 +407,13 @@ describe("plugin endpoints", () => {
 });
 
 describe("per-user limit", () => {
-  it("forces every feed read to the actor authorize returns, whatever the request asks for", async () => {
+  it("limits every feed read to the actor authorize returns, and refuses a request for another one", async () => {
     const { audit } = setup({ authorize: () => ({ actorId: "u_alice" }) });
     await seed(audit);
+    expect((await audit.handler(get("/api/audit/feed?actorId=u_bob"))).status).toBe(403);
     for (const path of [
       "/api/audit/feed",
-      "/api/audit/feed?actorId=u_bob",
+      "/api/audit/feed?actorId=u_alice",
       "/api/audit/feed?targetType=invoice&targetId=2",
     ]) {
       const body = (await (await audit.handler(get(path))).json()) as FeedResponse;

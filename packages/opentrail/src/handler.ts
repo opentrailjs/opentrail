@@ -402,6 +402,20 @@ function applyScope<Q extends { organizationId?: string; actor?: { id: string; t
   return out;
 }
 
+/** Whether the request asks for an organization or actor that the scope rules out. */
+function outsideScope(query: HandlerQuery, scope: AccessScope): boolean {
+  if (scope.organizationId !== undefined && query.organizationId !== undefined) {
+    if (query.organizationId !== scope.organizationId) return true;
+  }
+  if (scope.actor !== undefined && query.actor !== undefined) {
+    if (query.actor.id !== scope.actor.id) return true;
+    if (scope.actor.type !== undefined && query.actor.type !== undefined && query.actor.type !== scope.actor.type) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Whether one event is inside the scope `authorize` allowed. */
 function inScope(event: AuditEvent, scope: AccessScope): boolean {
   if (scope.organizationId !== undefined && event.organizationId !== scope.organizationId) return false;
@@ -488,6 +502,9 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
     const scope = await authorizeRequest(request, query);
     if (!scope) return forbidden();
     if (bad) throw bad;
+    // A request for another organization or person is refused, not answered
+    // with the scope's events: the caller would read something other than it asked for.
+    if (outsideScope(query, scope)) return forbidden();
     return { query, scope };
   }
 

@@ -10,7 +10,7 @@ export interface LogExplorerProps extends Omit<UseLogExplorerOptions, "client"> 
   /**
    * Show a field to pick the organization, for admins whose `authorize`
    * returns `{ all: true }`. Leave it off for customers: their `authorize` returns
-   * `{ organizationId }`, which wins over anything the page asks for.
+   * `{ organizationId }`, and a request for another organization gets 403.
    */
   showOrganization?: boolean;
   /** Show the download buttons. Default `true`. */

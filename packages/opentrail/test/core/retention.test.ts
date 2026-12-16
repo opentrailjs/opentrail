@@ -379,7 +379,9 @@ describe("export", () => {
     const audit = opentrail({ database: memoryAdapter(), authorize });
     await audit.log({ action: "invoice.created", organizationId: "org_1" });
     await audit.log({ action: "invoice.created", organizationId: "org_2" });
-    const res = await audit.handler(new Request("http://x/api/audit/export?format=ndjson&organizationId=org_2"));
+    const other = await audit.handler(new Request("http://x/api/audit/export?format=ndjson&organizationId=org_2"));
+    expect(other.status).toBe(403);
+    const res = await audit.handler(new Request("http://x/api/audit/export?format=ndjson"));
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("application/x-ndjson");
     expect(res.headers.get("content-disposition")).toMatch(

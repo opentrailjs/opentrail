@@ -291,7 +291,8 @@ describe("createOpentrailClient", () => {
       target: invoice,
       organizationId: "org_b",
     });
-    expect((await client.feed({ organizationId: "org_b" })).events.map((e) => e.organizationId)).toEqual(["org_a"]);
+    expect((await client.feed()).events.map((e) => e.organizationId)).toEqual(["org_a"]);
+    await expect(client.feed({ organizationId: "org_b" })).rejects.toMatchObject({ status: 403 });
     await expect(client.event(other?.id ?? "")).rejects.toMatchObject({ status: 404 });
   });
 

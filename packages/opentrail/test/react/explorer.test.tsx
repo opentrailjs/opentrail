@@ -167,8 +167,8 @@ describe("LogExplorer", () => {
   it("never shows another organization to a customer, whatever the page asks for", async () => {
     const { client } = await setup(() => ({ organizationId: "org_a" }));
     render(<LogExplorer client={client} searchDelay={0} defaultFilters={{ organizationId: "org_b" }} />);
-    await waitFor(() => expect(rows()).toHaveLength(3));
-    expect(rows().every((r) => !r.textContent?.includes("inv_7"))).toBe(true);
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("You don't have access to these events."));
+    expect(screen.queryAllByRole("row")).toHaveLength(0);
   });
 
   it("says so when authorize refuses", async () => {

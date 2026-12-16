@@ -29,7 +29,7 @@ export function AuditLog() {
 
 ## For your customers
 
-Give each customer their own organization's log. `authorize` returns `{ organizationId }`, and the server adds it to every read, whatever the page asks for:
+Give each customer their own organization's log. `authorize` returns `{ organizationId }`, and the server adds it to every read. A request for another organization gets 403:
 
 ```ts title="lib/audit.ts"
 export const audit = opentrail({

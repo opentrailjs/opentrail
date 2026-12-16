@@ -41,8 +41,8 @@ opentrail({
 | `authorize` returns                         | What happens                                                              |
 | ------------------------------------------- | ------------------------------------------------------------------------- |
 | `false`, `null`, nothing                    | 403                                                                       |
-| `{ organizationId }`                        | Every read is forced into that organization, whatever the query asks for  |
-| `{ actorId }`                               | Every read is forced to that person's own events                          |
+| `{ organizationId }`                        | Every read is limited to that organization. A request for another one gets 403 |
+| `{ actorId }`                               | Every read is limited to that person's own events. A request for another actor gets 403 |
 | `{ actorId, actorType }`                    | The same, for one kind of actor, such as `"user"` or `"api_key"`          |
 | `{ organizationId, actorId }`               | Both: that person's own events in that organization                       |
 | `organizationId` or `actorId` empty         | 403. A missing id never means "everyone"                                  |

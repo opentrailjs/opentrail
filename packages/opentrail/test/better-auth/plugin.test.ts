@@ -535,8 +535,8 @@ describe("ownActivity", () => {
     const asking = await feed.handler(
       new Request("https://app.example/api/audit/feed?actorId=someone-else", { headers: abebe.headers }),
     );
-    const asked = (await asking.json()) as { events: { actor: { id: string } }[] };
-    expect(asked.events.every((e) => e.actor.id === abebe.user.id)).toBe(true);
+    // A request for someone else's events is refused, not answered with Abebe's.
+    expect(asking.status).toBe(403);
 
     expect((await feed.handler(new Request("https://app.example/api/audit/feed"))).status).toBe(403);
   });
