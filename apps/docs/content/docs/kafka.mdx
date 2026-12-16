@@ -79,6 +79,8 @@ const consumer = kafka.consumer({ kafkaJS: { groupId: "billing" } });
 await consumer.run({ eachMessage: kafkaSource(audit, handler) });
 ```
 
+On Node 23 and later, KafkaJS 2.2.4, its last release, prints `TimeoutNegativeWarning: ... is a negative number` once its producer or consumer starts. It comes from KafkaJS's request queue, not from Opentrail, and is harmless: Node waits 1 ms, which is what KafkaJS meant. Confluent's client doesn't use that code.
+
 ## Batches
 
 With `eachBatch`, each message can come from a different person, so restore the context per message with `audit.withHeaders`:
