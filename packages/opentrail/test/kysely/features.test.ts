@@ -271,7 +271,8 @@ for (const target of kyselyDatabases) {
       }
       const { db } = await connect();
       const rows = await db.selectFrom("k_event").selectAll().execute();
-      expect(JSON.stringify(rows)).not.toContain("Ada");
+      // With its quotes: random ciphertext can hold the three letters.
+      expect(JSON.stringify(rows)).not.toContain('"Ada"');
       expect(JSON.stringify(rows)).not.toContain("user_1@old.test");
       await sleep(5);
       await audit.checkpoint();
