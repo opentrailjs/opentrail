@@ -1244,7 +1244,7 @@ function wrapBuilder(
    * awaited (`then`), or `execute`, `all`... with no arguments, its
    * placeholders filled.
    */
-  const capture =(target: AnyDrizzle, run: () => unknown, method = "then") => {
+  const capture = (target: AnyDrizzle, run: () => unknown, method = "then") => {
     const go = () => Promise.resolve(run());
     if (!records(target)) return go();
     if (!ownsTransaction(shared, scope, kind, target)) return record(scope, target, go);
