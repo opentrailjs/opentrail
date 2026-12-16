@@ -196,12 +196,14 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
         await d.createMany({ data });
         return;
       }
-      if (provider === "pg" || provider === "mysql") {
-        // ON CONFLICT DO NOTHING / INSERT IGNORE under the hood: a repeat never aborts the caller's transaction.
+      if (provider === "pg") {
+        // ON CONFLICT DO NOTHING under the hood: a repeat never aborts the caller's transaction.
         await d.createMany({ data, skipDuplicates: true });
         return;
       }
-      // SQLite has no skipDuplicates: leave out keys that are stored or repeated, and try once more if another write won.
+      // SQLite has no skipDuplicates, and MySQL's is INSERT IGNORE, which also turns other errors, such as a
+      // value cut short, into warnings. Both undo only the statement that hits a repeated key, not the
+      // caller's transaction: leave out keys that are stored or repeated, and try once more if another write won.
       const fresh = async () => {
         const keys = [...new Set(data.filter(hasKey).map((r) => r.idempotencyKey as string))];
         const stored = await d.findMany({ where: { idempotencyKey: { in: keys } }, select: { idempotencyKey: true } });
@@ -312,10 +314,11 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       for (const [field, f] of Object.entries(def.fields)) {
         if (f.type === "json" && (data[field] === null || data[field] === undefined)) delete data[field];
       }
-      if (provider === "pg" || provider === "mysql") {
+      if (provider === "pg") {
         await d.createMany({ data: [data], skipDuplicates: true });
         return;
       }
+      // As in insert: no INSERT IGNORE on MySQL, and a repeated key undoes only this statement.
       try {
         await d.create({ data });
       } catch (error) {

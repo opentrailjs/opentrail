@@ -101,6 +101,25 @@ for (const target of testDatabases) {
       expect(Number(row?.n)).toBe(1);
     });
 
+    it("never stores a value cut short, an event with an idempotency key included", async () => {
+      const { prisma } = await setup();
+      const audit = opentrail({
+        database: prismaAdapter(prisma, { tableName: "outbox_event" }),
+        plugins: [region],
+        onError: "throw",
+      });
+      // An indexed string field is VARCHAR(255) on MySQL.
+      const long = "r".repeat(300);
+      const write = audit.log({ action: "invoice.updated", fields: { region: long }, idempotencyKey: "k-long" });
+      if (target.provider === "mysql") {
+        await expect(write).rejects.toThrow();
+        expect((await audit.query()).events).toHaveLength(0);
+      } else {
+        await write;
+        expect((await audit.query()).events[0]?.fields?.region).toBe(long);
+      }
+    });
+
     it("sends each event once when two processes deliver at the same time", async () => {
       const { prisma } = await setup();
       const make = (sink: OpentrailPlugin) =>
