@@ -49,8 +49,8 @@ export interface OpentrailSink {
   retry?: { base?: Duration; max?: Duration };
   /**
    * What to do with an event the receiver refused for good (`send` threw an
-   * error made with `rejected()`). Delivery first sends the batch one event at
-   * a time to find it. `"stop"` keeps trying that event, and the sink waits
+   * error made with `rejected()`). Delivery first sends the batch again in
+   * halves to find it. `"stop"` keeps trying that event, and the sink waits
    * on it; `"skip"` logs a warning, keeps a dead letter (see
    * `audit.deadLetters()`) and goes past it. Default `"stop"`.
    */

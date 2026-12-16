@@ -638,38 +638,60 @@ export function createDelivery(deps: Deps) {
           break;
         }
         let failed = batch;
+        const last = batch[batch.length - 1];
+        // Every event below a part's last one was sent already; past the batch's last one, the read got to `scanned`.
+        // Not so in a batch sent again, which an event that committed late can sit among.
+        const upTo = (rows: StoredEvent[]) => {
+          const end = rows[rows.length - 1] as StoredEvent;
+          return again.length > 0 || end === last ? scanned : end.id;
+        };
+        /**
+         * The receiver refused `rows` for good (`refusal`). Sends them again in
+         * halves, left to right, so one bad event doesn't hold up the rest and is
+         * found in about 2·log2(n) sends, not n. Returns the error that stops the
+         * run, or `undefined` when every part went or was passed over.
+         */
+        const halves = async (rows: StoredEvent[], refusal: unknown): Promise<unknown> => {
+          if (rows.length === 1) {
+            const row = rows[0] as StoredEvent;
+            if (!skip) {
+              failed = rows;
+              return refusal;
+            }
+            // Kept before the mark moves past the event, so a crash in between doesn't lose it.
+            await recordDeadLetter(plugin.id, row.id, refusal);
+            report.skipped = (report.skipped ?? 0) + 1;
+            deps.logger.warn(
+              `[opentrail] Sink "${plugin.id}" skipped event ${row.id}: the receiver refused it (${errorText(refusal)}).`,
+              refusal,
+            );
+            mark = await advance(mark as DeliveryMark, rows, upTo(rows), now);
+            return undefined;
+          }
+          const middle = Math.ceil(rows.length / 2);
+          for (const part of [rows.slice(0, middle), rows.slice(middle)]) {
+            const partError = await send(part, (mark as DeliveryMark).attempts + 1);
+            if (partError === undefined) {
+              report.sent += part.length;
+              mark = await advance(mark as DeliveryMark, part, upTo(part), now);
+              continue;
+            }
+            if (!isRejected(partError)) {
+              failed = part;
+              return partError;
+            }
+            const stop = await halves(part, partError);
+            if (stop !== undefined) return stop;
+          }
+          return undefined;
+        };
         let error = await send(batch, mark.attempts + 1);
         if (error === undefined) {
           report.sent += batch.length;
           mark = await advance(mark, batch, scanned, now);
         } else if (isRejected(error)) {
-          // The receiver refused something for good. Send the batch again one
-          // event at a time to find which, so one bad event doesn't hold up the rest.
-          const refused = error;
-          error = undefined;
-          for (const [k, row] of batch.entries()) {
-            // Every event below this one was sent already; past the last one, the read got to `scanned`.
-            // Not so in a batch sent again, which an event that committed late can sit among.
-            const upTo = again.length > 0 || k === batch.length - 1 ? scanned : row.id;
-            const single = batch.length === 1 ? refused : await send([row], mark.attempts + 1);
-            if (single === undefined) {
-              report.sent++;
-              mark = await advance(mark, [row], upTo, now);
-            } else if (skip && isRejected(single)) {
-              // Kept before the mark moves past the event, so a crash in between doesn't lose it.
-              await recordDeadLetter(plugin.id, row.id, single);
-              report.skipped = (report.skipped ?? 0) + 1;
-              deps.logger.warn(
-                `[opentrail] Sink "${plugin.id}" skipped event ${row.id}: the receiver refused it (${errorText(single)}).`,
-                single,
-              );
-              mark = await advance(mark, [row], upTo, now);
-            } else {
-              error = single;
-              failed = [row];
-              break;
-            }
-          }
+          // The receiver refused something for good: find what, and send the rest.
+          error = await halves(batch, error);
         }
         if (error !== undefined) {
           const attempts = mark.attempts + 1;

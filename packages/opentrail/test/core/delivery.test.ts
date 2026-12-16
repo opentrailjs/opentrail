@@ -107,7 +107,7 @@ describe("audit.deliver()", () => {
     expect((await audit.deliver()).sinks[0]).toEqual({ id: "recorder", sent: 0, caughtUp: true });
   });
 
-  it("doesn't pass over an event that committed late while a refused batch goes again one at a time", async () => {
+  it("doesn't pass over an event that committed late while a refused batch goes again in parts", async () => {
     const receiver = { down: true, refuse: new Set<string>() };
     const received: string[] = [];
     const plugin = definePlugin({
@@ -441,6 +441,34 @@ describe("refused events", () => {
     }
     return ids;
   }
+
+  it("finds a refused event by sending the batch again in halves, not one event at a time", async () => {
+    const s = picky("halves", { batchSize: 16, onRejected: "skip" });
+    const { audit } = setup(s.plugin as never);
+    const ids: string[] = [];
+    for (let i = 0; i < 16; i++) {
+      ids.push(((await audit.log({ action: i === 2 ? "bad.event" : "a.good" })) as AuditEvent).id);
+    }
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 15, skipped: 1, caughtUp: true });
+    expect(s.received).toEqual(ids.filter((_, i) => i !== 2));
+    // 16 refused, then 0-7, 0-3 refused, 0-1 sent, 2-3 refused, 2 refused and 3 sent, 4-7 and 8-15 sent.
+    expect(s.calls()).toBe(9);
+  });
+
+  it("finds two refused events in one batch, and stops at the first by default", async () => {
+    const skipping = picky("skip", { batchSize: 8, onRejected: "skip" });
+    const stopping = picky("stop", { batchSize: 8 });
+    const { audit } = setup(skipping.plugin as never, stopping.plugin as never);
+    const ids: string[] = [];
+    for (let i = 0; i < 8; i++) {
+      ids.push(((await audit.log({ action: i === 1 || i === 6 ? "bad.event" : "a.good" })) as AuditEvent).id);
+    }
+    const [skipped, stopped] = (await audit.deliver()).sinks;
+    expect(skipped).toMatchObject({ sent: 6, skipped: 2, caughtUp: true });
+    expect(skipping.received).toEqual(ids.filter((_, i) => i !== 1 && i !== 6));
+    expect(stopped).toMatchObject({ sent: 1, caughtUp: false });
+    expect(stopping.received).toEqual([ids[0]]);
+  });
 
   it("makes errors that mark a refusal", () => {
     const error = rejected("nope", { cause: "x" });

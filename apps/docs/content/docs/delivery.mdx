@@ -222,7 +222,7 @@ export const warehouseSink = definePlugin({
 });
 ```
 
-- Throw `rejected(message)` when the receiver refused the events for good, so sending them again won't help. Delivery then sends the batch one event at a time to find the refused one.
+- Throw `rejected(message)` when the receiver refused the events for good, so sending them again won't help. Delivery then sends the batch again in halves, and halves of those, to find the refused events: one bad event in 1,000 takes about 20 sends, and the others go.
 - `maxWait` holds a batch smaller than `batchSize` until its oldest event is that old, so a quiet time sends a few full batches instead of many small ones. The report counts the events held in `held`. The default, `0`, sends at once.
 - `onRejected` says what happens to that event. `"stop"`, the default, keeps trying it and the sink waits on it. `"skip"` logs a warning, keeps a [dead letter](#dead-letters), goes past it and counts it in the report's `skipped`.
 - Set `retryAfter` (milliseconds) on any other error you throw to wait at least that long before the next try.
