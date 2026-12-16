@@ -1,4 +1,6 @@
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { hydrateRoot } from "react-dom/client";
+import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Authorize, defineActions, memoryAdapter, opentrail } from "../../src/index";
 import {
@@ -51,6 +53,40 @@ describe("RelativeTime", () => {
     expect(time.getAttribute("datetime")).toBe("2026-01-01T10:00:00.000Z");
     expect(time.getAttribute("data-opentrail")).toBe("time");
     expect(time.className).toBe("when");
+  });
+
+  it("adds the full date on hover once in the browser, so hydration matches the server's HTML", async () => {
+    const date = new Date("2026-01-01T10:00:00Z");
+    const now = new Date("2026-01-01T10:05:00Z");
+    const zone = process.env.TZ;
+    // The server writes in its own time zone; the reader is somewhere else.
+    process.env.TZ = "UTC";
+    const html = renderToString(<RelativeTime date={date} now={now} />);
+    process.env.TZ = "America/New_York";
+    try {
+      expect(html).not.toContain("title=");
+      const container = document.createElement("div");
+      container.innerHTML = html;
+      document.body.append(container);
+      const mismatches: unknown[] = [];
+      // React reports an attribute that differs from the server's HTML on the console, not as an error.
+      const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+      const root = await act(async () =>
+        hydrateRoot(container, <RelativeTime date={date} now={now} />, {
+          onRecoverableError: (error) => mismatches.push(error),
+        }),
+      );
+      const calls = [...logged.mock.calls];
+      logged.mockRestore();
+      expect(mismatches).toEqual([]);
+      expect(calls).toEqual([]);
+      expect(container.querySelector("time")?.getAttribute("title")).toBe(date.toLocaleString());
+      act(() => root.unmount());
+      container.remove();
+    } finally {
+      process.env.TZ = zone;
+      vi.restoreAllMocks();
+    }
   });
 });
 

@@ -41,7 +41,7 @@ The sentence comes from the `message` in `defineActions` when there is one (`"{a
 />;
 ```
 
-The markup is plain HTML with `data-opentrail` attributes (`item`, `message`, `actor`, `target`, `time`, `changes`) and `className` props, so you can style it with CSS or Tailwind. `ActivityItem`, `ChangeList` and `RelativeTime` can be used on their own. `RelativeTime` renders "5 minutes ago" in a `<time>` and keeps it true as time passes.
+The markup is plain HTML with `data-opentrail` attributes (`item`, `message`, `actor`, `target`, `time`, `changes`) and `className` props, so you can style it with CSS or Tailwind. `ActivityItem`, `ChangeList` and `RelativeTime` can be used on their own. `RelativeTime` renders "5 minutes ago" in a `<time>` and keeps it true as time passes. The full date, in the reader's time zone, shows on hover once the page has loaded, so server rendering and hydration agree.
 
 ## Traces
 

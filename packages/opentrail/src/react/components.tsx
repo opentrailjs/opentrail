@@ -36,6 +36,13 @@ function useNow(): Date {
   return now;
 }
 
+/** `false` on the server and while React hydrates, `true` once mounted in the browser. */
+function useMounted(): boolean {
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
+  return mounted;
+}
+
 export interface RelativeTimeProps {
   date: Date;
   /** The time to count from. Default now, updated once a minute. For tests and server rendering. */
@@ -46,8 +53,18 @@ export interface RelativeTimeProps {
 /** "5 minutes ago", kept true as time passes, with the full date and time on hover. */
 export function RelativeTime({ date, now, className }: RelativeTimeProps) {
   const ticking = useNow();
+  // The full date is in the reader's time zone and language, which the server doesn't know.
+  // It comes once mounted, so the server's HTML and the browser's first render agree.
+  const mounted = useMounted();
   return (
-    <time data-opentrail="time" dateTime={date.toISOString()} title={date.toLocaleString()} className={className}>
+    <time
+      data-opentrail="time"
+      dateTime={date.toISOString()}
+      title={mounted ? date.toLocaleString() : undefined}
+      className={className}
+      // "5 minutes ago" can turn into "6 minutes ago" between the server and the browser.
+      suppressHydrationWarning
+    >
       {relativeTime(date, now ?? ticking)}
     </time>
   );
