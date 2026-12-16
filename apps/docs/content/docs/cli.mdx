@@ -42,7 +42,7 @@ Run the command again after adding a plugin, then create a migration.
 
 | Command                | What it does                                                             |
 | ---------------------- | ------------------------------------------------------------------------ |
-| `opentrail migrate`    | Kysely only: creates the audit tables, or adds the tables and columns new plugins need. Shows the SQL and asks first. Takes `-y, --yes` to skip the question and `-o, --output` to write the SQL instead |
+| `opentrail migrate`    | Kysely only: creates the audit tables, or adds the tables, columns and indexes that are missing. Shows the SQL and asks first. Takes `-y, --yes` to skip the question and `-o, --output` to write the SQL instead |
 | `opentrail guard`      | Writes `./audit-guard.sql`, triggers that make the audit tables append-only, on Postgres, MySQL, SQLite or SQL Server (`--provider mssql`). Takes `--provider` (or the database of the adapter in `--config`), `--table`, `--config`, `-o, --output` and `--force` |
 | `opentrail checkpoint` | Makes checkpoints over the events written since the last one |
 | `opentrail verify`     | Checks every checkpoint and the events they cover. Exits with 1 when something doesn't match |

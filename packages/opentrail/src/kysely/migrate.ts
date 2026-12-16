@@ -32,10 +32,38 @@ async function existingTables(db: AnyKysely): Promise<Map<string, Set<string>>> 
   return out;
 }
 
+/** What each database calls its index list, as table and index names. */
+const INDEX_QUERIES: Record<KyselyProvider, string> = {
+  pg: "SELECT tablename AS table_name, indexname AS index_name FROM pg_indexes WHERE schemaname = current_schema()",
+  mysql:
+    "SELECT TABLE_NAME AS table_name, INDEX_NAME AS index_name FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()",
+  sqlite: "SELECT tbl_name AS table_name, name AS index_name FROM sqlite_master WHERE type = 'index'",
+  mssql:
+    "SELECT t.name AS table_name, i.name AS index_name FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id WHERE i.name IS NOT NULL",
+};
+
+/** Index names in the database, by table. Kysely's introspection lists columns only. */
+async function existingIndexes(
+  db: AnyKysely,
+  provider: KyselyProvider,
+  sql: AnyKysely,
+): Promise<Map<string, Set<string>>> {
+  const { rows } = (await sql.raw(INDEX_QUERIES[provider]).execute(db)) as {
+    rows: { table_name: string; index_name: string }[];
+  };
+  const out = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const names = out.get(row.table_name) ?? new Set<string>();
+    names.add(row.index_name);
+    out.set(row.table_name, names);
+  }
+  return out;
+}
+
 /**
  * Compares Opentrail's tables with the database and returns the SQL that adds
- * what is missing: new tables, and new columns on tables that are there. It
- * never drops or changes a column.
+ * what is missing: new tables, and new columns and indexes on tables that are
+ * there. It never drops or changes a column.
  */
 export async function migrationPlan(
   db: AnyKysely,
@@ -47,6 +75,7 @@ export async function migrationPlan(
     tableName: options.tableName,
     schema: options.schema,
     existing,
+    existingIndexes: await existingIndexes(db, options.provider, options.sql),
   });
   const runAll = async (executor: AnyKysely) => {
     for (const statement of statements) await options.sql.raw(statement).execute(executor);

@@ -38,7 +38,7 @@ Kysely has no hooks, so nothing is recorded automatically: you log each change, 
 
 <Run command="opentrail migrate --config lib/audit.ts" />
 
-`migrate` loads your `audit`, compares the database with what Opentrail and your plugins need, prints the SQL and asks before running it. Run it again after adding a plugin, and it adds only what is missing: new tables, new columns and their indexes. It never drops or changes anything.
+`migrate` loads your `audit`, compares the database with what Opentrail and your plugins need, prints the SQL and asks before running it. Run it again after adding a plugin, and it adds only what is missing: new tables, new columns, and the indexes that aren't there, such as one for a field that gained `index: true`. It never drops or changes anything.
 
 - `--yes` runs it without asking, for scripts and deploys. Without a terminal to ask in, it needs `--yes`.
 - `--output audit.sql` writes the SQL to a file instead, to add to your own migrations.

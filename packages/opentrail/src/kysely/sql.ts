@@ -195,6 +195,12 @@ export interface KyselySchemaOptions {
    * only given its missing columns; one not in it is created.
    */
   existing?: ReadonlyMap<string, ReadonlySet<string>>;
+  /**
+   * Index names on the tables in `existing`. With it, an index missing from a
+   * table that is there is created too, such as one for a column that gained
+   * `index: true`. Without it, only the indexes of new columns are.
+   */
+  existingIndexes?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 export interface KyselySchemaPlan {
@@ -236,8 +242,8 @@ function tablePlans(tableName: string, schema: Partial<OpentrailSchema>): TableP
 
 /**
  * The SQL that creates Opentrail's tables, or, with `existing`, only what is
- * missing: new tables, and new columns (with their indexes) on tables that are
- * there. It never drops or changes a column.
+ * missing: new tables, and new columns and indexes on tables that are there.
+ * It never drops or changes a column.
  */
 export function kyselySchemaPlan(options: KyselySchemaOptions): KyselySchemaPlan {
   const tableName = options.tableName ?? "audit_event";
@@ -272,17 +278,25 @@ export function kyselySchemaPlan(options: KyselySchemaOptions): KyselySchemaPlan
           `"${plan.name}.${column.name}" is added as optional, because the table already has rows. Opentrail still requires it on every new event.`,
         );
       }
+      if (options.existingIndexes) continue;
       for (const index of plan.indexes) {
         if (index.columns.length === 1 && index.columns[0]?.name === column.name) {
           statements.push(indexSql(provider, plan.name, index));
         }
       }
     }
+    // With the indexes known, every one that is missing, after the columns it needs.
+    if (options.existingIndexes) {
+      const indexes = findTable(options.existingIndexes, plan.name) ?? new Set<string>();
+      for (const index of plan.indexes) {
+        if (!indexes.has(index.name.toLowerCase())) statements.push(indexSql(provider, plan.name, index));
+      }
+    }
   }
   return { statements, notes };
 }
 
-/** Finds a table by name, case-insensitively, and returns its columns in lower case. */
+/** Finds a table by name, case-insensitively, and returns its column or index names in lower case. */
 function findTable(
   existing: ReadonlyMap<string, ReadonlySet<string>> | undefined,
   name: string,

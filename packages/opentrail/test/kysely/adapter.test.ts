@@ -1,3 +1,4 @@
+import { sql } from "kysely";
 import { afterAll, describe, expect, it } from "vitest";
 import { DEFAULT_REDACT_KEYS, definePlugin, type OpentrailOptions, opentrail } from "../../src/index";
 import { kyselyAdapter } from "../../src/kysely/index";
@@ -79,7 +80,7 @@ for (const target of kyselyDatabases) {
     await (await audit.options.database.schema?.migrate?.())?.run();
     return audit;
   };
-  const _q = (name: string) =>
+  const quote = (name: string) =>
     target.provider === "mysql" ? `\`${name}\`` : target.provider === "mssql" ? `[${name}]` : `"${name}"`;
 
   runAdapterTests(async () => kyselyAdapter((await connect()).db), {
@@ -254,6 +255,26 @@ for (const target of kyselyDatabases) {
         region: "eu-west",
         tags: ["a", { b: 1 }],
       });
+
+      // An index dropped by hand, and one for a column that gains index: true, are created again.
+      const index = quote("m_event_actor_idx");
+      const dropIndex =
+        target.provider === "pg" || target.provider === "sqlite"
+          ? `DROP INDEX ${index}`
+          : `DROP INDEX ${index} ON ${quote("m_event")}`;
+      await sql.raw(dropIndex).execute(db);
+      const indexed = definePlugin({ ...region, schema: { ...region.schema, score: { type: "number", index: true } } });
+      const third = opentrail({
+        ...options,
+        plugins: [...options.plugins, indexed],
+        database: kyselyAdapter(db, { tableName: "m_event" }),
+      });
+      const missing = await third.options.database.schema?.migrate?.();
+      expect(missing?.statements).toHaveLength(2);
+      expect(missing?.statements.join("\n")).toMatch(/m_event_actor_idx/);
+      expect(missing?.statements.join("\n")).toMatch(/m_event_score_idx/);
+      await missing?.run();
+      expect((await third.options.database.schema?.migrate?.())?.statements).toEqual([]);
     });
   });
 }
