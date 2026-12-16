@@ -279,7 +279,7 @@ s3Sink({ bucket, region: "us-east-1", endpoint: "http://localhost:9000", credent
 | `bucket`         |                    | Required                                                            |
 | `region`         |                    | Required. `"auto"` for R2                                           |
 | `credentials`    |                    | Access keys, or a function that returns them, for keys that expire  |
-| `endpoint`       | Amazon S3          | Another S3-compatible service                                       |
+| `endpoint`       | Amazon S3          | Another S3-compatible service. By default Amazon S3 in `region`, under `amazonaws.com.cn` in the China regions |
 | `forcePathStyle` | `true` with `endpoint` | Bucket in the path instead of the host name                     |
 | `prefix`         | `"opentrail/"`     | Put before every object name                                        |
 | `objectLock`     |                    | `{ mode, retain }`: lock each object for this long                  |

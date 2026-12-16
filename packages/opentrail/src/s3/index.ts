@@ -17,7 +17,9 @@ export interface S3Options {
   credentials: S3Credentials | (() => S3Credentials | Promise<S3Credentials>);
   /**
    * Another S3-compatible service, such as `https://<account>.r2.cloudflarestorage.com`
-   * or `http://localhost:9000` for MinIO. Default Amazon S3 in `region`.
+   * or `http://localhost:9000` for MinIO. Default Amazon S3 in `region`,
+   * under `amazonaws.com.cn` in the China regions. Give it for other AWS
+   * partitions, such as GovCloud's FIPS endpoints.
    */
   endpoint?: string | URL;
   /**
@@ -65,6 +67,11 @@ export interface S3Writer {
   key(name: string): string;
 }
 
+/** Amazon S3's host in a region. The China regions are a partition of their own, under amazonaws.com.cn. */
+function amazonHost(region: string): string {
+  return `s3.${region}.amazonaws.com${region.startsWith("cn-") ? ".cn" : ""}`;
+}
+
 function base64(bytes: ArrayBuffer): string {
   return btoa(String.fromCharCode(...new Uint8Array(bytes)));
 }
@@ -78,7 +85,7 @@ export function s3Writer(options: S3Options): S3Writer {
     throw new OpentrailError("CONFIG", "S3 needs a region, such as us-east-1 (or auto for Cloudflare R2).");
   }
   if (!options.credentials) throw new OpentrailError("CONFIG", "S3 needs credentials.");
-  const endpoint = new URL(options.endpoint ?? `https://s3.${options.region}.amazonaws.com`);
+  const endpoint = new URL(options.endpoint ?? `https://${amazonHost(options.region)}`);
   if (endpoint.protocol !== "https:" && endpoint.protocol !== "http:") {
     throw new OpentrailError("CONFIG", "The S3 endpoint must be an http or https URL.");
   }

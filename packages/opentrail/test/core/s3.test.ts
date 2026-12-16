@@ -155,6 +155,26 @@ describe("s3Sink", () => {
     ).toThrow(/GOVERNANCE or COMPLIANCE/);
   });
 
+  it("uses the amazonaws.com.cn host names in the AWS China regions", async () => {
+    const urls: string[] = [];
+    for (const region of ["cn-north-1", "cn-northwest-1"]) {
+      const writer = s3Writer({
+        bucket: "audit-archive",
+        region,
+        credentials,
+        fetch: async (url) => {
+          urls.push(String(url));
+          return new Response(null, { status: 200 });
+        },
+      });
+      await writer.put(writer.key("x.json"), "{}", "application/json");
+    }
+    expect(urls).toEqual([
+      "https://audit-archive.s3.cn-north-1.amazonaws.com.cn/opentrail/x.json",
+      "https://audit-archive.s3.cn-northwest-1.amazonaws.com.cn/opentrail/x.json",
+    ]);
+  });
+
   it("archiveCheckpoints writes one object per checkpoint", async () => {
     const { endpoint, puts } = await fakeS3();
     const audit = opentrail({
