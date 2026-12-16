@@ -3,7 +3,12 @@
   "compilerOptions": {
     "noEmit": true,
     "jsx": "react-jsx",
-    "allowImportingTsExtensions": true
+    "allowImportingTsExtensions": true,
+    // The registry components import the package by name, as an app does.
+    "paths": {
+      "opentrail/react": ["./src/react/index.ts"],
+      "opentrail/explorer": ["./src/explorer/index.ts"]
+    }
   },
   "include": ["src", "test", "tsdown.config.ts", "vitest.config.ts"]
 }

@@ -289,7 +289,7 @@
     "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsdown",
     "prepare:test": "node test/prisma/setup/prepare.ts",
     "test": "node test/prisma/setup/prepare.ts && vitest run",
-    "typecheck": "node test/prisma/setup/prepare.ts && tsc --noEmit",
+    "typecheck": "node test/prisma/setup/prepare.ts && tsc --noEmit && tsc --noEmit -p registry",
     "check:package": "publint && attw --pack . --profile node16"
   },
   "peerDependencies": {
