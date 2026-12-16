@@ -114,6 +114,28 @@ for (const target of testDatabases) {
       expect(await audit.verify()).toMatchObject({ ok: true, events: 5 });
     });
 
+    it("keeps stored rows from INSERT OR REPLACE on SQLite", async ({ skip }) => {
+      if (target.provider !== "sqlite") return skip();
+      const { audit, db, exec } = await setup(true);
+      await logSome(audit, 2);
+      await audit.checkpoint();
+      // REPLACE deletes the stored row and writes the new one, and fires no DELETE trigger doing it.
+      for (const [table, change] of [
+        [TABLE, `"action" = 'invoice.deleted'`],
+        [CHECKPOINTS, `"count" = 9`],
+      ]) {
+        await exec(`CREATE TABLE "replace_copy" AS SELECT * FROM "${table}"`);
+        await exec(`UPDATE "replace_copy" SET ${change}`);
+        await exec(`INSERT OR REPLACE INTO "${table}" SELECT * FROM "replace_copy"`);
+        await exec(`DROP TABLE "replace_copy"`);
+      }
+      expect((await db.select().from(events)).map((e: { action: string }) => e.action)).toEqual([
+        "invoice.updated",
+        "invoice.updated",
+      ]);
+      expect(await audit.verify()).toMatchObject({ ok: true, events: 2 });
+    });
+
     it("accepts a late event with a revision that reads back right after its checkpoint", async () => {
       const { audit, db } = await setup(true);
       await logSome(audit, 3);

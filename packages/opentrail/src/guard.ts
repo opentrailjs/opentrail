@@ -163,9 +163,9 @@ SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${mysqlMessage("DELETE", t)}';`,
   return parts.join(`\n${BREAK}\n`);
 }
 
-function sqlite(tables: string[], keep: number | undefined): string {
+function sqlite(tables: { name: string; keys: string[] }[], keep: number | undefined): string {
   const parts: string[] = [];
-  for (const [i, t] of tables.entries()) {
+  for (const [i, { name: t, keys }] of tables.entries()) {
     // Event ids are UUIDv7: the first 12 hex digits are the time in
     // milliseconds, so an id below the one for "now minus keep" is older than
     // keep. This works whether occurred_at is stored as a number or as text.
@@ -177,12 +177,20 @@ WHEN NOT (OLD.id < printf('%08x-%04x', ${ms} / 65536, ${ms} % 65536))
 BEGIN SELECT RAISE(ABORT, '${message("DELETE", t, true)}'); END;`
         : `CREATE TRIGGER "${identifier(`${t}_no_delete`)}" BEFORE DELETE ON "${t}"
 BEGIN SELECT RAISE(ABORT, '${message("DELETE", t)}'); END;`;
+    // INSERT OR REPLACE deletes a stored row with the same key and writes the new one, and
+    // fires no DELETE trigger doing it. So a row whose key is stored is skipped, which is
+    // also what ON CONFLICT DO NOTHING does for a repeated idempotency key.
+    const clash = keys.map((k) => `"${k}" = NEW."${k}"`).join(" OR ");
     parts.push(
       `DROP TRIGGER IF EXISTS "${identifier(`${t}_no_update`)}";`,
       `CREATE TRIGGER "${identifier(`${t}_no_update`)}" BEFORE UPDATE ON "${t}"
 BEGIN SELECT RAISE(ABORT, '${message("UPDATE", t)}'); END;`,
       `DROP TRIGGER IF EXISTS "${identifier(`${t}_no_delete`)}";`,
       deleteTrigger,
+      `DROP TRIGGER IF EXISTS "${identifier(`${t}_no_replace`)}";`,
+      `CREATE TRIGGER "${identifier(`${t}_no_replace`)}" BEFORE INSERT ON "${t}"
+WHEN EXISTS (SELECT 1 FROM "${t}" WHERE ${clash})
+BEGIN SELECT RAISE(IGNORE); END;`,
     );
   }
   return parts.join(`\n${BREAK}\n`);
@@ -267,7 +275,11 @@ export function appendOnlyGuard(options: AppendOnlyGuardOptions): string {
       body = pg(names, keep);
       break;
     case "sqlite":
-      body = sqlite(names, keep);
+      // The event table's unique columns, then the other tables' primary keys.
+      body = sqlite(
+        names.map((name, i) => ({ name, keys: i === 0 ? ["id", "idempotency_key"] : ["id"] })),
+        keep,
+      );
       break;
     case "mssql":
       // Room for "_no_truncate_empty" within SQL Server's 128-character names.
