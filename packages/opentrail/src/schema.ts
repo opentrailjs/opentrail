@@ -50,7 +50,8 @@ export function camelName(table: string): string {
 /**
  * The delivery mark table: one row per sink, holding how far it has sent.
  * `recent` keeps the ids sent within the re-read window, so an event that
- * commits a little late is still sent, once.
+ * commits a little late is still sent, once. `failedBatch` keeps the ids of a
+ * batch that failed, so it is sent again just as it was.
  */
 export function deliveryTable(): TableDef {
   return {
@@ -60,6 +61,8 @@ export function deliveryTable(): TableDef {
       /** The highest event id sent so far. Empty until the first send. */
       position: { type: "string" },
       recent: { type: "json", required: true },
+      /** The ids of the batch whose send failed, sent again just as they were. Empty once a send works. */
+      failedBatch: { type: "json" },
       /** Failed tries in a row. */
       attempts: { type: "number", required: true },
       nextAttemptAt: { type: "date" },

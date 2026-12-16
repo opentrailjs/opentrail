@@ -55,7 +55,7 @@ export async function GET() {
 
 ## Failures and catch-up
 
-Sinks run side by side, each with its own mark, so a slow or failing sink doesn't hold up the others. When a sink fails, its mark stays where it was. The same batch is sent again on a later run, after a wait that doubles from 1 second up to 5 minutes. Later events wait behind it. When a receiver is down for an hour, nothing is lost: once it is back, the sink sends everything from its mark until it has caught up. [Retention](/docs/retention#events-a-sink-hasnt-sent) waits for it too: `prune()` keeps old events a sink hasn't sent yet. The mark row also keeps the number of failed tries and the last error, for your own alerts.
+Sinks run side by side, each with its own mark, so a slow or failing sink doesn't hold up the others. When a sink fails, its mark stays where it was and keeps the ids of the batch. The same batch is sent again on a later run, just as it was, after a wait that doubles from 1 second up to 5 minutes. An event that committed late among its events goes in the batch after, so the receiver gets the same batch again, and an S3 object the same name. Later events wait behind it. When a receiver is down for an hour, nothing is lost: once it is back, the sink sends everything from its mark until it has caught up. [Retention](/docs/retention#events-a-sink-hasnt-sent) waits for it too: `prune()` keeps old events a sink hasn't sent yet. The mark row also keeps the number of failed tries and the last error, for your own alerts.
 
 ```ts
 webhookSink({ url, retry: { base: "2s", max: "10m" } });
@@ -140,7 +140,7 @@ When a process stops answering in the middle of a run, another one takes the sin
 opentrail({ database, plugins, delivery: { lease: "5m" } });
 ```
 
-Each sink's row in the mark table says which process has it, in two columns: `lease_token`, new on every write by that process, and `lease_until`. A process saves the sink's mark only while the token is still the one it wrote, so a process that lost the sink can't write over the mark of the one that took it. If you made the mark table before these columns existed, add them: with Kysely, run `opentrail migrate`; with Drizzle or Prisma, run `opentrail generate` again and make a migration from the new schema. Lease times come from each server's clock, which is one more reason to keep them in sync. The memory, Drizzle, Prisma and Kysely adapters can do this. A [custom adapter](/docs/adapters) needs `updateRow` for it; without it, delivery warns once and each process sends what it finds, so run delivery in one process only.
+Each sink's row in the mark table says which process has it, in two columns: `lease_token`, new on every write by that process, and `lease_until`. A process saves the sink's mark only while the token is still the one it wrote, so a process that lost the sink can't write over the mark of the one that took it. The batch that failed is kept in `failed_batch`. If you made the mark table before these columns existed, add them: with Kysely, run `opentrail migrate`; with Drizzle or Prisma, run `opentrail generate` again and make a migration from the new schema. Lease times come from each server's clock, which is one more reason to keep them in sync. The memory, Drizzle, Prisma and Kysely adapters can do this. A [custom adapter](/docs/adapters) needs `updateRow` for it; without it, delivery warns once and each process sends what it finds, so run delivery in one process only.
 
 ## Webhook sink
 

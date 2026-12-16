@@ -262,7 +262,7 @@ export const audit = opentrail({
 });
 ```
 
-Objects are named `opentrail/events/<yyyy>/<mm>/<dd>/<first id>_<last id>.ndjson`, by the day of the first event. A batch sent again goes to the same name.
+Objects are named `opentrail/events/<yyyy>/<mm>/<dd>/<first id>_<last id>.ndjson`, by the day of the first event. A batch sent again goes to the same name with the same events, also when an event that [committed late](/docs/delivery) falls among them: that one goes in the next object.
 
 Opentrail signs the requests itself with Web Crypto, so you don't need the AWS SDK, and it runs in Node, Bun, Deno and Cloudflare Workers. It works with other S3-compatible stores too:
 

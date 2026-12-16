@@ -166,6 +166,13 @@ export interface DeliveryMark {
   position: string | null;
   /** The events above `position` that were sent already, in id order. */
   recent: string[];
+  /**
+   * The ids of the batch whose send failed, in id order. The next try sends
+   * these events again, just as they were, so the receiver gets the same batch
+   * (on S3, the same object name), even when an event that committed late now
+   * sits among them: that one goes in the batch after. `null` once a send works.
+   */
+  failedBatch: string[] | null;
   attempts: number;
   nextAttemptAt: Date | null;
   lastError: string | null;
@@ -202,10 +209,21 @@ export function readMark(row: Record<string, unknown> | null, sinkId: string, lo
     }
   }
   const date = (v: unknown) => (v === null || v === undefined ? null : v instanceof Date ? v : new Date(v as string));
+  let failed: unknown = row.failedBatch;
+  if (typeof failed === "string") {
+    try {
+      failed = JSON.parse(failed);
+    } catch {
+      // A broken list only means the next try makes its batch afresh.
+      failed = null;
+    }
+  }
+  const failedBatch = Array.isArray(failed) ? failed.filter((r): r is string => typeof r === "string") : [];
   return {
     sinkId,
     position: typeof row.position === "string" && row.position.length > 0 ? row.position : null,
     recent: Array.isArray(recent) ? recent.filter((r): r is string => typeof r === "string") : [],
+    failedBatch: failedBatch.length > 0 ? failedBatch.sort() : null,
     attempts: Number(row.attempts ?? 0),
     nextAttemptAt: date(row.nextAttemptAt),
     lastError: typeof row.lastError === "string" ? row.lastError : null,
@@ -273,6 +291,7 @@ export function createDelivery(deps: Deps) {
       sinkId: plugin.id,
       position: null,
       recent: [],
+      failedBatch: null,
       attempts: 0,
       nextAttemptAt: null,
       lastError: null,
@@ -301,7 +320,14 @@ export function createDelivery(deps: Deps) {
       if (!last || rows.length < 500) break;
       from = last.id;
     }
-    const base = { sinkId, attempts: 0, nextAttemptAt: null, lastError: null, updatedAt: new Date() };
+    const base = {
+      sinkId,
+      failedBatch: null,
+      attempts: 0,
+      nextAttemptAt: null,
+      lastError: null,
+      updatedAt: new Date(),
+    };
     return ids.length <= MAX_RECENT ? { ...base, position, recent: ids } : { ...base, position: newest, recent: [] };
   }
 
@@ -356,6 +382,27 @@ export function createDelivery(deps: Deps) {
   }
 
   /**
+   * The batch that failed, read again: the events of `mark.failedBatch` not
+   * sent since, without any event that committed late among them.
+   */
+  async function failedAgain(mark: DeliveryMark, size: number): Promise<StoredEvent[]> {
+    const adapter = requireAdapter();
+    const wanted = new Set(mark.failedBatch);
+    const last = (mark.failedBatch as string[])[(mark.failedBatch as string[]).length - 1] as string;
+    const unsent = unsentTest(mark);
+    const limit = Math.max(size, 100);
+    const rows: StoredEvent[] = [];
+    let after = mark.position ?? undefined;
+    for (;;) {
+      const page = await adapter.readAfter(after === undefined ? { limit } : { after, limit });
+      for (const row of page) if (wanted.has(row.id) && unsent(row.id)) rows.push(row);
+      const tail = page[page.length - 1];
+      if (!tail || page.length < limit || tail.id >= last || rows.length === wanted.size) return rows;
+      after = tail.id;
+    }
+  }
+
+  /**
    * The mark once `sent` went out and the read got to `scanned`: the position
    * moves up to `scanned`, but never closer to the clock than `window`, and
    * `recent` keeps the sent ids above it.
@@ -373,6 +420,7 @@ export function createDelivery(deps: Deps) {
       ...mark,
       position,
       recent: [...recent].filter((id) => position === null || id > position).sort(),
+      failedBatch: null,
       attempts: 0,
       nextAttemptAt: null,
       lastError: null,
@@ -564,11 +612,19 @@ export function createDelivery(deps: Deps) {
       for (let i = 0; i < maxBatches; i++) {
         await keep();
         const now = Date.now();
-        const { rows: batch, scanned } = await nextBatch(plugin.id, mark, size, now);
+        // A batch that failed goes again just as it was. Its read moves the position nowhere,
+        // so an event that committed late among its ids is still sent, in the batch after.
+        const again = mark.failedBatch !== null && mark.failedBatch.length <= size ? await failedAgain(mark, size) : [];
+        const { rows: batch, scanned } =
+          again.length > 0 ? { rows: again, scanned: mark.position } : await nextBatch(plugin.id, mark, size, now);
         if (batch.length === 0) {
           // Nothing to send, but the position may still move up as events grow older than the window.
           const moved = markSent(mark, [], scanned, now);
-          if (moved.position !== mark.position || moved.recent.length !== mark.recent.length) {
+          if (
+            moved.position !== mark.position ||
+            moved.recent.length !== mark.recent.length ||
+            mark.failedBatch !== null
+          ) {
             mark = await advance(mark, [], scanned, now);
           }
           report.caughtUp = true;
@@ -576,12 +632,12 @@ export function createDelivery(deps: Deps) {
         }
         // A batch that isn't full waits for more events, until its oldest one is maxWait old.
         const oldest = (batch[0] as StoredEvent).id;
-        if (batch.length < size && maxWait > 0 && now - idTimestamp(oldest) < maxWait) {
+        if (again.length === 0 && batch.length < size && maxWait > 0 && now - idTimestamp(oldest) < maxWait) {
           report.held = batch.length;
           report.caughtUp = true;
           break;
         }
-        let failed = batch.length;
+        let failed = batch;
         let error = await send(batch, mark.attempts + 1);
         if (error === undefined) {
           report.sent += batch.length;
@@ -593,7 +649,8 @@ export function createDelivery(deps: Deps) {
           error = undefined;
           for (const [k, row] of batch.entries()) {
             // Every event below this one was sent already; past the last one, the read got to `scanned`.
-            const upTo = k === batch.length - 1 ? scanned : row.id;
+            // Not so in a batch sent again, which an event that committed late can sit among.
+            const upTo = again.length > 0 || k === batch.length - 1 ? scanned : row.id;
             const single = batch.length === 1 ? refused : await send([row], mark.attempts + 1);
             if (single === undefined) {
               report.sent++;
@@ -609,7 +666,7 @@ export function createDelivery(deps: Deps) {
               mark = await advance(mark, [row], upTo, now);
             } else {
               error = single;
-              failed = 1;
+              failed = [row];
               break;
             }
           }
@@ -621,6 +678,7 @@ export function createDelivery(deps: Deps) {
           const wait = Math.max(backoff, Math.min(retryAfterOf(error) ?? 0, MAX_RETRY_AFTER));
           mark = {
             ...mark,
+            failedBatch: failed.map((e) => e.id),
             attempts,
             nextAttemptAt: new Date(Date.now() + wait),
             lastError: errorText(error),
@@ -634,12 +692,13 @@ export function createDelivery(deps: Deps) {
             ? ' The receiver refused it for good; set onRejected: "skip" to pass over such events.'
             : "";
           deps.logger.warn(
-            `[opentrail] Sink "${plugin.id}" failed to send ${failed} events (try ${attempts}). Trying again in ${Math.round(wait / 1000)}s.${refusal}`,
+            `[opentrail] Sink "${plugin.id}" failed to send ${failed.length} events (try ${attempts}). Trying again in ${Math.round(wait / 1000)}s.${refusal}`,
             error,
           );
           return;
         }
-        if (batch.length < size) {
+        // A batch sent again may be short of events that are waiting: go on to them.
+        if (batch.length < size && again.length === 0) {
           report.caughtUp = true;
           break;
         }

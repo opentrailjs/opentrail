@@ -3,7 +3,7 @@ import { memoryAdapter } from "../../src/adapters/memory";
 import type { DeliveryReport } from "../../src/delivery";
 import { isRejected, rejected } from "../../src/delivery-errors";
 import { OpentrailError } from "../../src/errors";
-import { generateId, minIdAt } from "../../src/id";
+import { generateId, idTimestamp, minIdAt } from "../../src/id";
 import { opentrail } from "../../src/opentrail";
 import { definePlugin, type OpentrailSink } from "../../src/plugin";
 import { deliveryTable, opentrailSchema } from "../../src/schema";
@@ -87,6 +87,56 @@ describe("audit.deliver()", () => {
   it("says a wrong maxWait when opentrail() starts, not each time the sink sends", () => {
     const r = recorder("recorder", { maxWait: "soon" as never });
     expect(() => setup(r.plugin)).toThrow('Sink "recorder" maxWait must be milliseconds');
+  });
+
+  it("sends a failed batch again just as it was, from another process too, and an event that committed late after it", async () => {
+    const r = recorder();
+    const { audit, database, log } = setup(r.plugin);
+    await log(3);
+    r.state.fail = true;
+    expect((await audit.deliver()).sinks[0]?.error).toBeDefined();
+    const failed = database.events.map((e) => e.id).sort();
+    // An event made just before the batch's first one commits now, as at the end of a long transaction.
+    const late = idAt(idTimestamp(failed[0] as string) - 1);
+    await database.insert([{ ...(database.events[0] as StoredEvent), id: late, action: "invoice.paid" }]);
+    r.state.fail = false;
+    // The mark keeps the batch, so the process that tries next sends it, whichever it is.
+    const other = opentrail({ database, plugins: [r.plugin], logger: { warn: () => {} }, delivery: { window: "30s" } });
+    expect((await other.deliver({ force: true })).sinks[0]).toEqual({ id: "recorder", sent: 4, caughtUp: true });
+    expect(r.received.map((b) => b.map((e) => e.id))).toEqual([failed, [late]]);
+    expect((await audit.deliver()).sinks[0]).toEqual({ id: "recorder", sent: 0, caughtUp: true });
+  });
+
+  it("doesn't pass over an event that committed late while a refused batch goes again one at a time", async () => {
+    const receiver = { down: true, refuse: new Set<string>() };
+    const received: string[] = [];
+    const plugin = definePlugin({
+      id: "picky",
+      sink: {
+        batchSize: 3,
+        retry: { base: 0, max: 0 },
+        async send(events) {
+          if (receiver.down) throw new Error("receiver is down");
+          if (events.some((e) => receiver.refuse.has(e.id))) throw rejected("400 Bad Request");
+          received.push(...events.map((e) => e.id));
+        },
+      },
+    });
+    const { audit, database } = setupWindow("5ms", plugin);
+    for (let i = 0; i < 3; i++) await audit.log({ action: "invoice.updated" });
+    const ids = database.events.map((e) => e.id).sort();
+    expect((await audit.deliver()).sinks[0]?.error).toBeDefined();
+    const late = idAt(idTimestamp(ids[0] as string) - 1);
+    await database.insert([{ ...(database.events[0] as StoredEvent), id: late, action: "invoice.paid" }]);
+    // Long after the window: the receiver is back, but refuses the last event of the batch.
+    await sleep(20);
+    receiver.down = false;
+    receiver.refuse.add(ids[2] as string);
+    expect((await audit.deliver({ force: true })).sinks[0]).toMatchObject({ sent: 2 });
+    expect(received).toEqual([ids[0], ids[1]]);
+    receiver.refuse.clear();
+    expect((await audit.deliver({ force: true })).sinks[0]).toEqual({ id: "picky", sent: 2, caughtUp: true });
+    expect(received).toEqual([ids[0], ids[1], ids[2], late]);
   });
 
   it("sends whole events, as log() returned them", async () => {

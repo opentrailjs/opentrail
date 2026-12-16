@@ -14,6 +14,7 @@ export const OUTBOX_SCHEMA: OpentrailSchema = {
         sinkId: { type: "string", required: true },
         position: { type: "string" },
         recent: { type: "json", required: true },
+        failedBatch: { type: "json" },
         attempts: { type: "number", required: true },
         nextAttemptAt: { type: "date" },
         lastError: { type: "string" },

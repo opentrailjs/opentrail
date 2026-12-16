@@ -8,9 +8,11 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
 import { ocsf } from "../../src/formats";
+import { idTimestamp, minIdAt } from "../../src/id";
 import { opentrail } from "../../src/opentrail";
 import { archiveCheckpoints, s3Sink, s3Writer } from "../../src/s3";
 import { encodePath, hex, sha256, signRequest } from "../../src/s3/sigv4";
+import type { StoredEvent } from "../../src/types";
 
 const credentials = {
   accessKeyId: "AKIAIOSFODNN7EXAMPLE",
@@ -155,6 +157,30 @@ describe("s3Sink", () => {
     await audit.log({ action: "invoice.created" });
     expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 0, held: 1, caughtUp: true });
     expect(puts).toHaveLength(0);
+  });
+
+  it("sends a failed batch again under the same key, and an event that committed late in the next object", async () => {
+    const { endpoint, puts } = await fakeS3([503]);
+    const database = memoryAdapter();
+    const audit = opentrail({
+      database,
+      plugins: [
+        s3Sink({ bucket: "audit-archive", region: "auto", endpoint, credentials, maxWait: 0, retry: { base: 0 } }),
+      ],
+      logger: { warn: () => {} },
+    });
+    await audit.log({ action: "invoice.created" });
+    await audit.log({ action: "invoice.updated" });
+    expect((await audit.deliver()).sinks[0]?.error).toBeDefined();
+    // An event made just before the batch's first one commits now, as at the end of a long transaction.
+    const [first] = database.events.map((e) => e.id).sort();
+    const late = `${minIdAt(idTimestamp(first as string) - 1).slice(0, -1)}1`;
+    await database.insert([{ ...(database.events[0] as StoredEvent), id: late, action: "invoice.paid" }]);
+    expect((await audit.deliver({ force: true })).sinks[0]).toMatchObject({ sent: 3 });
+    expect(puts).toHaveLength(3);
+    expect(puts[1]?.url).toBe(puts[0]?.url);
+    expect(puts[1]?.body).toBe(puts[0]?.body);
+    expect(puts[2]?.url).toContain(`/${late}_${late}.ndjson`);
   });
 
   it("uses the bucket in the host name for Amazon S3, and checks its options", async () => {
