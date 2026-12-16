@@ -684,5 +684,36 @@ export const audit = opentrail({ database, personalData: { secret: "a-personal-d
     const t = io(cwd);
     expect(await run(["erase", "user_1", "--config", "plain.mjs", "-y"], t)).toBe(1);
     expect(t.stderr.join("")).toContain("needs personalData turned on");
+    const r = io(cwd);
+    expect(await run(["rewrap-keys", "--config", "plain.mjs"], r)).toBe(1);
+    expect(r.stderr.join("")).toContain("needs personalData turned on");
+  });
+});
+
+describe("opentrail rewrap-keys", () => {
+  const src = join(__dirname, "../../src");
+  const config = (secret: string) => `
+import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
+import { memoryAdapter } from ${JSON.stringify(join(src, "adapters/memory.ts"))};
+export const database = globalThis.__rewrapDatabase ??= memoryAdapter();
+export const audit = opentrail({ database, personalData: { secret: ${secret} } });
+`;
+
+  it("rewraps every key with the first secret and says how many", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    writeFileSync(join(cwd, "old.mjs"), config(JSON.stringify("a-personal-data-secret-of-32-chars!")));
+    writeFileSync(
+      join(cwd, "rotating.mjs"),
+      config(JSON.stringify(["a-brand-new-secret-of-at-least-32-chars", "a-personal-data-secret-of-32-chars!"])),
+    );
+    const { audit } = await import(join(cwd, "old.mjs"));
+    await audit.log({ action: "user.updated", actor: { type: "user", id: "user_1", name: "Ada" } });
+
+    const t = io(cwd);
+    expect(await run(["rewrap-keys", "--config", "rotating.mjs"], t)).toBe(0);
+    expect(t.stdout.join("")).toContain("Rewrapped 1 of 1 keys.");
+    const again = io(cwd);
+    expect(await run(["rewrap-keys", "--config", "rotating.mjs"], again)).toBe(0);
+    expect(again.stdout.join("")).toContain("Rewrapped 0 of 1 keys.");
   });
 });

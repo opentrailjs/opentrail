@@ -51,7 +51,8 @@ Run the command again after adding a plugin, then create a migration.
 | `opentrail export`     | Writes events to `./audit-export.csv`. Takes `--format csv` or `ndjson`, `--organization`, `--from`, `--to`, `-o, --output` and `--force` |
 | `opentrail health`     | Shows each sink's delivery lag, waiting events and failed tries, and exits with 1 when one is failing or behind. Takes `--behind-after` and `--json` |
 | `opentrail erase <id>` | Erases one person's details by deleting their key. Asks first. Takes `--reason`, `--ignore-holds` and `-y, --yes`. Needs `personalData` in the config |
+| `opentrail rewrap-keys` | Wraps every person's key with the first `personalData.secret`, so older secrets can be dropped. Needs `personalData` in the config |
 
-`migrate`, `checkpoint`, `verify`, `accept-late`, `prune`, `export`, `health` and `erase` need `--config`, the file that exports your `opentrail()` instance. Without a terminal to ask in, `migrate` and `erase` need `--yes`.
+`migrate`, `checkpoint`, `verify`, `accept-late`, `prune`, `export`, `health`, `erase` and `rewrap-keys` need `--config`, the file that exports your `opentrail()` instance. Without a terminal to ask in, `migrate` and `erase` need `--yes`.
 
-`migrate` is explained on [Kysely](/docs/kysely). `guard`, `checkpoint`, `verify` and `accept-late` are explained on [Tamper-proof log](/docs/tamper-proof), `prune` and `export` on [Retention and legal hold](/docs/retention), `health` on [Delivery](/docs/delivery#delivery-health), and `erase` on [Personal data and erasure](/docs/personal-data). With `retention` in the config, `guard` lets old events be deleted.
+`migrate` is explained on [Kysely](/docs/kysely). `guard`, `checkpoint`, `verify` and `accept-late` are explained on [Tamper-proof log](/docs/tamper-proof), `prune` and `export` on [Retention and legal hold](/docs/retention), `health` on [Delivery](/docs/delivery#delivery-health), and `erase` and `rewrap-keys` on [Personal data and erasure](/docs/personal-data). With `retention` in the config, `guard` lets old events be deleted.

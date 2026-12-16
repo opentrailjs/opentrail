@@ -17,7 +17,13 @@ export const audit = opentrail({
 });
 ```
 
-The secret must be at least 32 characters. It encrypts the people's keys, not the events. Pass a list to rotate it: the first one encrypts new keys, and all of them are tried when reading.
+The secret must be at least 32 characters. It encrypts the people's keys, not the events.
+
+To rotate it, put the new secret first in a list: the first one encrypts new keys, and all of them are tried when reading. Then wrap the stored keys with the new secret, and drop the old one from the list:
+
+<Run command="opentrail rewrap-keys --config lib/audit.ts" />
+
+`audit.rewrapKeys()` does the same from code. It returns how many keys it checked and how many it rewrapped, and running it again changes nothing.
 
 Personal data adds an `audit_subject_key` table. Create it with the CLI, then run your migration as usual:
 

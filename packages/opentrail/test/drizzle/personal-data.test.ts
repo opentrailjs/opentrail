@@ -41,11 +41,11 @@ for (const target of testDatabases) {
     }
     await tdb.createTables({ events, checkpoints, keys });
     for (const statement of guardSql.split("--> statement-breakpoint")) await tdb.exec(statement);
-    const make = () =>
+    const make = (secret: string | string[] = PERSONAL_SECRET) =>
       opentrail({
         database: drizzleAdapter(tdb?.db, { tableName: TABLE }),
         checkpoints: { secret: CHECKPOINT_SECRET, tableName: CHECKPOINTS, delay: 0 },
-        personalData: { secret: PERSONAL_SECRET, tableName: KEYS, cacheTtl: 0 },
+        personalData: { secret, tableName: KEYS, cacheTtl: 0 },
       });
     return { db: tdb.db, tdb, audit: make(), make };
   };
@@ -92,6 +92,18 @@ for (const target of testDatabases) {
       await audit.checkpoint();
       expect(await make().verify()).toMatchObject({ ok: true, events: 3 });
       expect((await make().erase("user_1")).alreadyErased).toBe(true);
+    });
+
+    it("rewraps every key with a new secret, so the old one can go", async () => {
+      const { audit, make } = await setup();
+      await logFor(audit, "user_1", "Ada Lovelace");
+      await logFor(audit, "user_2", "Alan Turing");
+      await make().erase("user_1");
+      const NEW = "a-brand-new-secret-of-at-least-32-chars";
+      expect(await make([NEW, PERSONAL_SECRET]).rewrapKeys()).toEqual({ checked: 1, rewrapped: 1 });
+      const alan = (await make(NEW).query()).events.find((e) => e.actor?.id === "user_2");
+      expect(alan?.actor?.name).toBe("Alan Turing");
+      await expect(make(PERSONAL_SECRET).query()).rejects.toThrow(/None of the personalData secrets/);
     });
 
     it("writes the key and the event in one transaction", async ({ skip }) => {

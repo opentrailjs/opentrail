@@ -288,6 +288,25 @@ for (const target of kyselyDatabases) {
       expect(await audit.verify()).toMatchObject({ ok: true, events: 3 });
     });
 
+    it("rewraps every person's key with a new secret, so the old one can go", async () => {
+      const personalData = { secret: "a-personal-data-secret-of-32-chars!", tableName: "k_subject_key", cacheTtl: 0 };
+      const audit = await fresh({ personalData }, "k_event");
+      for (const [id, name] of [
+        ["user_1", "Ada"],
+        ["user_2", "Alan"],
+      ] as const) {
+        await audit.log({ action: "user.updated", actor: { type: "user", id, name } });
+      }
+      await audit.erase("user_1");
+      const { db } = await connect();
+      const NEW = "a-brand-new-secret-of-at-least-32-chars";
+      const make = (secret: string | string[]) =>
+        opentrail({ database: kyselyAdapter(db, { tableName: "k_event" }), personalData: { ...personalData, secret } });
+      expect(await make([NEW, personalData.secret]).rewrapKeys()).toEqual({ checked: 1, rewrapped: 1 });
+      expect((await make(NEW).query()).events.find((e) => e.actor?.id === "user_2")?.actor?.name).toBe("Alan");
+      await expect(make(personalData.secret).query()).rejects.toThrow(/None of the personalData secrets/);
+    });
+
     it("prunes old events, keeps held ones, and verify still passes", async () => {
       const audit = await fresh(
         {

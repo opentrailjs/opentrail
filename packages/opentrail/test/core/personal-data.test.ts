@@ -158,6 +158,31 @@ describe("per-person encryption", () => {
     await expect(wrong.query()).rejects.toThrow(/None of the personalData secrets/);
   });
 
+  it("rewraps every key with the first secret, so the old one can go", async () => {
+    const { audit, make } = setup({ cacheTtl: 0 });
+    const NEW = "a-brand-new-secret-of-at-least-32-chars";
+    const logged = await audit.log(aliceEvent);
+    // More keys than one page holds.
+    for (let i = 0; i < 205; i++) {
+      await audit.log({ action: "user.renamed", actor: { type: "user", id: `user_${i}`, name: `User ${i}` } });
+    }
+    await audit.erase("user_0");
+    const rotating = make([NEW, SECRET]);
+    expect(await rotating.rewrapKeys()).toEqual({ checked: 205, rewrapped: 205 });
+    // Already done: nothing left to rewrap.
+    expect(await rotating.rewrapKeys()).toEqual({ checked: 205, rewrapped: 0 });
+    const rotated = make(NEW);
+    expect((await rotated.get(logged?.id as string))?.actor.name).toBe("Alice Doe");
+    expect((await rotated.query({ actor: { id: "user_204" } })).events[0]?.actor.name).toBe("User 204");
+    await expect(make(SECRET).query()).rejects.toThrow(/None of the personalData secrets/);
+  });
+
+  it("needs personalData for rewrapKeys", async () => {
+    await expect(opentrail({ database: memoryAdapter() }).rewrapKeys()).rejects.toThrow(
+      /needs the personalData option/,
+    );
+  });
+
   it("keeps a name that only looks like ciphertext", async () => {
     const { audit, database } = setup();
     await audit.log({ action: "user.renamed", actor: { type: "user", id: "u", name: "ote1.hello" } });

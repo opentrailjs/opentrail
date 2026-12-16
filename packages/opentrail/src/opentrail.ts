@@ -32,7 +32,7 @@ import type { ExportFormat } from "./export";
 import type { Authorize } from "./handler";
 import { hideFields } from "./hide";
 import { generateId, idTimestamp, isEventId } from "./id";
-import type { EraseOptions, EraseResult } from "./personal-data";
+import type { EraseOptions, EraseResult, RewrapResult } from "./personal-data";
 import { ERASE_ACTION, type PersonalDataOptions, resolvePersonalDataOptions } from "./personal-data-config";
 import type { Duration, Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
 import {
@@ -390,6 +390,13 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
   erase(subjectId: string, opts?: EraseOptions): Promise<EraseResult>;
   /** When a person was erased with `erase()`, or `null` when they weren't. */
   erasedAt(subjectId: string): Promise<Date | null>;
+  /**
+   * Wraps every person's key with the first `personalData.secret`, so the
+   * older secrets in the list can be dropped. Put the new secret first, run
+   * this, then remove the old ones. Running it again changes nothing. Needs
+   * the `personalData` option. Also run by `opentrail rewrap-keys`.
+   */
+  rewrapKeys(): Promise<RewrapResult>;
   /**
    * Decrypts events whose personal data is still encrypted: those a sink or
    * `retention.archive` got with `personalData.encryptCopies` on. Events from
@@ -1013,6 +1020,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     },
     export: (opts) => exportEvents(opts as ExportOptions<string>),
     erase: async (subjectId, opts) => (await requirePersonalData("erase()")).erase(subjectId, opts),
+    rewrapKeys: async () => (await requirePersonalData("rewrapKeys()")).rewrapKeys(),
     erasedAt: async (subjectId) => (await requirePersonalData("erasedAt()")).erasedAt(subjectId),
     decrypt: async (events) => (await requirePersonalData("decrypt()")).decrypt(events),
     options,

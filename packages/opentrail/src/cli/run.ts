@@ -43,6 +43,9 @@ Commands:
   erase <id>   Forget one person: delete their key, so the personal data in
                their events can't be read again. Asks first. Needs --config,
                and the personalData option in it.
+  rewrap-keys  Wrap every person's key with the first personalData secret, so
+               the older secrets can be dropped. Needs --config, and the
+               personalData option in it.
 
 Options:
   --adapter <name>     generate: drizzle, prisma or kysely. Default: the
@@ -56,8 +59,8 @@ Options:
   --model <name>       Prisma model name. Default: the adapter's in --config,
                        else from the table name (AuditEvent)
   --config <path>      The file that exports your opentrail() instance. Needed by
-                       migrate, checkpoint, verify, prune, export, health and
-                       erase. For generate and guard it adds the columns and
+                       migrate, checkpoint, verify, prune, export, health,
+                       erase and rewrap-keys. For generate and guard it adds the columns and
                        tables your plugins, checkpoints and retention need.
   -o, --output <path>  File to write, or "-" for the terminal. Default:
                        ./audit-schema.ts (Drizzle), ./audit-model.prisma (Prisma),
@@ -125,6 +128,8 @@ export async function run(argv: string[], io: Io): Promise<number> {
       return health(values, io);
     case "erase":
       return erase(positionals.slice(1), values, io);
+    case "rewrap-keys":
+      return rewrapKeys(values, io);
     default:
       io.err(`Unknown command "${command}".\n\n${HELP}`);
       return 1;
@@ -647,6 +652,21 @@ async function erase(ids: string[], values: Values, io: Io): Promise<number> {
       result.alreadyErased
         ? `${subjectId} was already erased on ${result.erasedAt.toISOString()}.\n`
         : `Erased ${subjectId}. Their events stay, so \`opentrail verify\` still passes.\n`,
+    );
+    return 0;
+  } catch (error) {
+    io.err(errorText(error));
+    return 1;
+  }
+}
+
+async function rewrapKeys(values: Values, io: Io): Promise<number> {
+  const audit = await requireInstance(values, io, "rewrap-keys", "personalData");
+  if (!audit) return 1;
+  try {
+    const { checked, rewrapped } = await audit.rewrapKeys();
+    io.out(
+      `Rewrapped ${rewrapped} of ${checked} keys. Every key opens with the first secret now, so the others can be removed from personalData.secret.\n`,
     );
     return 0;
   } catch (error) {

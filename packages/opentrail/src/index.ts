@@ -59,7 +59,7 @@ export {
   type WithHeadersOptions,
   type WriteOptions,
 } from "./opentrail";
-export type { EraseOptions, EraseResult, PersonalPart } from "./personal-data";
+export type { EraseOptions, EraseResult, PersonalPart, RewrapResult } from "./personal-data";
 export {
   DEFAULT_KEY_TABLE,
   defaultSubjects,

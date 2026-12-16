@@ -28,6 +28,8 @@ const WRAP_PREFIX = "v1.";
 const IV_BYTES = 12;
 /** Key ids are the first 16 bytes of a SHA-256, base64url. */
 const KEY_ID = /^[A-Za-z0-9_-]{22}$/;
+/** Key rows read at a time by `rewrapKeys()`. */
+const REWRAP_PAGE = 200;
 /** Keys kept in memory at most; the least recently used goes first. */
 const MAX_CACHED_KEYS = 10_000;
 /** A whole token: prefix, key id, then the IV and ciphertext (empty once erased at write). */
@@ -45,6 +47,13 @@ export interface EraseOptions {
    * because a hold means the data must be kept for a legal claim.
    */
   ignoreHolds?: boolean;
+}
+
+export interface RewrapResult {
+  /** Keys that weren't erased. */
+  checked: number;
+  /** Keys an older secret wrapped, now wrapped with the first one. */
+  rewrapped: number;
 }
 
 export interface EraseResult {
@@ -172,27 +181,73 @@ export function createPersonalData(deps: Deps) {
     return WRAP_PREFIX + toBase64Url(out);
   }
 
-  async function unwrap(keyId: string, stored: string): Promise<CryptoKey> {
+  /** A stored key's raw bytes, and the index of the secret that opened it. */
+  async function openStored(keyId: string, stored: string): Promise<{ raw: ArrayBuffer; secret: number }> {
     const bytes = stored.startsWith(WRAP_PREFIX) ? fromBase64Url(stored.slice(WRAP_PREFIX.length)) : undefined;
     if (!bytes || bytes.length <= IV_BYTES) {
       throw new OpentrailError("CONFIG", `The personal data key ${keyId} in ${config.tableName} is damaged.`);
     }
-    for (const wrapKey of await getWrapKeys()) {
+    const keys = await getWrapKeys();
+    for (const [secret, wrapKey] of keys.entries()) {
       try {
         const raw = await crypto.subtle.decrypt(
           { name: "AES-GCM", iv: bytes.subarray(0, IV_BYTES), additionalData: encoder.encode(keyId) },
           wrapKey,
           bytes.subarray(IV_BYTES),
         );
-        return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+        return { raw, secret };
       } catch {
         // Try the next secret.
       }
     }
     throw new OpentrailError(
       "CONFIG",
-      `None of the personalData secrets opens key ${keyId}. Check personalData.secret: keep every secret that made keys in the list.`,
+      `None of the personalData secrets opens key ${keyId}. Check personalData.secret: keep every secret that made keys in the list, or run rewrapKeys() before dropping one.`,
     );
+  }
+
+  async function unwrap(keyId: string, stored: string): Promise<CryptoKey> {
+    const { raw } = await openStored(keyId, stored);
+    return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+  }
+
+  /**
+   * Wraps every stored key with the first secret, so the others can be
+   * dropped. A key changes only while it still holds what was read, so an
+   * erasure at the same time stays.
+   */
+  async function rewrapKeys(): Promise<RewrapResult> {
+    await deps.ensureInit();
+    const adapter = requireAdapter();
+    if (!adapter.readRows || !adapter.updateRow) {
+      throw new OpentrailError(
+        "CONFIG",
+        `The "${adapter.id}" adapter can't rewrap personal data keys: it needs readRows and updateRow.`,
+      );
+    }
+    const result: RewrapResult = { checked: 0, rewrapped: 0 };
+    let after: string | undefined;
+    for (;;) {
+      const rows = await adapter.readRows(config.tableName, {
+        limit: REWRAP_PAGE,
+        ...(after !== undefined ? { after } : {}),
+      });
+      for (const row of rows) {
+        const keyId = String(row.id);
+        if ((row.erasedAt !== null && row.erasedAt !== undefined) || typeof row.key !== "string" || row.key === "") {
+          continue;
+        }
+        result.checked++;
+        const { raw, secret } = await openStored(keyId, row.key);
+        if (secret === 0) continue;
+        const key = await wrap(keyId, new Uint8Array(raw));
+        if (await adapter.updateRow(config.tableName, keyId, { key }, { where: { field: "key", equals: row.key } })) {
+          result.rewrapped++;
+        }
+      }
+      if (rows.length < REWRAP_PAGE) return result;
+      after = String(rows[rows.length - 1]?.id);
+    }
   }
 
   async function stateOf(keyId: string, row: Record<string, unknown>): Promise<KeyState> {
@@ -540,7 +595,7 @@ export function createPersonalData(deps: Deps) {
     return at instanceof Date ? at : new Date(at as string);
   }
 
-  return { encrypt, decrypt, erase, erasedAt };
+  return { encrypt, decrypt, erase, erasedAt, rewrapKeys };
 }
 
 export type PersonalData = ReturnType<typeof createPersonalData>;
