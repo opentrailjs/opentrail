@@ -1,4 +1,5 @@
 import "reflect-metadata";
+import { request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { CanActivate, ExecutionContext } from "@nestjs/common";
 import { Controller, Get, type INestApplication, Injectable, Module, Post, UseGuards } from "@nestjs/common";
@@ -111,6 +112,47 @@ describe("opentrailExpress", () => {
     expect(event).toMatchObject({ ...expected, metadata: { body: { total: 5 } } });
     expect(event.context.ip).toMatch(/127\.0\.0\.1/);
     expect(audit.context()).toBeUndefined();
+  });
+
+  it("keeps the context when the body parser runs after it, with a body that arrives in parts", async () => {
+    const { audit, options } = make();
+    const app = express();
+    app.use((req, _res, next) => {
+      req.user = { id: "u1", org: "org_1" };
+      next();
+    });
+    app.use(opentrailExpress(audit, options));
+    app.use(express.json());
+    app.post("/invoices", async (req, res) => {
+      res.json(await audit.log({ action: "invoice.created", metadata: { body: req.body } }));
+    });
+    const server = app.listen(0);
+    servers.push(server);
+    await new Promise((r) => server.once("listening", r));
+    const { port } = server.address() as AddressInfo;
+    // The second part comes after the middleware has returned, so the parser reads it from the socket.
+    const event = await new Promise<unknown>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          port,
+          method: "POST",
+          path: "/invoices",
+          headers: { ...headers, "content-type": "application/json", "transfer-encoding": "chunked" },
+        },
+        (res) => {
+          let text = "";
+          res.on("data", (chunk) => {
+            text += chunk;
+          });
+          res.on("end", () => resolve(JSON.parse(text)));
+        },
+      );
+      req.on("error", reject);
+      req.flushHeaders();
+      req.write('{"total":');
+      setTimeout(() => req.end("5}"), 100);
+    });
+    expect(event).toMatchObject({ ...expected, metadata: { body: { total: 5 } } });
   });
 
   it("passes an error from getActor to Express", async () => {

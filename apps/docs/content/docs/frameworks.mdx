@@ -80,7 +80,7 @@ app.get("/api/audit/*", (c) => audit.handler(c.req.raw));
 
 ## Express
 
-Add the middleware after your session or auth middleware, so `getActor` can read the user:
+Add the middleware after your session or auth middleware, so `getActor` can read the user. It can go before or after `express.json()`: the context lasts through the rest of the request either way.
 
 ```ts
 import { opentrailExpress } from "opentrail/express";
