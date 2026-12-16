@@ -46,6 +46,7 @@ for (const target of testDatabases) {
           accounts: true,
         },
       });
+      warn.mockClear();
     });
 
     const newInvoice = (over: Record<string, unknown> = {}) => ({
@@ -473,7 +474,10 @@ for (const target of testDatabases) {
       const downDb = withAudit(raw, down, { tables: { invoices: true } });
       await downDb.insert(schema.invoices).values(newInvoice());
       expect(await raw.select().from(schema.invoices)).toHaveLength(1);
-      expect(warn).toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith(
+        "[opentrail] Failed to write audit event.",
+        expect.objectContaining({ message: "database down" }),
+      );
     });
 
     it("supports .then, .catch and .finally on captured queries", async () => {
@@ -542,6 +546,42 @@ for (const target of testDatabases) {
         expect(() => db.insert(schema.notes).values({ body: "fine" }).run()).not.toThrow();
       });
     }
+
+    it("reads, changes and reads again with no other write in between on a synchronous driver", async ({ skip }) => {
+      if (!tdb.syncTransactions) skip();
+      const byId = eq(schema.invoices.id, "inv_s");
+      await raw.insert(schema.invoices).values({ id: "inv_s", ...newInvoice() });
+      // Another request on the same connection writes as soon as Opentrail reads the invoice.
+      const client = raw.$client;
+      const prepare = client.prepare;
+      let armed = true;
+      client.prepare = function (this: Any, source: string) {
+        const statement = prepare.call(this, source);
+        if (armed && /^select .* from "invoices"/i.test(source)) {
+          armed = false;
+          queueMicrotask(() => raw.update(schema.invoices).set({ customer: "Sara" }).where(byId).run());
+        }
+        return statement;
+      };
+      try {
+        await db.update(schema.invoices).set({ amount: 1 }).where(byId);
+      } finally {
+        client.prepare = prepare;
+      }
+      // The event shows this statement's change only; the other write came after it committed.
+      expect((await all()).map((e) => e.changes)).toEqual([{ amount: { before: 100, after: 1 } }]);
+      expect((await raw.select().from(schema.invoices).where(byId))[0]).toMatchObject({ customer: "Sara", amount: 1 });
+    });
+
+    it("warns once that a synchronous driver writes the event right after it commits", ({ skip }) => {
+      if (!tdb.syncTransactions) skip();
+      const warned = () => warn.mock.calls.filter(([m]) => String(m).includes("right after it commits")).length;
+      withAudit(raw, audit, { tables: { invoices: true } });
+      expect(warned()).toBe(1);
+      // With transaction: false the app asked for that.
+      withAudit(raw, audit, { tables: { invoices: true }, transaction: false });
+      expect(warned()).toBe(1);
+    });
 
     if (target.name.includes("libsql")) {
       it("refuses db.batch with captured writes", async () => {

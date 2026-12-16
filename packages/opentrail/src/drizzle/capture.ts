@@ -59,8 +59,11 @@ export interface WithAuditOptions {
    * them (`FOR UPDATE` on Postgres and MySQL), so the event shows that
    * statement and nothing else, and the event commits or rolls back with it.
    * Default true. `false` turns it off: the rows aren't locked, and the event
-   * is written after the change. Drivers without interactive transactions
-   * (better-sqlite3, bun:sqlite, neon-http, D1) always record without one.
+   * is written after the change. Synchronous SQLite drivers (better-sqlite3,
+   * bun:sqlite, Durable Objects, Expo SQLite, sql.js) can't wait for the event
+   * in a transaction: there the reads and the change share one, so nothing
+   * comes between them, and the event is written right after it commits.
+   * Drivers without interactive transactions (neon-http, D1) record without one.
    */
   transaction?: boolean;
 }
@@ -455,25 +458,48 @@ function pkFilter(info: TableInfo, keys: unknown[][]): SQL | undefined {
   return keyFilter(info.pk, keys);
 }
 
-async function selectRows(
+/**
+ * One thing a capture asks of the database: a read, which gives its rows; the
+ * statement itself, which gives its result; or events to write. Captures are
+ * generators of steps, so the same code runs awaited, or on a synchronous
+ * driver in one synchronous transaction, with the events written after it.
+ */
+type Step = { read: AnyDrizzle } | { run: true } | { info: TableInfo; events: LogInput<AnyDrizzle, string>[] };
+
+type Capture<T> = Generator<Step, T, unknown>;
+
+const RUN: Step = { run: true };
+
+/** Events to write, in the capture's transaction or, on a synchronous driver, right after it. */
+function* emit(info: TableInfo, events: LogInput<AnyDrizzle, string>[]): Capture<void> {
+  if (events.length > 0) yield { info, events };
+}
+
+function* selectRows(
   shared: Shared,
   scope: Scope,
   table: Table,
   where: SQL | undefined,
   opts: { limit?: number; orderBy?: unknown[]; lock?: boolean } = {},
-): Promise<Row[]> {
+): Capture<Row[]> {
   let q = scope.raw.select().from(table);
   if (where) q = q.where(where);
   if (opts.orderBy && opts.orderBy.length > 0) q = q.orderBy(...opts.orderBy);
   if (opts.limit !== undefined) q = q.limit(opts.limit);
   if (opts.lock && scope.inTx && shared.provider !== "sqlite") q = q.for("update");
-  return (await q) as Row[];
+  return (yield { read: q }) as Row[];
 }
 
-async function rowsByPk(shared: Shared, scope: Scope, info: TableInfo, keys: unknown[][], lock = false) {
+function* rowsByPk(
+  shared: Shared,
+  scope: Scope,
+  info: TableInfo,
+  keys: unknown[][],
+  lock = false,
+): Capture<Map<string, Row>> {
   const map = new Map<string, Row>();
   if (keys.length === 0) return map;
-  const rows = await selectRows(shared, scope, info.table, pkFilter(info, keys), { lock });
+  const rows = yield* selectRows(shared, scope, info.table, pkFilter(info, keys), { lock });
   for (const row of rows) map.set(pkString(pkValues(info, row)), row);
   return map;
 }
@@ -485,13 +511,14 @@ async function rowsByPk(shared: Shared, scope: Scope, info: TableInfo, keys: unk
  * spaces of a CHAR. A key with no row of the same text is looked up alone, so
  * the database pairs it with its row by its own rules.
  */
-async function rowsForKeys(shared: Shared, scope: Scope, info: TableInfo, keys: unknown[][]) {
-  const stored = await rowsByPk(shared, scope, info, keys);
+function* rowsForKeys(shared: Shared, scope: Scope, info: TableInfo, keys: unknown[][]): Capture<Map<string, Row>> {
+  const stored = yield* rowsByPk(shared, scope, info, keys);
   const map = new Map<string, Row>();
   for (const key of keys) {
     const id = pkString(key);
     if (map.has(id)) continue;
-    const row = stored.get(id) ?? (await selectRows(shared, scope, info.table, pkFilter(info, [key]), { limit: 1 }))[0];
+    const row =
+      stored.get(id) ?? (yield* selectRows(shared, scope, info.table, pkFilter(info, [key]), { limit: 1 }))[0];
     if (row) map.set(id, row);
   }
   return map;
@@ -629,13 +656,13 @@ function distinctKeys(rows: Row[], columns: { key: string }[]): unknown[][] {
  * foreign keys that point at them in turn, through tables that aren't
  * captured too.
  */
-async function readCascade(
+function* readCascade(
   shared: Shared,
   scope: Scope,
   kind: "update" | "delete",
   rows: Row[],
   refs: Reference[],
-): Promise<Cascade> {
+): Capture<Cascade> {
   const cascade: Cascade = { rows: new Map(), summed: new Map() };
   const followedRows = new Map<string, Set<string>>();
   // The statement's columns picked the refs already.
@@ -656,10 +683,12 @@ async function readCascade(
         const keys = distinctKeys(parents, ref.referenced);
         if (keys.length === 0) continue;
         const where = keyFilter(ref.columns, keys);
-        const found = await selectRows(shared, scope, ref.table, where, { limit: shared.maxRows + 1, lock: true });
+        const found = yield* selectRows(shared, scope, ref.table, where, { limit: shared.maxRows + 1, lock: true });
         if (found.length > shared.maxRows) {
           if (child) {
-            const [counted] = await scope.raw.select({ n: count() }).from(ref.table).where(where);
+            const [counted] = (yield { read: scope.raw.select({ n: count() }).from(ref.table).where(where) }) as {
+              n: unknown;
+            }[];
             sum(
               cascade,
               child,
@@ -702,14 +731,14 @@ async function readCascade(
 }
 
 /** Records the rows the foreign keys deleted or changed, read again after the statement. */
-async function writeCascade(shared: Shared, scope: Scope, from: string, cascade: Cascade): Promise<void> {
+function* writeCascade(shared: Shared, scope: Scope, from: string, cascade: Cascade): Capture<void> {
   const tag = (event: LogInput<AnyDrizzle, string>) => {
     event.metadata = { ...(event.metadata ?? {}), cascadeFrom: from };
     return event;
   };
   for (const { info, rows } of cascade.rows.values()) {
     const before = [...rows.values()];
-    const after = await rowsByPk(
+    const after = yield* rowsByPk(
       shared,
       scope,
       info,
@@ -733,66 +762,63 @@ async function writeCascade(shared: Shared, scope: Scope, from: string, cascade:
         tag(summaryEvent(info, "updated", lost, undefined, "rows changed through a foreign key couldn't be read back")),
       );
     }
-    await writeEvents(shared, scope, info, events);
+    yield* emit(info, events);
   }
   for (const s of cascade.summed.values()) {
-    await writeEvents(shared, scope, s.info, [tag(summaryEvent(s.info, s.verb, s.rows, undefined, s.reason))]);
+    yield* emit(s.info, [tag(summaryEvent(s.info, s.verb, s.rows, undefined, s.reason))]);
   }
 }
 
 // ---------- update and delete ----------
 
-async function captureChange(
+function* captureChange(
   shared: Shared,
   scope: Scope,
   info: TableInfo,
   kind: "update" | "delete",
   builder: AnyDrizzle,
-  run: () => Promise<unknown>,
-): Promise<unknown> {
+): Capture<unknown> {
   const cfg = builder.config;
   const verb: Verb = kind === "update" ? "updated" : "deleted";
   const where: SQL | undefined = cfg.where;
   warnWithoutSchema(shared, info);
   const refs = followed(shared, info.name, kind, cfg.set);
   // A statement too big or too complex to follow row by row: one summary, and one for each table its foreign keys reach.
-  const sumUp = async (reason: string) => {
-    const result = await run();
+  const sumUp = function* (reason: string): Capture<unknown> {
+    const result = yield RUN;
     if (info.captured) {
-      await writeEvents(shared, scope, info, [
-        summaryEvent(info, verb, affectedRows(result), filterText(builder, where), reason),
-      ]);
+      yield* emit(info, [summaryEvent(info, verb, affectedRows(result), filterText(builder, where), reason)]);
     }
-    if (refs.length > 0) await writeCascade(shared, scope, info.name, sumAll(shared, kind, refs));
+    if (refs.length > 0) yield* writeCascade(shared, scope, info.name, sumAll(shared, kind, refs));
     return result;
   };
   if ((cfg.withList?.length ?? 0) > 0 || cfg.from || (cfg.joins?.length ?? 0) > 0) {
-    return sumUp("uses a join or a WITH clause");
+    return yield* sumUp("uses a join or a WITH clause");
   }
   const limit = Math.min(typeof cfg.limit === "number" ? cfg.limit : Number.POSITIVE_INFINITY, shared.maxRows + 1);
-  const before = await selectRows(shared, scope, info.table, where, { limit, orderBy: cfg.orderBy, lock: true });
-  if (before.length > shared.maxRows) return sumUp(`more than ${shared.maxRows} rows`);
+  const before = yield* selectRows(shared, scope, info.table, where, { limit, orderBy: cfg.orderBy, lock: true });
+  if (before.length > shared.maxRows) return yield* sumUp(`more than ${shared.maxRows} rows`);
   const cascade =
-    before.length > 0 && refs.length > 0 ? await readCascade(shared, scope, kind, before, refs) : undefined;
-  const result = await run();
+    before.length > 0 && refs.length > 0 ? yield* readCascade(shared, scope, kind, before, refs) : undefined;
+  const result = yield RUN;
   const unread = unreadRows(affectedRows(result), before.length);
   /** One summary for the rows it changed but didn't read, and one for each table their foreign keys reach. */
-  const sumUnread = async () => {
+  const sumUnread = function* (): Capture<void> {
     if (unread === 0) return;
     if (info.captured) {
-      await writeEvents(shared, scope, info, [summaryEvent(info, verb, unread, filterText(builder, where), UNREAD)]);
+      yield* emit(info, [summaryEvent(info, verb, unread, filterText(builder, where), UNREAD)]);
     }
-    if (refs.length > 0) await writeCascade(shared, scope, info.name, sumAll(shared, kind, refs));
+    if (refs.length > 0) yield* writeCascade(shared, scope, info.name, sumAll(shared, kind, refs));
   };
   if (before.length === 0 || !info.captured) {
-    if (cascade) await writeCascade(shared, scope, info.name, cascade);
-    await sumUnread();
+    if (cascade) yield* writeCascade(shared, scope, info.name, cascade);
+    yield* sumUnread();
     return result;
   }
 
   const events: LogInput<AnyDrizzle, string>[] = [];
   if (kind === "delete") {
-    const still = await rowsByPk(
+    const still = yield* rowsByPk(
       shared,
       scope,
       info,
@@ -803,7 +829,7 @@ async function captureChange(
       events.push(rowEvent(info, "deleted", row, diff(info, row, null)));
     }
   } else {
-    const after = await rowsByPk(
+    const after = yield* rowsByPk(
       shared,
       scope,
       info,
@@ -825,9 +851,9 @@ async function captureChange(
       );
     }
   }
-  await writeEvents(shared, scope, info, events);
-  if (cascade) await writeCascade(shared, scope, info.name, cascade);
-  await sumUnread();
+  yield* emit(info, events);
+  if (cascade) yield* writeCascade(shared, scope, info.name, cascade);
+  yield* sumUnread();
   return result;
 }
 
@@ -957,19 +983,13 @@ function keysFromAutoId(shared: Shared, count: number, result: AnyDrizzle): unkn
   return undefined;
 }
 
-async function captureInsert(
-  shared: Shared,
-  scope: Scope,
-  info: TableInfo,
-  builder: AnyDrizzle,
-  execute: () => Promise<unknown>,
-): Promise<unknown> {
+function* captureInsert(shared: Shared, scope: Scope, info: TableInfo, builder: AnyDrizzle): Capture<unknown> {
   const cfg = builder.config;
   // Takes out the ids fillDefaultKeys put in, once the insert has run.
   let restore = () => {};
-  const run = async () => {
+  const run = function* (): Capture<unknown> {
     try {
-      return await execute();
+      return yield RUN;
     } finally {
       restore();
     }
@@ -977,24 +997,23 @@ async function captureInsert(
   if (cfg[UPSERT_SET]) warnWithoutSchema(shared, info);
   const refs = upsertRefs(shared, info, cfg);
   // A table that isn't captured is followed only for what an upsert's update changes through foreign keys.
-  if (!info.captured && refs.length === 0) return execute();
+  if (!info.captured && refs.length === 0) return yield RUN;
   /** The rows the upsert may have changed through foreign keys, summed up, when it changed rows Opentrail didn't read. */
-  const sumCascade = async () => {
-    if (refs.length > 0) await writeCascade(shared, scope, info.name, sumAll(shared, "update", refs));
+  const sumCascade = function* (): Capture<void> {
+    if (refs.length > 0) yield* writeCascade(shared, scope, info.name, sumAll(shared, "update", refs));
   };
   const values: Record<string, unknown>[] | undefined = Array.isArray(cfg.values) ? cfg.values : undefined;
-  const summary = async (reason: string, count?: number) => {
-    const result = await run();
+  const summary = function* (reason: string, count?: number): Capture<unknown> {
+    const result = yield* run();
     if (info.captured) {
-      await writeEvents(shared, scope, info, [
-        summaryEvent(info, "created", count ?? affectedRows(result), undefined, reason),
-      ]);
+      yield* emit(info, [summaryEvent(info, "created", count ?? affectedRows(result), undefined, reason)]);
     }
-    await sumCascade();
+    yield* sumCascade();
     return result;
   };
-  if (!values || cfg.select || (cfg.withList?.length ?? 0) > 0) return summary("insert from a select or a WITH clause");
-  if (values.length > shared.maxRows) return summary(`more than ${shared.maxRows} rows`, values.length);
+  if (!values || cfg.select || (cfg.withList?.length ?? 0) > 0)
+    return yield* summary("insert from a select or a WITH clause");
+  if (values.length > shared.maxRows) return yield* summary(`more than ${shared.maxRows} rows`, values.length);
 
   restore = fillDefaultKeys(info, values);
   const given = values.map((row) => info.pk.map((p) => paramValue(row[p.key])));
@@ -1010,7 +1029,7 @@ async function captureInsert(
 
   if (upsert) {
     const returned = info.pk.length > 0 && returningPaths(info, cfg) !== undefined;
-    if (!keys && !returned) return summary("upsert without the primary key in its values");
+    if (!keys && !returned) return yield* summary("upsert without the primary key in its values");
     // A conflict on another unique column updates a row with another key, so find those rows too.
     const matches: SQL[] = keys ? [pkFilter(info, keys) as SQL] : [];
     for (const row of values) {
@@ -1020,17 +1039,17 @@ async function captureInsert(
       }
     }
     const beforeRows =
-      matches.length > 0 ? await selectRows(shared, scope, info.table, or(...matches), { lock: true }) : [];
+      matches.length > 0 ? yield* selectRows(shared, scope, info.table, or(...matches), { lock: true }) : [];
     const before = new Map(beforeRows.map((r) => [pkString(pkValues(info, r)), r]));
     const cascade =
       beforeRows.length > 0 && refs.length > 0
-        ? await readCascade(shared, scope, "update", beforeRows, refs)
+        ? yield* readCascade(shared, scope, "update", beforeRows, refs)
         : undefined;
-    const result = await run();
+    const result = yield* run();
     // RETURNING names the rows the upsert wrote; without it, look at the new keys and the rows found before.
     const returnedKeys = keysFromReturning(info, cfg, result);
     const touched = returnedKeys ?? [...(keys ?? []), ...beforeRows.map((r) => pkValues(info, r))];
-    const after = await rowsForKeys(shared, scope, info, touched);
+    const after = yield* rowsForKeys(shared, scope, info, touched);
     const fresh = new Set((keys ?? []).map(pkString));
     const events: LogInput<AnyDrizzle, string>[] = [];
     const seen = new Set<string>();
@@ -1058,15 +1077,15 @@ async function captureInsert(
     if (!returnedKeys) unknown = Math.max(0, values.length - created - beforeRows.length);
     const unseen = unknown > 0 && (affectedRows(result) ?? 1) > 0;
     if (unseen) events.push(summaryEvent(info, "updated", unknown, undefined, "upserted rows not identified"));
-    if (info.captured) await writeEvents(shared, scope, info, events);
-    if (cascade) await writeCascade(shared, scope, info.name, cascade);
+    if (info.captured) yield* emit(info, events);
+    if (cascade) yield* writeCascade(shared, scope, info.name, cascade);
     // Rows it updated that Opentrail couldn't name may have changed others through foreign keys too.
-    if (unseen) await sumCascade();
+    if (unseen) yield* sumCascade();
     return result;
   }
 
-  if (!info.captured) return run();
-  const result = await run();
+  if (!info.captured) return yield* run();
+  const result = yield* run();
   const noneGiven = given.every((k) => k.every((v) => !v.known));
   const found =
     keys ??
@@ -1077,12 +1096,12 @@ async function captureInsert(
       `[opentrail] Couldn't tell which rows were inserted into "${info.name}", so only a summary event was recorded. ` +
         "Add .returning() or set the primary key in the values to record each row.",
     );
-    await writeEvents(shared, scope, info, [
+    yield* emit(info, [
       summaryEvent(info, "created", affectedRows(result) ?? values.length, undefined, "inserted rows not identified"),
     ]);
     return result;
   }
-  const after = await rowsForKeys(shared, scope, info, found);
+  const after = yield* rowsForKeys(shared, scope, info, found);
   const events: LogInput<AnyDrizzle, string>[] = [];
   let missing = 0;
   for (const key of found) {
@@ -1097,7 +1116,7 @@ async function captureInsert(
     );
     events.push(summaryEvent(info, "created", missing, undefined, "inserted rows not read back"));
   }
-  await writeEvents(shared, scope, info, events);
+  yield* emit(info, events);
   return result;
 }
 
@@ -1166,13 +1185,90 @@ function onSession(builder: AnyDrizzle, tx: AnyDrizzle): AnyDrizzle {
  * functions bound to the original builder, so they would run outside the
  * transaction; this prepares the moved one instead, which is all they do.
  */
-function runMoved(shared: Shared, moved: AnyDrizzle, method: string): Promise<unknown> {
+function runMoved(shared: Shared, moved: AnyDrizzle, method: string): unknown {
   const prepared = typeof moved._prepare === "function" ? moved._prepare() : moved.prepare();
   if (shared.provider === "sqlite") {
     const run = method === "then" || method === "execute" ? (moved.config.returning ? "all" : "run") : method;
-    return Promise.resolve(prepared[run]());
+    return prepared[run]();
   }
-  return Promise.resolve(prepared.execute(undefined, moved.authToken));
+  return prepared.execute(undefined, moved.authToken);
+}
+
+/** Runs a capture awaited: each read and the statement in turn, and the events in its scope's transaction, if any. */
+async function runAwaited<T>(
+  shared: Shared,
+  scope: Scope,
+  steps: Capture<T>,
+  statement: () => Promise<unknown>,
+): Promise<T> {
+  let next = steps.next();
+  while (!next.done) {
+    const step = next.value;
+    let value: unknown;
+    try {
+      if ("read" in step) value = await step.read;
+      else if ("run" in step) value = await statement();
+      else await writeEvents(shared, scope, step.info, step.events);
+    } catch (error) {
+      next = steps.throw(error);
+      continue;
+    }
+    next = steps.next(value);
+  }
+  return next.value;
+}
+
+/**
+ * Whether a statement's reads and the statement run in one synchronous
+ * transaction: on a synchronous SQLite driver (better-sqlite3, bun:sqlite,
+ * Durable Objects, Expo SQLite, sql.js) outside the app's transaction,
+ * unless `transaction: false`.
+ */
+function locksSynchronously(shared: Shared, scope: Scope): boolean {
+  return (
+    scope.raw.resultKind === "sync" &&
+    !scope.inTx &&
+    shared.options.transaction !== false &&
+    typeof scope.raw.transaction === "function"
+  );
+}
+
+/**
+ * Runs a capture on a synchronous SQLite driver, whose transactions can't wait
+ * for anything: the reads, the statement and the reads after it in one
+ * immediate transaction, so no other write comes between them, then the
+ * events, right after it commits.
+ */
+async function runInSyncTransaction<T>(
+  shared: Shared,
+  scope: Scope,
+  steps: (tx: Scope) => Capture<T>,
+  statement: (tx: AnyDrizzle) => unknown,
+): Promise<T> {
+  const writes: { info: TableInfo; events: LogInput<AnyDrizzle, string>[] }[] = [];
+  const value = scope.raw.transaction(
+    (tx: AnyDrizzle) => {
+      const capture = steps({ raw: tx, inTx: true });
+      let next = capture.next();
+      while (!next.done) {
+        const step = next.value;
+        let result: unknown;
+        try {
+          if ("read" in step) result = step.read.all();
+          else if ("run" in step) result = statement(tx);
+          else writes.push(step);
+        } catch (error) {
+          next = capture.throw(error);
+          continue;
+        }
+        next = capture.next(result);
+      }
+      return next.value;
+    },
+    { behavior: "immediate" },
+  ) as T;
+  for (const { info, events } of writes) await writeEvents(shared, scope, info, events);
+  return value;
 }
 
 /**
@@ -1229,8 +1325,6 @@ function wrapBuilder(
   kind: "insert" | "update" | "delete",
   builder: object,
 ): object {
-  const record = (s: Scope, target: AnyDrizzle, go: () => Promise<unknown>) =>
-    kind === "insert" ? captureInsert(shared, s, info, target, go) : captureChange(shared, s, info, kind, target, go);
   /**
    * Whether Opentrail records this statement. An insert into a table it
    * doesn't capture is recorded only as an upsert whose update sets off
@@ -1238,24 +1332,36 @@ function wrapBuilder(
    */
   const records = (target: AnyDrizzle) =>
     info.captured || kind !== "insert" || upsertRefs(shared, info, target.config).length > 0;
+  const steps = (s: Scope, target: AnyDrizzle) =>
+    kind === "insert" ? captureInsert(shared, s, info, target) : captureChange(shared, s, info, kind, target);
   /**
    * Records the statement `target` that `run` executes. In a transaction of
    * its own, the builder runs on that transaction instead, by `method`:
    * awaited (`then`), or `execute`, `all`... with no arguments, its
    * placeholders filled.
    */
-  const capture = (target: AnyDrizzle, run: () => unknown, method = "then") => {
+  const capture = (target: AnyDrizzle, run: () => unknown, method = "then"): Promise<unknown> => {
     const go = () => Promise.resolve(run());
     if (!records(target)) return go();
-    if (!ownsTransaction(shared, scope, kind, target)) return record(scope, target, go);
+    if (locksSynchronously(shared, scope)) {
+      return runInSyncTransaction(
+        shared,
+        scope,
+        (tx) => steps(tx, target),
+        (tx) => runMoved(shared, onSession(target, tx), method),
+      );
+    }
+    const awaited = (s: Scope, t: AnyDrizzle, statement: () => Promise<unknown>) =>
+      runAwaited(shared, s, steps(s, t), statement);
+    if (!ownsTransaction(shared, scope, kind, target)) return awaited(scope, target, go);
     return inOwnTransaction(
       shared,
       scope,
       (tx) => {
         const moved = onSession(target, tx);
-        return record({ raw: tx, inTx: true }, moved, () => runMoved(shared, moved, method));
+        return awaited({ raw: tx, inTx: true }, moved, () => Promise.resolve(runMoved(shared, moved, method)));
       },
-      () => record(scope, target, go),
+      () => awaited(scope, target, go),
     );
   };
   const proxy: object = new Proxy(builder, {
@@ -1436,5 +1542,13 @@ export function withAudit<TDb extends object>(db: TDb, audit: Opentrail<AnyDrizz
     warnedNoSchema: false,
     warnedNoTransaction: false,
   };
+  if ((db as AnyDrizzle).resultKind === "sync" && options.transaction !== false) {
+    (audit.options.logger ?? console).warn(
+      "[opentrail] This SQLite driver runs statements synchronously, so its transactions can't wait for an event " +
+        "write. withAudit reads the rows, makes each change and reads them again in one transaction, so no other " +
+        "write comes between them, and writes the event right after it commits. If that write fails, the change stays and " +
+        "onError decides what happens. libSQL writes the change and its event in one transaction.",
+    );
+  }
   return wrapSource(shared, db, false);
 }
