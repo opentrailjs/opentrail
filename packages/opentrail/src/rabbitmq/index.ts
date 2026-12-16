@@ -3,6 +3,7 @@ import { OpentrailError } from "../errors";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import { CONTEXT_HEADER } from "../propagation";
 import { mergeContextHeader, type QueueAudit, warn } from "../queue";
+import { within } from "../timeout";
 import type { AuditEvent } from "../types";
 
 // These types describe only what Opentrail reads, so it works with amqplib
@@ -282,21 +283,11 @@ export function rabbitSink(options: RabbitSinkOptions): OpentrailPlugin {
 
   /** Waits for the broker's confirms, for at most `timeout`. */
   async function confirmed(channel: RabbitConfirmChannelLike): Promise<void> {
-    const confirms = Promise.resolve(channel.waitForConfirms());
-    // After a timeout nobody awaits it, so its later failure must not go unhandled.
-    confirms.catch(() => {});
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new Error(`RabbitMQ didn't confirm the batch within ${timeout}ms. It will be sent again.`)),
-        timeout,
-      );
-    });
-    try {
-      await Promise.race([confirms, late]);
-    } finally {
-      clearTimeout(timer);
-    }
+    await within(
+      channel.waitForConfirms(),
+      timeout,
+      `RabbitMQ didn't confirm the batch within ${timeout}ms. It will be sent again.`,
+    );
   }
 
   return {

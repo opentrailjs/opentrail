@@ -235,8 +235,30 @@ describe("kafkaSink", () => {
     expect(producer.sent[0]?.messages[0]).toMatchObject({ key: "invoice.created" });
   });
 
+  it("gives up on a send that doesn't finish within the timeout, and sends the batch again later", async () => {
+    const producer = fakeProducer();
+    let hang = true;
+    const slow = {
+      async send(record: Sent) {
+        if (hang) return new Promise<never>(() => {});
+        return producer.send(record);
+      },
+    };
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [kafkaSink({ producer: slow, topic: "t", timeout: 50, retry: { base: 0 } })],
+      logger: { warn: () => {} },
+    });
+    await audit.log({ action: "invoice.created" });
+    expect(String((await audit.deliver()).sinks[0]?.error)).toContain("within 50ms");
+    hang = false;
+    expect((await audit.deliver()).sinks[0]?.sent).toBe(1);
+    expect(producer.sent).toHaveLength(1);
+  });
+
   it("checks its options", () => {
     expect(() => kafkaSink({ producer: {} as never, topic: "t" })).toThrow(OpentrailError);
+    expect(() => kafkaSink({ producer: fakeProducer(), topic: "t", timeout: "soon" as never })).toThrow(OpentrailError);
     expect(() => kafkaSink({ producer: fakeProducer(), topic: "" })).toThrow("needs a topic");
   });
 });

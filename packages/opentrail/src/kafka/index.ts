@@ -1,8 +1,10 @@
 import { rejected } from "../delivery-errors";
+import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import { CONTEXT_HEADER } from "../propagation";
 import { mergeContextHeader, type QueueAudit } from "../queue";
+import { within } from "../timeout";
 import type { AuditEvent } from "../types";
 
 // These types describe only what Opentrail reads, so the same code works with
@@ -135,6 +137,11 @@ export interface KafkaSinkOptions {
   batchSize?: number;
   /** Where to start the first time: every stored event, or only new ones. Default `"beginning"`. */
   startFrom?: "beginning" | "now";
+  /**
+   * Gives up waiting for the producer to take a batch after this long, and
+   * sends it again later. Default `"30s"`.
+   */
+  timeout?: Duration;
   /** Waits between tries after a failure. Default 1s, doubling up to 5m. */
   retry?: { base?: Duration; max?: Duration };
   /**
@@ -165,7 +172,8 @@ function refusal(error: unknown): string | undefined {
  * header. Bring your own producer: KafkaJS or Confluent's client.
  * Messages can arrive more than once, so consumers should skip ids they have seen.
  * A message too large or invalid for the broker is refused for good; any
- * other error sends the batch again later.
+ * other error, or a send that takes longer than `timeout`, sends the batch
+ * again later.
  *
  * ```ts
  * const producer = kafka.producer({ idempotent: true });
@@ -181,6 +189,7 @@ export function kafkaSink(options: KafkaSinkOptions): OpentrailPlugin {
   if (typeof options.topic !== "string" || options.topic.length === 0) {
     throw new OpentrailError("CONFIG", "kafkaSink() needs a topic.");
   }
+  const timeout = parseDuration(options.timeout ?? "30s", "timeout");
   const key = options.key ?? ((event: AuditEvent) => event.organizationId ?? event.id);
   const { format } = options;
   const headers = (event: AuditEvent): Record<string, string> =>
@@ -193,7 +202,7 @@ export function kafkaSink(options: KafkaSinkOptions): OpentrailPlugin {
       retry: options.retry,
       async send(events) {
         try {
-          await options.producer.send({
+          const sent = options.producer.send({
             topic: options.topic,
             messages: events.map((event) => ({
               key: key(event) ?? null,
@@ -201,6 +210,7 @@ export function kafkaSink(options: KafkaSinkOptions): OpentrailPlugin {
               headers: headers(event),
             })),
           });
+          await within(sent, timeout, `Kafka didn't take the batch within ${timeout}ms. It will be sent again.`);
         } catch (error) {
           const type = refusal(error);
           if (type) throw rejected(`Kafka refused the batch for good (${type}).`, { cause: error });
