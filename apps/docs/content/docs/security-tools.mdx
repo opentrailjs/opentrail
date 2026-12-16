@@ -328,6 +328,14 @@ await channel.assertExchange("audit", "topic", { durable: true });
 opentrail({ database, plugins: [rabbitSink({ channel, exchange: "audit" })] });
 ```
 
+A channel closes for good when the connection drops, and the sink can't open another: every batch then fails, saying so, until the app restarts. To keep sending, pass a function that returns an open channel:
+
+```ts
+let channel = await connection.createConfirmChannel();
+// Your reconnect code sets `channel` to a new one after the connection drops.
+rabbitSink({ channel: () => channel, exchange: "audit" });
+```
+
 The routing key is the action, such as `invoice.updated`, so a topic exchange can route by it: bind a queue to `invoice.*` to get only invoice events. Pass `routingKey` as a string or a function to change it. To send straight to one queue, use the default exchange, `exchange: ""`, with the queue's name as the routing key.
 
 Each message has the event id as its `messageId` and in the `opentrail-event-id` header, the action as its `type`, and the event as JSON in the body. Messages can arrive more than once, so consumers should skip ids they have already seen.

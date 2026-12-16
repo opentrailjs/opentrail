@@ -193,6 +193,8 @@ export interface RabbitConfirmChannelLike {
   waitForConfirms(): Promise<unknown>;
   /** amqplib emits `return` for a `mandatory` message that no queue took. Needed with `mandatory`. */
   on?(event: "return", listener: (message: RabbitReturnedMessageLike) => void): unknown;
+  /** amqplib emits `close` when the channel closes, as it does when the connection drops. */
+  on?(event: "close", listener: () => void): unknown;
   off?(event: "return", listener: (message: RabbitReturnedMessageLike) => void): unknown;
 }
 
@@ -201,7 +203,8 @@ export interface RabbitSinkOptions {
    * A confirm channel, from `connection.createConfirmChannel()`, so a batch
    * counts as sent only once the broker has taken it. Opentrail doesn't open
    * or close it. Pass a function to get the channel for each batch, so a new
-   * one can take over after the connection drops.
+   * one can take over after the connection drops: a channel object that has
+   * closed stays closed, and every batch fails until the app restarts.
    */
   channel: RabbitConfirmChannelLike | (() => RabbitConfirmChannelLike | Promise<RabbitConfirmChannelLike>);
   /** The exchange to publish to. `""` is the default exchange, where the routing key is the queue name. */
@@ -279,7 +282,14 @@ export function rabbitSink(options: RabbitSinkOptions): OpentrailPlugin {
     return channel;
   }
   const given = options.channel;
-  if (typeof given !== "function") check(given);
+  // A channel object can't be replaced, so once it closes every batch fails: say how to fix that.
+  let closed = false;
+  if (typeof given !== "function") {
+    check(given);
+    given.on?.("close", () => {
+      closed = true;
+    });
+  }
 
   /** Waits for the broker's confirms, for at most `timeout`. */
   async function confirmed(channel: RabbitConfirmChannelLike): Promise<void> {
@@ -297,6 +307,11 @@ export function rabbitSink(options: RabbitSinkOptions): OpentrailPlugin {
       startFrom: options.startFrom,
       retry: options.retry,
       async send(events) {
+        if (closed) {
+          throw new Error(
+            "The RabbitMQ channel rabbitSink was given has closed, so it can't send. Pass `channel: () => ...` that returns an open confirm channel, so a new one can take over after the connection drops.",
+          );
+        }
         const channel = typeof given === "function" ? check(await given()) : given;
         // Messages of this batch that no queue took, by routing key.
         const ids = new Set(events.map((event) => event.id));

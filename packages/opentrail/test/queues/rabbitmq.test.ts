@@ -192,7 +192,8 @@ describe("rabbitPublisher and rabbitSource", () => {
 /**
  * A confirm channel that keeps what it was given. `refuseNext` makes the next
  * confirm fail, `noQueueFor` sends back mandatory messages with that routing
- * key before confirming (as the broker does), and `hang` never confirms.
+ * key before confirming (as the broker does), `hang` never confirms, and
+ * `close` closes it as a dropped connection does: amqplib then refuses to publish.
  */
 function fakeConfirmChannel() {
   type Published = { exchange: string; routingKey: string; content: Uint8Array; options?: RabbitPublishOptions };
@@ -202,9 +203,14 @@ function fakeConfirmChannel() {
   let unconfirmed: Published[] = [];
   let refuse = false;
   let hang = false;
+  let closed = false;
   return {
     published,
     events,
+    close() {
+      closed = true;
+      events.emit("close");
+    },
     refuseNext() {
       refuse = true;
     },
@@ -218,6 +224,7 @@ function fakeConfirmChannel() {
     on: events.on.bind(events),
     off: events.off.bind(events),
     publish(exchange: string, routingKey: string, content: Uint8Array, options?: RabbitPublishOptions) {
+      if (closed) throw new Error("Channel closed");
       const message = { exchange, routingKey, content, options };
       published.push(message);
       unconfirmed.push(message);
@@ -341,6 +348,20 @@ describe("rabbitSink", () => {
     await audit.deliver();
     expect(first.published.map((m) => m.routingKey)).toEqual(["invoice.created"]);
     expect(second.published.map((m) => m.routingKey)).toEqual(["invoice.paid"]);
+  });
+
+  it("says to pass a function when the channel it was given has closed", async () => {
+    const channel = fakeConfirmChannel();
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [rabbitSink({ channel, exchange: "audit" })],
+      logger: { warn: () => {} },
+    });
+    channel.close();
+    await audit.log({ action: "invoice.created" });
+    const error = (await audit.deliver()).sinks[0]?.error;
+    expect(String(error)).toMatch(/channel rabbitSink was given has closed/);
+    expect(String(error)).toContain("channel: () =>");
   });
 
   it("needs a confirm channel", () => {
