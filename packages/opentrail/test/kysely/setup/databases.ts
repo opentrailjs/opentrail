@@ -20,6 +20,8 @@ interface Target {
   provider: KyselyProvider;
   enabled: boolean;
   connect(): Promise<Kysely<Any>>;
+  /** SQL Server only: a connection with XACT_ABORT ON, which tedious's `abortTransactionOnError` sets. */
+  connectAborting?(): Promise<Kysely<Any>>;
 }
 
 const PG_URL = process.env.OPENTRAIL_PG_URL;
@@ -27,7 +29,7 @@ const MYSQL_URL = process.env.OPENTRAIL_MYSQL_URL;
 const MSSQL_URL = process.env.OPENTRAIL_MSSQL_URL;
 
 /** mssql://user:password@host:port/database -> tedious settings. Creates the database if it is missing. */
-async function mssqlDialect(url: string) {
+async function mssqlDialect(url: string, more: { abortTransactionOnError?: boolean } = {}) {
   const { MssqlDialect } = await import("kysely");
   const tedious = await import("tedious");
   const tarn = await import("tarn");
@@ -46,7 +48,7 @@ async function mssqlDialect(url: string) {
               options: { userName: decodeURIComponent(u.username), password: decodeURIComponent(u.password) },
             },
             // Local test container only: its certificate is self-signed.
-            options: { database: db, port: Number(u.port || 1433), trustServerCertificate: true },
+            options: { database: db, port: Number(u.port || 1433), trustServerCertificate: true, ...more },
           }),
       },
     });
@@ -107,6 +109,9 @@ const targets: Target[] = [
     enabled: Boolean(MSSQL_URL),
     async connect() {
       return new Kysely<Any>({ dialect: await mssqlDialect(MSSQL_URL as string) });
+    },
+    async connectAborting() {
+      return new Kysely<Any>({ dialect: await mssqlDialect(MSSQL_URL as string, { abortTransactionOnError: true }) });
     },
   },
 ];

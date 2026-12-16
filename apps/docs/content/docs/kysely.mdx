@@ -55,6 +55,6 @@ Events are never updated. Where your database allows it, give the app's database
 - **MySQL and SQL Server dates** are written and read as UTC, whatever the server's or the app's time zone.
 - **MySQL and SQL Server keys compare with case.** Their default collations ignore case, which would make `org_a` and `ORG_A` one organization. `migrate` gives the key columns (ids, action, actor, target, organization, trace and idempotency key) a binary collation: `utf8mb4_bin` on MySQL, `Latin1_General_100_BIN2` on SQL Server. Search still ignores case. SQL Server's `=` ignores trailing spaces under every collation, so don't end ids or keys with spaces. On a table made another way, Opentrail checks every read again in JavaScript, so results stay exact.
 - **SQLite** stores dates as milliseconds and JSON as text, the same as the Drizzle adapter, so a table made by either works with both.
-- **Repeated events:** with an `idempotencyKey`, a second insert of the same key stores nothing, also when two run at once.
+- **Repeated events:** with an `idempotencyKey`, a second insert of the same key stores nothing, also when two run at once. On SQL Server the insert checks for the key first instead of catching an error, so it is safe inside a transaction with `XACT_ABORT ON` (tedious's `abortTransactionOnError`), where any error rolls the whole transaction back.
 
 An [Express example](https://github.com/opentrailjs/opentrail/tree/main/examples/express-kysely) runs `migrate` and records invoice changes on all four databases.

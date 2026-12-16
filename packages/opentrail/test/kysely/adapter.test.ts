@@ -126,6 +126,29 @@ for (const target of kyselyDatabases) {
       expect(await adapter.getByIdempotencyKeys?.(["tx-job:charged"])).toHaveLength(1);
     });
 
+    it("skips a stored key without an error, so a transaction with XACT_ABORT ON goes on", async () => {
+      const { db } = await connect();
+      const adapter = kyselyAdapter(db);
+      await adapter.insert([makeEvent({ idempotencyKey: "xact-job" })], {});
+      // With XACT_ABORT ON, SQL Server rolls the whole transaction back at any error, even one
+      // the code catches, and runs what comes after it outside the transaction.
+      const aborting = target.connectAborting ? await target.connectAborting() : undefined;
+      try {
+        const before = makeEvent();
+        const after = makeEvent();
+        await (aborting ?? db).transaction().execute(async (tx) => {
+          await adapter.insert([before], { tx });
+          await adapter.insert([makeEvent({ idempotencyKey: "xact-job" })], { tx });
+          await adapter.insert([after], { tx });
+        });
+        expect(await adapter.get(before.id)).not.toBeNull();
+        expect(await adapter.get(after.id)).not.toBeNull();
+        expect(await adapter.getByIdempotencyKeys?.(["xact-job"])).toHaveLength(1);
+      } finally {
+        await aborting?.destroy();
+      }
+    });
+
     it("logs a job delivered twice at the same time once", async () => {
       const { db } = await connect();
       const audit = opentrail({ database: kyselyAdapter(db) });

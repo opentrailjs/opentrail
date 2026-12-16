@@ -80,6 +80,25 @@ function isDuplicateKey(error: unknown): boolean {
 }
 
 /**
+ * Inserts one row on SQL Server unless a row with its `column` value is
+ * stored. A duplicate-key error, even one the code catches, dooms the caller's
+ * transaction when XACT_ABORT is ON, so this raises none. UPDLOCK and HOLDLOCK
+ * hold the value's range until the transaction ends, so two writers can't both
+ * find it free.
+ */
+async function insertUnlessStored(
+  executor: AnyKysely,
+  table: string,
+  values: Record<string, unknown>,
+  column: string,
+): Promise<void> {
+  const columns = Object.keys(values);
+  await sql`IF NOT EXISTS (SELECT 1 FROM ${sql.table(table)} WITH (UPDLOCK, HOLDLOCK) WHERE ${sql.ref(column)} = ${values[column]}) INSERT INTO ${sql.table(table)} (${sql.join(columns.map((c) => sql.ref(c)))}) VALUES (${sql.join(columns.map((c) => values[c]))})`.execute(
+    executor,
+  );
+}
+
+/**
  * Stores Opentrail events with Kysely, in Postgres, MySQL, SQLite or SQL
  * Server. Create the tables first with `npx opentrail migrate`, or with the
  * SQL from `npx opentrail generate --adapter kysely`.
@@ -193,15 +212,11 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
     const values = rows.map((r) => toColumns(r as Record<string, unknown>, cols));
     const keyed = rows.some((r) => r.idempotencyKey !== null && r.idempotencyKey !== undefined);
     if (provider === "mssql" && keyed) {
-      // SQL Server has no ON CONFLICT: insert each event with a key on its own and skip the repeats.
+      // SQL Server has no ON CONFLICT: insert each event with a key on its own, unless its key is stored.
       const plain = values.filter((v) => v.idempotency_key === null);
       for (const v of values) {
         if (v.idempotency_key === null) continue;
-        try {
-          await executor.insertInto(tableName).values(v).execute();
-        } catch (error) {
-          if (!isDuplicateKey(error)) throw error;
-        }
+        await insertUnlessStored(executor, tableName, v, "idempotency_key");
       }
       if (plain.length > 0) await insertChunks(executor, plain, cols.length, false);
       return;
@@ -313,15 +328,11 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
       const { def, columns } = tableColumns(name);
       const values = toColumns(row, columns);
       const key = columnName(def.primaryKey);
-      let q = (tx ?? db).insertInto(name).values(values);
       if (provider === "mssql") {
-        try {
-          await q.execute();
-        } catch (error) {
-          if (!isDuplicateKey(error)) throw error;
-        }
+        await insertUnlessStored(tx ?? db, name, values, key);
         return;
       }
+      let q = (tx ?? db).insertInto(name).values(values);
       // A no-op update keeps the stored row on MySQL; the append-only guard allows it, because nothing changes.
       q =
         provider === "mysql"
