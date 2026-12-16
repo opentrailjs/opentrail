@@ -2,7 +2,7 @@ import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import { CONTEXT_HEADER } from "../propagation";
-import { mergeContextHeader, type QueueAudit, warn } from "../queue";
+import { inCallOrder, mergeContextHeader, type QueueAudit, warn } from "../queue";
 import { within } from "../timeout";
 import type { AuditEvent } from "../types";
 
@@ -147,7 +147,8 @@ export interface RabbitPublisher<C extends Uint8Array = Uint8Array> {
  * `opentrail-context` header to every message, so a worker that reads them
  * with `rabbitSource` logs the same actor and trace. Your own headers are kept.
  * They resolve to the `boolean` amqplib returns, which says whether to wait
- * for `drain`. On a confirm channel, pass the callback as usual.
+ * for `drain`. On a confirm channel, pass the callback as usual. Calls you
+ * don't await reach the channel in the order you made them.
  *
  * ```ts
  * const publisher = rabbitPublisher(audit, channel);
@@ -163,16 +164,22 @@ export function rabbitPublisher<C extends Uint8Array>(
     return { ...options, headers: mergeContextHeader(options?.headers, value) };
   };
   type Call = (...args: unknown[]) => boolean;
+  // amqplib publishes in call order; signing the header must not change that.
+  const inOrder = inCallOrder();
   return {
-    async publish(exchange, routingKey, content, options, callback) {
-      const args: unknown[] = [exchange, routingKey, content, await withHeader(options)];
-      if (callback) args.push(callback);
-      return (channel.publish as Call).apply(channel, args);
+    publish(exchange, routingKey, content, options, callback) {
+      return inOrder(withHeader(options), (withContext) => {
+        const args: unknown[] = [exchange, routingKey, content, withContext];
+        if (callback) args.push(callback);
+        return (channel.publish as Call).apply(channel, args);
+      });
     },
-    async sendToQueue(queue, content, options, callback) {
-      const args: unknown[] = [queue, content, await withHeader(options)];
-      if (callback) args.push(callback);
-      return (channel.sendToQueue as Call).apply(channel, args);
+    sendToQueue(queue, content, options, callback) {
+      return inOrder(withHeader(options), (withContext) => {
+        const args: unknown[] = [queue, content, withContext];
+        if (callback) args.push(callback);
+        return (channel.sendToQueue as Call).apply(channel, args);
+      });
     },
   };
 }

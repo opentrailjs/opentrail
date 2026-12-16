@@ -60,7 +60,42 @@ const bare = (headers?: Record<string, unknown>): FakeMessage => ({
   properties: headers ? { headers } : {},
 });
 
+/** An audit whose first context header comes after the next ones, as signing can; `fail` makes the first one fail. */
+function slowFirstAudit(fail = false) {
+  let n = 0;
+  return {
+    async contextHeaders() {
+      const i = n++;
+      await new Promise((resolve) => setTimeout(resolve, i === 0 ? 30 : 0));
+      if (i === 0 && fail) throw new Error("no signer");
+      return { [CONTEXT_HEADER]: `h${i}` };
+    },
+  } as never;
+}
+
 describe("rabbitPublisher and rabbitSource", () => {
+  it("publishes calls that aren't awaited in the order they were made", async () => {
+    const channel = fakeChannel();
+    const publisher = rabbitPublisher(slowFirstAudit(), channel);
+    await Promise.all([
+      publisher.sendToQueue("jobs", Buffer.from("first")),
+      publisher.publish("billing", "k", Buffer.from("second")),
+      publisher.sendToQueue("jobs", Buffer.from("third")),
+    ]);
+    expect(channel.published.map((m) => String(m.content))).toEqual(["first", "second", "third"]);
+    expect(channel.published.map((m) => m.properties.headers?.[CONTEXT_HEADER])).toEqual(["h0", "h1", "h2"]);
+  });
+
+  it("goes on with the next calls when one fails before it publishes", async () => {
+    const channel = fakeChannel();
+    const publisher = rabbitPublisher(slowFirstAudit(true), channel);
+    const first = publisher.sendToQueue("jobs", Buffer.from("first"));
+    const second = publisher.sendToQueue("jobs", Buffer.from("second"));
+    await expect(first).rejects.toThrow("no signer");
+    await second;
+    expect(channel.published.map((m) => String(m.content))).toEqual(["second"]);
+  });
+
   it("carries the actor, organization and trace from the API to the worker", async () => {
     const { audit } = setup();
     const channel = fakeChannel();

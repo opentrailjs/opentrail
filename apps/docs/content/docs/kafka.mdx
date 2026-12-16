@@ -34,7 +34,7 @@ export const POST = withOpentrail(audit, async (_req, { params }: { params: Prom
 });
 ```
 
-Everything else on the producer works as before. An `opentrail-context` header already on a message is replaced, so a job a worker passes on carries the worker's context, never an old one.
+Sends you don't await reach the producer in the order you made them, as without the wrapper. Everything else on the producer works as before. An `opentrail-context` header already on a message is replaced, so a job a worker passes on carries the worker's context, never an old one.
 
 ## Consume
 

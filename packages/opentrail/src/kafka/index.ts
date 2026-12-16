@@ -3,7 +3,7 @@ import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import { CONTEXT_HEADER } from "../propagation";
-import { mergeContextHeader, type QueueAudit } from "../queue";
+import { inCallOrder, mergeContextHeader, type QueueAudit } from "../queue";
 import { within } from "../timeout";
 import type { AuditEvent } from "../types";
 
@@ -77,7 +77,8 @@ export interface KafkaProducerLike {
  * Returns the producer with `send` and `sendBatch` changed to add the signed
  * `opentrail-context` header to every message, so a worker that reads them
  * with `kafkaSource` logs the same actor and trace. Everything else on the
- * producer works as before, and your own headers are kept.
+ * producer works as before, and your own headers are kept. Sends you don't
+ * await reach the producer in the order you made them.
  *
  * ```ts
  * const producer = kafkaProducer(audit, kafka.producer());
@@ -89,15 +90,19 @@ export function kafkaProducer<T extends KafkaProducerLike>(audit: QueueAudit, pr
   const withHeader = (messages: KafkaOutgoingMessageLike[], value: string) =>
     messages.map((m) => ({ ...m, headers: mergeContextHeader(m.headers, value) }));
 
-  const send: KafkaProducerLike["send"] = async (record) => {
-    const value = (await audit.contextHeaders())[CONTEXT_HEADER];
-    return producer.send.call(producer, { ...record, messages: withHeader(record.messages, value) });
-  };
-  const sendBatch: NonNullable<KafkaProducerLike["sendBatch"]> = async (batch) => {
-    const value = (await audit.contextHeaders())[CONTEXT_HEADER];
-    const topicMessages = batch.topicMessages?.map((t) => ({ ...t, messages: withHeader(t.messages, value) }));
-    return producer.sendBatch?.call(producer, { ...batch, topicMessages });
-  };
+  const header = async () => (await audit.contextHeaders())[CONTEXT_HEADER];
+  // Signing the header must not change the order sends reach the producer in.
+  const inOrder = inCallOrder();
+
+  const send: KafkaProducerLike["send"] = (record) =>
+    inOrder(header(), (value) =>
+      producer.send.call(producer, { ...record, messages: withHeader(record.messages, value) }),
+    );
+  const sendBatch: NonNullable<KafkaProducerLike["sendBatch"]> = (batch) =>
+    inOrder(header(), (value) => {
+      const topicMessages = batch.topicMessages?.map((t) => ({ ...t, messages: withHeader(t.messages, value) }));
+      return producer.sendBatch?.call(producer, { ...batch, topicMessages });
+    });
 
   return new Proxy(producer, {
     get(target, prop, receiver) {

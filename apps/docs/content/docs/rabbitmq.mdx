@@ -30,7 +30,7 @@ await publisher.sendToQueue("invoice-jobs", Buffer.from(JSON.stringify(job)), { 
 await publisher.publish("billing", "invoice.pay", Buffer.from(JSON.stringify(job)));
 ```
 
-They resolve to the `boolean` amqplib returns, which says whether to wait for the channel's `drain` event. On a confirm channel, pass the callback as the last argument as usual.
+They resolve to the `boolean` amqplib returns, which says whether to wait for the channel's `drain` event. On a confirm channel, pass the callback as the last argument as usual. Calls you don't await reach the channel in the order you made them, as they do with amqplib.
 
 ## Consume
 

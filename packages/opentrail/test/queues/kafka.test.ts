@@ -45,7 +45,52 @@ function delivered(record: Sent, i = 0) {
 const inApi = <T>(audit: ReturnType<typeof setup>["audit"], fn: () => T) =>
   audit.withContext({ actor: abebe, organizationId: "org_1", requestId: "req_1", traceId: TRACE, source: "api" }, fn);
 
+/** An audit whose first context header comes after the next ones, as signing can; `fail` makes the first one fail. */
+function slowFirstAudit(fail = false) {
+  let n = 0;
+  return {
+    async contextHeaders() {
+      const i = n++;
+      await new Promise((resolve) => setTimeout(resolve, i === 0 ? 30 : 0));
+      if (i === 0 && fail) throw new Error("no signer");
+      return { [CONTEXT_HEADER]: `h${i}` };
+    },
+  } as never;
+}
+
 describe("kafkaProducer and kafkaSource", () => {
+  it("hands sends that aren't awaited to the producer in the order they were made, without waiting for each", async () => {
+    const order: string[] = [];
+    const producer = {
+      send(record: Sent) {
+        const value = record.messages[0]?.value ?? "";
+        order.push(value);
+        // The first send never finishes: the next ones mustn't wait for it.
+        return value === "first" ? new Promise<never>(() => {}) : Promise.resolve([]);
+      },
+      async sendBatch(batch: { topicMessages?: Sent[] }) {
+        order.push(batch.topicMessages?.[0]?.messages[0]?.value ?? "");
+        return [];
+      },
+    };
+    const wrapped = kafkaProducer(slowFirstAudit(), producer);
+    void wrapped.send({ topic: "t", messages: [{ value: "first" }] });
+    const second = wrapped.sendBatch({ topicMessages: [{ topic: "t", messages: [{ value: "second" }] }] });
+    await wrapped.send({ topic: "t", messages: [{ value: "third" }] });
+    await second;
+    expect(order).toEqual(["first", "second", "third"]);
+  });
+
+  it("goes on with the next sends when one fails before it is sent", async () => {
+    const producer = fakeProducer();
+    const wrapped = kafkaProducer(slowFirstAudit(true), producer);
+    const first = wrapped.send({ topic: "t", messages: [{ value: "first" }] });
+    const second = wrapped.send({ topic: "t", messages: [{ value: "second" }] });
+    await expect(first).rejects.toThrow("no signer");
+    await second;
+    expect(producer.sent.map((s) => s.messages[0]?.value)).toEqual(["second"]);
+  });
+
   it("carries the actor, organization and trace from the API to the worker", async () => {
     const { audit } = setup();
     const raw = fakeProducer();

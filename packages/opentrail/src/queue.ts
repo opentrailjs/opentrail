@@ -28,6 +28,25 @@ export function mergeContextHeader<H extends object>(headers: H | null | undefin
   return out as H;
 }
 
+/**
+ * Hands calls to a client in the order they were made, though each first waits
+ * for its own async step, such as signing the context header, and those can
+ * finish out of order. A call waits only until the one before it has been
+ * handed over, not until the client has finished it. One that fails before it
+ * is handed over doesn't hold up the next.
+ */
+export function inCallOrder(): <P, R>(prepare: Promise<P>, call: (prepared: P) => R) => Promise<Awaited<R>> {
+  let previous: Promise<unknown> = Promise.resolve();
+  return <P, R>(prepare: Promise<P>, call: (prepared: P) => R): Promise<Awaited<R>> => {
+    // Handled below, once the calls before it are handed over; this keeps an early failure from counting as unhandled.
+    prepare.catch(() => {});
+    // Kept in an object, so the chain doesn't wait for a promise the client returns.
+    const handed = previous.then(() => prepare).then((prepared) => ({ result: call(prepared) }));
+    previous = handed.catch(() => {});
+    return handed.then(({ result }) => result as Awaited<R>);
+  };
+}
+
 export function warn(audit: QueueAudit, message: string, error: unknown): void {
   (audit.options.logger ?? console).warn(message, error);
 }
