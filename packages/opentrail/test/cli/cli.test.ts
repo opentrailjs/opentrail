@@ -394,7 +394,13 @@ export const audit = opentrail({ database, retention: { keep: "365d", maxEvents:
     const { oldEvents } = await import("../core/old-events");
     await database.insert(oldEvents(3, 400));
     const questions: string[] = [];
-    const no = { ...io(cwd), confirm: async (q: string) => (questions.push(q), false) };
+    const no = {
+      ...io(cwd),
+      confirm: async (q: string) => {
+        questions.push(q);
+        return false;
+      },
+    };
     expect(await run(["prune", "--config", "audit.mjs"], no)).toBe(1);
     expect(questions[0]).toContain("older than 365d");
     expect(database.events).toHaveLength(3);
