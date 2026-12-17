@@ -11,7 +11,7 @@ import {
   type OpentrailClient,
   targetName,
 } from "opentrail/react";
-import { useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 const cx = (...classes: (string | false | undefined)[]) => classes.filter(Boolean).join(" ");
 
@@ -48,11 +48,13 @@ function Outcome({ event }: { event: AuditEvent }) {
 }
 
 function Detail({
+  id,
   event,
   actions,
   onFilter,
   onClose,
 }: {
+  id: string;
   event: AuditEvent;
   actions: Actions;
   onFilter: (patch: Partial<ExplorerFilters>) => void;
@@ -75,8 +77,20 @@ function Detail({
   ];
   const metadata = Object.entries(event.metadata ?? {});
   const target = event.target;
+  // Each event opened takes focus, so a keyboard or screen reader user lands on what they opened.
+  const panel = useRef<HTMLElement>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: focus moves when another event opens.
+  useEffect(() => {
+    panel.current?.focus();
+  }, [event.id]);
   return (
-    <section aria-label="Event details" className="space-y-4 rounded-lg border border-border p-4">
+    <section
+      ref={panel}
+      id={id}
+      tabIndex={-1}
+      aria-label="Event details"
+      className="space-y-4 rounded-lg border border-border p-4 outline-none"
+    >
       <div className="flex items-start justify-between gap-4">
         <h3 className="font-medium">
           <Sentence event={event} actions={actions} />
@@ -140,6 +154,14 @@ export function LogExplorer({ client, showOrganization = false, className, ...op
   const [downloadError, setDownloadError] = useState(false);
   // The last file was cut: more events matched than one file holds.
   const [cut, setCut] = useState<{ count: number; nextCursor: string } | null>(null);
+  const detailId = useId();
+  // The button that opened the details: focus goes back to it when they close, if its row is still there.
+  const opener = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (selected || !opener.current) return;
+    if (opener.current.isConnected) opener.current.focus();
+    opener.current = null;
+  }, [selected]);
   const narrow = (patch: Partial<ExplorerFilters>) => {
     setFilters(patch);
     explorer.select(null);
@@ -315,7 +337,11 @@ export function LogExplorer({ client, showOrganization = false, className, ...op
                     type="button"
                     className="text-left underline-offset-2 hover:underline"
                     aria-expanded={selected?.id === event.id}
-                    onClick={() => explorer.select(selected?.id === event.id ? null : event)}
+                    aria-controls={selected?.id === event.id ? detailId : undefined}
+                    onClick={(e) => {
+                      opener.current = e.currentTarget;
+                      explorer.select(selected?.id === event.id ? null : event);
+                    }}
                   >
                     <Sentence event={event} actions={feed.actions} />
                   </button>
@@ -340,7 +366,13 @@ export function LogExplorer({ client, showOrganization = false, className, ...op
         </button>
       )}
       {selected && (
-        <Detail event={selected} actions={feed.actions} onFilter={narrow} onClose={() => explorer.select(null)} />
+        <Detail
+          id={detailId}
+          event={selected}
+          actions={feed.actions}
+          onFilter={narrow}
+          onClose={() => explorer.select(null)}
+        />
       )}
     </div>
   );

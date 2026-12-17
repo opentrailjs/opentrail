@@ -7,7 +7,7 @@ import {
   type FeedParams,
   groupByTrace,
   type OpentrailClient,
-  relativeTime,
+  RelativeTime,
   useActivity,
 } from "opentrail/react";
 
@@ -59,19 +59,19 @@ function Item({
   return (
     <li className="relative">
       <span
+        aria-hidden="true"
         className={cx(
           "absolute -left-[21px] top-1.5 size-2 rounded-full",
           event.outcome === "failure" ? "bg-destructive" : "bg-primary",
         )}
       />
       <Sentence event={event} actions={actions} showTarget={showTarget} />
-      <time
-        dateTime={event.occurredAt.toISOString()}
-        title={event.occurredAt.toLocaleString()}
-        className="text-xs text-muted-foreground"
-      >
-        {relativeTime(event.occurredAt)}
-      </time>
+      <div className="flex items-center gap-2">
+        {event.outcome === "failure" && (
+          <span className="rounded bg-destructive/10 px-1.5 py-0.5 text-xs font-medium text-destructive">Failed</span>
+        )}
+        <RelativeTime date={event.occurredAt} className="text-xs text-muted-foreground" />
+      </div>
       {event.changes && Object.keys(event.changes).length > 1 && (
         <ChangeList changes={event.changes} className="mt-1 space-y-0.5 text-xs text-muted-foreground" />
       )}
@@ -119,7 +119,7 @@ export function ActivityFeed({ client, showTarget, refreshInterval, className, .
           }
           return (
             <li key={`trace:${traceId}`} className="relative">
-              <span className="absolute -left-[21px] top-1.5 size-2 rounded-full bg-primary" />
+              <span aria-hidden="true" className="absolute -left-[21px] top-1.5 size-2 rounded-full bg-primary" />
               <p className="text-xs font-medium text-muted-foreground">{events.length} steps of one action</p>
               <ol className="relative mt-2 space-y-3 border-l border-dashed border-border pl-4">
                 {events.map((event) => (
