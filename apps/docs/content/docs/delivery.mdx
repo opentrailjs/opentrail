@@ -19,9 +19,9 @@ export const audit = opentrail({
 });
 ```
 
-Each sink keeps a mark, a row in the `audit_delivery` table that says how far it has sent, keyed by the sink's id. Two sinks can't share an id, and ids that differ only in case, such as `webhook` and `Webhook`, are refused at startup: MySQL and SQL Server may read them as one. Create that table with the CLI. Pass `--config` with the file that exports your `audit`, so the CLI sees your plugins:
+Each sink keeps a mark, a row in the `audit_delivery` table that says how far it has sent, keyed by the sink's id. Two sinks can't share an id, and ids that differ only in case, such as `webhook` and `Webhook`, are refused at startup: MySQL and SQL Server may read them as one. Create that table with the CLI. It loads [your config](/docs/cli#your-config), so it sees your plugins:
 
-<Run command="opentrail generate --config lib/audit.ts" />
+<Run command="opentrail generate" />
 
 The file now has the `audit_delivery` table next to `audit_event`. Run your migration as usual. The app's database role needs `UPDATE` on `audit_delivery`, because each run moves the mark. If Node can't load your TypeScript file, see [CLI](/docs/cli#plugin-columns-and-tables).
 
@@ -85,7 +85,7 @@ const health = await audit.deliveryHealth({ behindAfter: "5m" });
 
 `ok` is `true` when every sink is `ok`. `behindAfter` defaults to `"1m"`. Pass `sinks` to check only some.
 
-For a health probe or a cron job, `opentrail health --config ./audit.ts` prints a table and exits with 1 when a sink is failing or behind. Add `--json` for the full result.
+For a health probe or a cron job, `opentrail health` prints a table and exits with 1 when a sink is failing or behind. Add `--json` for the full result.
 
 ### Metrics
 

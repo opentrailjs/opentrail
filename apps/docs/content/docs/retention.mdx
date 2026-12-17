@@ -25,7 +25,7 @@ export const audit = opentrail({
 
 Retention adds an `audit_hold` table, and with checkpoints on, an `audit_retention` table. Create them with the CLI, then run your migration as usual:
 
-<Run command="opentrail generate --config lib/audit.ts" />
+<Run command="opentrail generate" />
 
 | `retention` option | Default           | Meaning                                                                   |
 | ------------------ | ----------------- | ------------------------------------------------------------------------- |
@@ -50,7 +50,7 @@ export async function GET() {
 
 Or from a terminal or a cron job. The CLI keeps calling `prune()` until nothing old is left. It asks first; `--yes` skips the question, and a cron job, which has no terminal to ask in, must pass it:
 
-<Run command="opentrail prune --config lib/audit.ts" />
+<Run command="opentrail prune" />
 
 ```txt
 Removed 18,204 events from before 2025-11-08T09:59:00.000Z.
@@ -83,7 +83,7 @@ const preview = await audit.prune({ dryRun: true });
 
 From the CLI, `--dry-run` never asks, because it changes nothing:
 
-<Run command="opentrail prune --config lib/audit.ts --dry-run" />
+<Run command="opentrail prune --dry-run" />
 
 ```txt
 Dry run: would remove 10,000 events from before 2025-11-08T09:59:00.000Z. Nothing was removed. That is one run's limit (retention.maxEvents); more would go on the next.
@@ -141,9 +141,9 @@ Placing and releasing a hold logs `legal_hold.placed` and `legal_hold.released` 
 
 Retention and the tamper-evident log are built to work together:
 
-- **The guard** lets `DELETE` through only for events older than `keep`. Newer events, `UPDATE` and `TRUNCATE` stay blocked. This works on Postgres, MySQL, SQLite and SQL Server. Write the guard again with `--config` after turning on retention, and again whenever you change `keep`:
+- **The guard** lets `DELETE` through only for events older than `keep`. Newer events, `UPDATE` and `TRUNCATE` stay blocked. This works on Postgres, MySQL, SQLite and SQL Server. Write the guard again after turning on retention, and again whenever you change `keep`:
 
-  <Run command="opentrail guard --config lib/audit.ts" />
+  <Run command="opentrail guard" />
 
 - **Checkpoints** come first. `prune()` removes only events a checkpoint covers, a whole checkpoint at a time, except those on legal hold or not yet sent to a sink. Before it removes anything, it checks those events against their checkpoint and refuses if one was changed, so retention never removes the evidence of an edit. It stops there and returns the problem; for a `late` event, which a long transaction causes, [accept it](/docs/tamper-evident#accept-a-late-event) once you've checked it, and the next run goes on.
 - **A signed record** of each removal goes into `audit_retention` before anything is deleted: which events of the checkpoint were kept, with their full hashes. `opentrail verify` uses it to tell events retention removed from events someone deleted, and still checks every held event.
@@ -172,7 +172,7 @@ return new Response(stream, { headers: { "content-type": "text/csv" } });
 
 From the CLI:
 
-<Run command="opentrail export --config lib/audit.ts --format ndjson --organization org_1 --from 2026-01-01" />
+<Run command="opentrail export --format ndjson --organization org_1 --from 2026-01-01" />
 
 ### Let people download their own events
 

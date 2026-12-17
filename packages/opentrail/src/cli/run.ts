@@ -1,7 +1,6 @@
 import { createWriteStream, existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { DEFAULT_CHECKPOINT_TABLE } from "../checkpoint-config";
 import { generateDrizzleSchema } from "../drizzle/generate";
@@ -13,6 +12,7 @@ import { generatePrismaModel, prismaMysqlKeyCollation } from "../prisma/generate
 import { DEFAULT_RETENTION_TABLE } from "../retention-config";
 import { opentrailSchema } from "../schema";
 import type { OpentrailAdapter, OpentrailSchema } from "../types";
+import { findConfig, importConfig, loadEnv, NOT_FOUND, shown } from "./config";
 
 export const HELP = `Usage: opentrail <command> [options]
 
@@ -21,52 +21,55 @@ Commands:
                SQL for Kysely. Add it to your schema, then migrate as usual.
   migrate      Kysely only: create the audit tables, or add what is missing
                (new plugin tables and columns). Shows the SQL and asks first.
-               Needs --config.
+               Needs the config.
   guard        Write SQL that makes the audit tables append-only: the database
                refuses UPDATE and DELETE. Add it as a migration of its own.
                Works on Postgres, MySQL, SQLite and SQL Server.
   checkpoint   Sign a checkpoint over the events written since the last one.
-               Needs --config, and the checkpoints option in it.
+               Needs the config, and the checkpoints option in it.
   verify       Check every checkpoint and every event it covers, and name the
-               first event that was changed, deleted or added. Needs --config.
+               first event that was changed, deleted or added. Needs the config.
   accept-late <id...>
                Cover events verify reports as late or added, once you've
                checked they are genuine: signs a revision of their
-               checkpoint with them in. Needs --config and --reason.
+               checkpoint with them in. Needs the config and --reason.
   prune        Remove events older than retention.keep, except those on legal
-               hold and those a sink hasn't sent yet. Needs --config, and the
+               hold and those a sink hasn't sent yet. Needs the config, and the
                retention option in it. --dry-run shows what would go.
-  export       Write events to a file as CSV or NDJSON. Needs --config.
+  export       Write events to a file as CSV or NDJSON. Needs the config.
   health       Show each sink's delivery lag, waiting events and failed tries.
                Exits with 1 when a sink is failing or behind, for cron jobs and
-               health probes. Needs --config.
+               health probes. Needs the config.
   secret       Print a new secret for the secret option, as the
                OPENTRAIL_SECRET environment variable.
   keygen       Print a new Ed25519 key pair for checkpoints, as environment
                variables: the private key for checkpoints.privateKey, the
                public key for checkpoints.publicKey.
   erase <id>   Forget one person: delete their key, so the personal data in
-               their events can't be read again. Asks first. Needs --config,
+               their events can't be read again. Asks first. Needs the config,
                and the personalData option in it.
   rewrap-keys  Wrap every person's key with the first secret, so the older
-               secrets can be dropped. Needs --config, and the
+               secrets can be dropped. Needs the config, and the
                personalData option in it.
 
 Options:
   --adapter <name>     generate: drizzle, prisma or kysely. Default: the
-                       adapter in --config, else drizzle
+                       adapter in the config, else drizzle
   --provider <name>    generate, guard: pg (or postgresql), mysql or sqlite (also
                        for Turso and Cloudflare D1), and mssql (SQL Server) for
                        guard and generate --adapter kysely. Default: the
-                       adapter's database in --config
-  --table <name>       Event table name. Default: the adapter's in --config,
+                       adapter's database in the config
+  --table <name>       Event table name. Default: the adapter's in the config,
                        else audit_event
-  --model <name>       Prisma model name. Default: the adapter's in --config,
+  --model <name>       Prisma model name. Default: the adapter's in the config,
                        else from the table name (AuditEvent)
-  --config <path>      The file that exports your opentrail() instance. Needed by
-                       migrate, checkpoint, verify, prune, export, health,
-                       erase and rewrap-keys. For generate and guard it adds the columns and
-                       tables your plugins, checkpoints and retention need.
+  --config <path>      The file that exports your opentrail() instance. Without
+                       it, the CLI looks for audit.ts in the project, lib/,
+                       utils/, server/ and lib/server/, also under src/ and
+                       app/. TypeScript and tsconfig path aliases work, and
+                       .env.local and .env are read first. generate and guard
+                       use it when there is one, for your adapter, plugins,
+                       checkpoints and retention.
   -o, --output <path>  File to write, or "-" for the terminal. Default:
                        ./audit-schema.ts (Drizzle), ./audit-model.prisma (Prisma),
                        ./audit-schema.sql (Kysely), ./audit-guard.sql (guard),
@@ -150,7 +153,7 @@ type Values = ReturnType<typeof parse>["values"];
 type Provider = "pg" | "mysql" | "sqlite" | "mssql";
 
 /**
- * --provider, or the database of the adapter in --config. A flag that
+ * --provider, or the database of the adapter in the config. A flag that
  * disagrees with the config would describe a database the app doesn't use.
  */
 function readProvider(
@@ -178,12 +181,12 @@ function readProvider(values: Values, io: Io, mssql: boolean, configured?: Provi
 }
 
 /**
- * The event table: --table, or the one the adapter in --config uses, so the
+ * The event table: --table, or the one the adapter in the config uses, so the
  * schema and the guard match the table the app writes to.
  */
 function eventTable(values: Values, configured: string | undefined, io: Io): string | undefined {
   if (values.table !== undefined && configured !== undefined && values.table !== configured) {
-    io.err(`--table is "${values.table}", but the adapter in --config uses "${configured}". Leave out --table.\n`);
+    io.err(`--table is "${values.table}", but the adapter in your config uses "${configured}". Leave out --table.\n`);
     return undefined;
   }
   return values.table ?? configured ?? "audit_event";
@@ -208,7 +211,7 @@ async function writeOutput(source: string, values: Values, fallback: string, io:
   return relative(io.cwd, file);
 }
 
-/** Whether a flag disagrees with the adapter in --config, and says so: the config describes the app's real table. */
+/** Whether a flag disagrees with the adapter in the config, and says so: the config describes the app's real table. */
 function differs(
   io: Io,
   flag: string,
@@ -217,7 +220,7 @@ function differs(
   says: string,
 ): boolean {
   if (given === undefined || configured === undefined || given === configured) return false;
-  io.err(`--${flag} is "${given}", but the adapter in --config ${says} "${configured}". Leave out --${flag}.\n`);
+  io.err(`--${flag} is "${given}", but the adapter in your config ${says} "${configured}". Leave out --${flag}.\n`);
   return true;
 }
 
@@ -226,9 +229,10 @@ const GENERATES = new Set(["drizzle", "prisma", "kysely"]);
 async function generate(values: Values, io: Io): Promise<number> {
   let schema: OpentrailSchema | undefined;
   let database: OpentrailAdapter | undefined;
-  if (values.config !== undefined) {
+  const file = configFile(values, io);
+  if (file !== undefined) {
     try {
-      const options = (await loadInstance(resolve(io.cwd, values.config))).options;
+      const options = (await loadInstance(file, io.cwd)).options;
       schema = opentrailSchema(options);
       database = options.database;
     } catch (error) {
@@ -282,7 +286,7 @@ async function generate(values: Values, io: Io): Promise<number> {
       "copy the model into your schema.prisma (or keep the file beside it if your schema is a folder) and run `npx prisma migrate dev` to create the migration.",
     drizzle: "add it to your Drizzle schema and run `npx drizzle-kit generate` to create the migration.",
     kysely:
-      "run it once on your database, or add it to your Kysely migrations. `opentrail migrate --config` can run it for you.",
+      "run it once on your database, or add it to your Kysely migrations. `opentrail migrate` can run it for you.",
   };
   io.out(`Wrote ${written}.\nNext: ${next[adapter]}\n`);
   if (adapter === "prisma" && provider === "mysql") {
@@ -298,7 +302,7 @@ async function generate(values: Values, io: Io): Promise<number> {
 
 async function migrate(values: Values, io: Io): Promise<number> {
   if (values.adapter !== undefined || values.provider !== undefined || values.model !== undefined) {
-    io.err("migrate reads the database from --config: leave out --adapter, --provider and --model.\n");
+    io.err("migrate reads the database from your config: leave out --adapter, --provider and --model.\n");
     return 1;
   }
   const audit = await requireInstance(values, io, "migrate", null);
@@ -356,9 +360,10 @@ async function guard(values: Values, io: Io): Promise<number> {
     return 1;
   }
   let options: OpentrailOptions | undefined;
-  if (values.config !== undefined) {
+  const file = configFile(values, io);
+  if (file !== undefined) {
     try {
-      options = (await loadInstance(resolve(io.cwd, values.config))).options;
+      options = (await loadInstance(file, io.cwd)).options;
     } catch (error) {
       io.err(errorText(error));
       return 1;
@@ -402,12 +407,13 @@ async function requireInstance(
   command: string,
   needs: "checkpoints" | "retention" | "personalData" | null = "checkpoints",
 ): Promise<Opentrail | undefined> {
-  if (values.config === undefined) {
-    io.err(`${command} needs --config: the file that exports your opentrail() instance.\n`);
+  const file = configFile(values, io);
+  if (file === undefined) {
+    io.err(`${NOT_FOUND}\n`);
     return undefined;
   }
   try {
-    const audit = await loadInstance(resolve(io.cwd, values.config));
+    const audit = await loadInstance(file, io.cwd);
     if (needs === "personalData" && !audit.options.personalData) {
       io.err(`${command} needs personalData turned on: opentrail({ personalData: {} }), with OPENTRAIL_SECRET set.\n`);
       return undefined;
@@ -487,9 +493,7 @@ async function verify(values: Values, io: Io): Promise<number> {
 
 async function acceptLate(ids: string[], values: Values, io: Io): Promise<number> {
   if (ids.length === 0 || typeof values.reason !== "string" || values.reason.trim() === "") {
-    io.err(
-      'Pass the ids verify named and why they are genuine: opentrail accept-late <id...> --reason "..." --config audit.ts\n',
-    );
+    io.err('Pass the ids verify named and why they are genuine: opentrail accept-late <id...> --reason "..."\n');
     return 1;
   }
   const audit = await requireInstance(values, io, "accept-late");
@@ -653,7 +657,7 @@ async function keygen(io: Io): Promise<number> {
 async function erase(ids: string[], values: Values, io: Io): Promise<number> {
   const [subjectId] = ids;
   if (ids.length !== 1 || !subjectId) {
-    io.err("Pass the id of one person to erase: opentrail erase user_123 --config audit.ts\n");
+    io.err("Pass the id of one person to erase: opentrail erase user_123\n");
     return 1;
   }
   const audit = await requireInstance(values, io, "erase", "personalData");
@@ -759,21 +763,26 @@ function isInstance(value: unknown): value is Opentrail {
 }
 
 /** Imports the app's file and returns its opentrail() instance. */
-async function loadInstance(file: string): Promise<Opentrail> {
-  if (!existsSync(file)) throw new Error(`Couldn't find the config file ${file}.`);
+/** --config, or else the config found in the project. */
+function configFile(values: Values, io: Io): string | undefined {
+  return values.config !== undefined ? resolve(io.cwd, values.config) : findConfig(io.cwd);
+}
+
+async function loadInstance(file: string, cwd: string): Promise<Opentrail> {
+  const name = shown(file, cwd);
+  if (!existsSync(file)) throw new Error(`Couldn't find the config file ${name}.`);
+  loadEnv(cwd);
   let mod: Record<string, unknown>;
   try {
-    mod = (await import(pathToFileURL(file).href)) as Record<string, unknown>;
+    mod = await importConfig(file, cwd);
   } catch (error) {
-    const hint = /\.[cm]?tsx?$/.test(file)
-      ? "\nFor a TypeScript file, try: npx tsx node_modules/opentrail/dist/cli.mjs <command> ..."
-      : "";
-    throw new Error(`Couldn't load ${file}: ${(error as Error).message}${hint}`);
+    throw new Error(`Couldn't load ${name}: ${(error as Error).message}`);
   }
-  const candidates = [mod.audit, mod.default, ...Object.values(mod)];
+  const fallback = mod.default as Record<string, unknown> | undefined;
+  const candidates = [mod.audit, fallback?.audit, fallback, mod, ...Object.values(mod)];
   const found = candidates.find(isInstance);
   if (!found) {
-    throw new Error(`${file} doesn't export an opentrail() instance. Export it as \`audit\` or as the default export.`);
+    throw new Error(`${name} doesn't export an opentrail() instance. Export it as \`audit\` or as the default export.`);
   }
   return found;
 }

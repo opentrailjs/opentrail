@@ -1,7 +1,7 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { dirname, join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
 import { run } from "../../src/cli/run";
 import { opentrail } from "../../src/opentrail";
@@ -180,10 +180,10 @@ export const audit = {
       expect(await run(["generate", "--config", "prisma.mjs", "--model", "Audit", "-o", "-"], wrong)).toBe(1);
       expect(await run(["guard", "--config", "kysely.mjs", "--provider", "pg", "-o", "-"], wrong)).toBe(1);
       const err = wrong.stderr.join("");
-      expect(err).toContain('--adapter is "drizzle", but the adapter in --config is "prisma". Leave out --adapter.');
-      expect(err).toContain('--provider is "pg", but the adapter in --config is for "mysql". Leave out --provider.');
-      expect(err).toContain('--model is "Audit", but the adapter in --config uses "TeamLog". Leave out --model.');
-      expect(err).toContain('--provider is "pg", but the adapter in --config is for "mssql". Leave out --provider.');
+      expect(err).toContain('--adapter is "drizzle", but the adapter in your config is "prisma". Leave out --adapter.');
+      expect(err).toContain('--provider is "pg", but the adapter in your config is for "mysql". Leave out --provider.');
+      expect(err).toContain('--model is "Audit", but the adapter in your config uses "TeamLog". Leave out --model.');
+      expect(err).toContain('--provider is "pg", but the adapter in your config is for "mssql". Leave out --provider.');
     });
 
     it("explains a missing file or a file with no instance", async () => {
@@ -235,12 +235,139 @@ describe("opentrail guard", () => {
   });
 });
 
+describe("finding the config", () => {
+  const src = join(__dirname, "../../src");
+  const SECRET = "a-secret-from-dotenv-of-at-least-32-chars";
+
+  afterEach(() => {
+    // The CLI loads .env into this process, as it would into its own.
+    delete process.env.OPENTRAIL_SECRET;
+    delete process.env.AUDIT_TABLE;
+  });
+
+  /** A project with these files, written under a new folder. */
+  function project(files: Record<string, string>) {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    for (const [name, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(cwd, name)), { recursive: true });
+      writeFileSync(join(cwd, name), text);
+    }
+    return cwd;
+  }
+
+  /** A TypeScript config that imports its database through a tsconfig path alias, with no extension. */
+  const app = (path: string) => ({
+    "tsconfig.json": `{
+  // Comments and trailing commas, as tsconfig allows.
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": { "strict": true, },
+}`,
+    "tsconfig.base.json": `{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["./src/*"], "#db": ["./src/db.ts"] } } }`,
+    "src/db.ts": `import { memoryAdapter } from ${JSON.stringify(join(src, "adapters/memory.ts"))};
+export const database: ReturnType<typeof memoryAdapter> = memoryAdapter();
+`,
+    "src/region.ts": `export const region: string = "eu";\n`,
+    [path]: `import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
+import { database } from "#db";
+import { region } from "@/region";
+export { region };
+export const audit = opentrail({ database, checkpoints: { delay: 0 } });
+`,
+    ".env": `OPENTRAIL_SECRET=${SECRET}\n`,
+  });
+
+  it.each([
+    "audit.ts",
+    "lib/audit.ts",
+    "src/lib/audit.ts",
+    "app/lib/audit.ts",
+    "utils/audit.ts",
+    "server/audit.ts",
+    "src/server/audit.ts",
+    "lib/server/audit.ts",
+    "audit/index.ts",
+  ])("finds %s by itself, with path aliases and the secret from .env", async (path) => {
+    const cwd = project(app(path));
+    const t = io(cwd);
+    expect(await run(["verify"], t)).toBe(0);
+    expect(t.stdout.join("")).toContain("no checkpoints yet");
+  });
+
+  it("reads .env.local before .env, and the shell's environment before both", async () => {
+    const config = `export const audit = { log() {}, options: { database: { id: "kysely", tableName: process.env.AUDIT_TABLE, schema: { provider: "pg" } } } };\n`;
+    const cwd = project({
+      "lib/audit.ts": config,
+      ".env": "AUDIT_TABLE=from_env\n",
+      ".env.local": "AUDIT_TABLE=from_env_local\n",
+    });
+    const local = io(cwd);
+    // generate uses the adapter in the config it found: Kysely SQL here, without --adapter.
+    expect(await run(["generate", "-o", "-"], local)).toBe(0);
+    expect(local.stdout.join("")).toContain('CREATE TABLE "from_env_local"');
+
+    delete process.env.AUDIT_TABLE;
+    rmSync(join(cwd, ".env.local"));
+    const env = io(cwd);
+    expect(await run(["generate", "-o", "-"], env)).toBe(0);
+    expect(env.stdout.join("")).toContain('CREATE TABLE "from_env"');
+
+    process.env.AUDIT_TABLE = "from_shell";
+    const shell = io(cwd);
+    expect(await run(["generate", "-o", "-"], shell)).toBe(0);
+    expect(shell.stdout.join("")).toContain('CREATE TABLE "from_shell"');
+  });
+
+  it("loads a config that imports server-only, as a Next.js app's does", async () => {
+    const cwd = project({
+      ...app("lib/audit.ts"),
+      "node_modules/server-only/package.json": JSON.stringify({
+        name: "server-only",
+        exports: { ".": { "react-server": "./empty.js", default: "./index.js" } },
+      }),
+      "node_modules/server-only/index.js":
+        'throw new Error("This module cannot be imported from a Client Component module. It should only be used from a Server Component.");\n',
+      "node_modules/server-only/empty.js": "",
+    });
+    const config = join(cwd, "lib/audit.ts");
+    writeFileSync(config, `import "server-only";\n${readFileSync(config, "utf8")}`);
+    const t = io(cwd);
+    expect(await run(["verify"], t)).toBe(0);
+  });
+
+  it("says where it looked when there is no config, and why one didn't load", async () => {
+    const none = io(project({}));
+    expect(await run(["verify"], none)).toBe(1);
+    const err = none.stderr.join("");
+    expect(err).toContain("Couldn't find your audit config");
+    expect(err).toContain("lib/audit.ts");
+    expect(err).toContain("--config");
+
+    const broken = project({ "lib/audit.ts": 'import { nothing } from "./missing";\nexport const audit = nothing;\n' });
+    const t = io(broken);
+    expect(await run(["verify"], t)).toBe(1);
+    expect(t.stderr.join("")).toMatch(/Couldn't load .*audit\.ts/);
+  });
+
+  it("prefers --config to the one it would find", async () => {
+    const cwd = project({
+      "lib/audit.mjs":
+        'export const audit = { log() {}, options: { database: { id: "kysely", tableName: "found", schema: { provider: "pg" } } } };\n',
+      "other.mjs":
+        'export default { log() {}, options: { database: { id: "kysely", tableName: "given", schema: { provider: "pg" } } } };\n',
+    });
+    const t = io(cwd);
+    expect(await run(["generate", "--config", "other.mjs", "-o", "-"], t)).toBe(0);
+    expect(t.stdout.join("")).toContain('CREATE TABLE "given"');
+  });
+});
+
 describe("opentrail checkpoint and verify", () => {
   const src = join(__dirname, "../../src");
   const config = `
 import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
 import { memoryAdapter } from ${JSON.stringify(join(src, "adapters/memory.ts"))};
-export const database = memoryAdapter();
+// The CLI imports this file itself, as a separate module: it shares the test's database through globalThis.
+export const database = ((globalThis.__cliShared ??= {})[decodeURIComponent(import.meta.url)] ??= memoryAdapter());
 export const audit = opentrail({
   database,
   secret: "a-checkpoint-secret-of-at-least-32-chars", checkpoints: { delay: 0 },
@@ -328,7 +455,7 @@ export const audit = opentrail({
     const t = io(cwd);
     expect(await run(["checkpoint"], t)).toBe(1);
     expect(await run(["verify", "--config", "plain.mjs"], t)).toBe(1);
-    expect(t.stderr.join("")).toContain("needs --config");
+    expect(t.stderr.join("")).toContain("Couldn't find your audit config");
     expect(t.stderr.join("")).toContain("needs checkpoints turned on");
   });
 });
@@ -338,7 +465,8 @@ describe("opentrail prune and export", () => {
   const config = `
 import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
 import { memoryAdapter } from ${JSON.stringify(join(src, "adapters/memory.ts"))};
-export const database = memoryAdapter();
+// The CLI imports this file itself, as a separate module: it shares the test's database through globalThis.
+export const database = ((globalThis.__cliShared ??= {})[decodeURIComponent(import.meta.url)] ??= memoryAdapter());
 export const audit = opentrail({ database, retention: { keep: "365d", maxEvents: 2 } });
 `;
 
@@ -581,7 +709,7 @@ describe("opentrail health", () => {
 import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
 import { memoryAdapter } from ${JSON.stringify(join(src, "adapters/memory.ts"))};
 import { definePlugin } from ${JSON.stringify(join(src, "plugin.ts"))};
-export const state = { fail: false };
+export const state = ((globalThis.__cliState ??= {})[decodeURIComponent(import.meta.url)] ??= { fail: false });
 const sink = (id) => definePlugin({
   id,
   sink: {
@@ -591,7 +719,8 @@ const sink = (id) => definePlugin({
     },
   },
 });
-export const database = memoryAdapter();
+// The CLI imports this file itself, as a separate module: it shares the test's database through globalThis.
+export const database = ((globalThis.__cliShared ??= {})[decodeURIComponent(import.meta.url)] ??= memoryAdapter());
 export const audit = opentrail({ database, plugins: [sink("webhook"), sink("siem")] });
 `;
 
@@ -626,11 +755,11 @@ export const audit = opentrail({ database, plugins: [sink("webhook"), sink("siem
     ]);
   });
 
-  it("needs --config, and says when there are no sinks", async () => {
+  it("needs the config, and says when there are no sinks", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
     const t = io(cwd);
     expect(await run(["health"], t)).toBe(1);
-    expect(t.stderr.join("")).toContain("health needs --config");
+    expect(t.stderr.join("")).toContain("Couldn't find your audit config");
     writeFileSync(
       join(cwd, "plain.mjs"),
       `import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
@@ -686,8 +815,9 @@ describe("opentrail erase", () => {
   const config = `
 import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
 import { memoryAdapter } from ${JSON.stringify(join(src, "adapters/memory.ts"))};
-export const database = memoryAdapter();
-export const audit = opentrail({ database, secret: "a-personal-data-secret-of-32-chars!", personalData: {} });
+// The CLI imports this file itself, as a separate module: it shares the test's database through globalThis.
+export const database = ((globalThis.__cliShared ??= {})[decodeURIComponent(import.meta.url)] ??= memoryAdapter());
+export const audit = opentrail({ database, secret: "a-personal-data-secret-of-32-chars!", personalData: { cacheTtl: 0 } });
 `;
 
   it("asks, erases and says so", async () => {

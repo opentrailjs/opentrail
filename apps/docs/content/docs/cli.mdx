@@ -6,6 +6,18 @@ icon: Terminal
 
 The `opentrail` package comes with a CLI. Run it from your project, where `opentrail` is installed.
 
+## Your config
+
+Most commands load your config, the file that exports your `opentrail()` instance as `audit` or as the default export. The CLI finds it by itself: it looks for `audit.ts` in the project, `lib/`, `utils/`, `server/` and `lib/server/`, then under `src/` and `app/` (`src/lib/audit.ts`, `app/lib/audit.ts`), and also takes `.js`, `.mjs`, `.tsx` and `audit/index.ts`. Anywhere else, pass its path with `--config`.
+
+It loads TypeScript as your app does:
+
+- imports through the `paths` of your `tsconfig.json` (`@/db`), including the configs it extends and references;
+- imports without a file extension;
+- `import "server-only"`, as a Next.js app's server files have.
+
+Before loading it, the CLI reads `.env.local`, then `.env`, so `OPENTRAIL_SECRET` and your database URL are there. A variable already set in your shell wins.
+
 <Run command="opentrail generate --adapter drizzle --provider pg" />
 
 For Drizzle it writes the `audit_event` table to `./audit-schema.ts`. Then run `drizzle-kit generate` as usual.
@@ -16,25 +28,19 @@ For [Kysely](/docs/kysely) (`--adapter kysely`) it writes the SQL that creates t
 
 | Flag             | Default                                       | Meaning                              |
 | ---------------- | --------------------------------------------- | ------------------------------------ |
-| `--adapter`      | the adapter in `--config`, else `drizzle`     | `drizzle`, `prisma` or `kysely`      |
-| `--provider`     | the adapter's database in `--config`          | `pg` (`postgresql` works too), `mysql` or `sqlite`, and `mssql` with Kysely and for `guard`. Required without `--config` |
-| `--table`        | the adapter's table in `--config`, else `audit_event` | Table name. With `--config`, it must match the adapter's `tableName` |
-| `--model`        | the adapter's in `--config`, else from the table name | Prisma model name            |
-| `--config`       |                                               | File that exports your `audit`, for plugin columns and tables. With it, a flag that differs from the adapter there is an error |
+| `--adapter`      | the adapter in your config, else `drizzle`    | `drizzle`, `prisma` or `kysely`      |
+| `--provider`     | the adapter's database in your config         | `pg` (`postgresql` works too), `mysql` or `sqlite`, and `mssql` with Kysely and for `guard`. Required without a config |
+| `--table`        | the adapter's table in your config, else `audit_event` | Table name. With a config, it must match the adapter's `tableName` |
+| `--model`        | the adapter's in your config, else from the table name | Prisma model name            |
+| `--config`       | the [config it finds](#your-config)           | File that exports your `audit`, when it isn't where the CLI looks. With a config, a flag that differs from the adapter there is an error |
 | `-o`, `--output` | `./audit-schema.ts`, `./audit-model.prisma` or `./audit-schema.sql` | File to write, or `-` for the terminal |
 | `--force`        |                                               | Overwrite an existing file           |
 
 ## Plugin columns and tables
 
-Some plugins need columns or tables of their own, such as the `audit_delivery` table every [sink](/docs/delivery) uses. Pass `--config` with the file that exports your `opentrail()` instance, as `audit` or as the default export. The CLI imports it and adds what your plugins need. It also writes for the adapter, database, Prisma model and table name your `database` uses, so no other flag is needed:
+Some plugins need columns or tables of their own, such as the `audit_delivery` table every [sink](/docs/delivery) uses. With [your config](#your-config), `generate` adds what your plugins need. It also writes for the adapter, database, Prisma model and table name your `database` uses, so no other flag is needed:
 
-<Run command="opentrail generate --config lib/audit.ts" />
-
-Node loads JavaScript files, and from Node 22.18 TypeScript files whose own imports name their files in full. For other TypeScript projects, run the CLI through [tsx](https://tsx.is):
-
-```sh
-npx tsx node_modules/opentrail/dist/cli.mjs generate --config lib/audit.ts
-```
+<Run command="opentrail generate" />
 
 Run the command again after adding a plugin, then create a migration.
 
@@ -55,6 +61,6 @@ Run the command again after adding a plugin, then create a migration.
 | `opentrail erase <id>` | Erases one person's details by deleting their key. Asks first. Takes `--reason`, `--ignore-holds` and `-y, --yes`. Needs `personalData` in the config |
 | `opentrail rewrap-keys` | Wraps every person's key with the first secret, so older secrets can be dropped. Needs `personalData` in the config |
 
-`migrate`, `checkpoint`, `verify`, `accept-late`, `prune`, `export`, `health`, `erase` and `rewrap-keys` need `--config`, the file that exports your `opentrail()` instance. Without a terminal to ask in, `migrate` and `erase` need `--yes`.
+`migrate`, `checkpoint`, `verify`, `accept-late`, `prune`, `export`, `health`, `erase` and `rewrap-keys` need [your config](#your-config). Without a terminal to ask in, `migrate` and `erase` need `--yes`.
 
 `migrate` is explained on [Kysely](/docs/kysely). `guard`, `checkpoint`, `verify` and `accept-late` are explained on [Tamper-evident log](/docs/tamper-evident), `prune` and `export` on [Retention and legal hold](/docs/retention), `health` on [Delivery](/docs/delivery#delivery-health), and `erase` and `rewrap-keys` on [Personal data and erasure](/docs/personal-data). With `retention` in the config, `guard` lets old events be deleted.

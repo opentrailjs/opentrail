@@ -289,6 +289,10 @@ importers:
         version: link:../../packages/opentrail
 
   packages/opentrail:
+    dependencies:
+      jiti:
+        specifier: ^2.7.0
+        version: 2.7.0
     devDependencies:
       '@confluentinc/kafka-javascript':
         specifier: ^1.11.1

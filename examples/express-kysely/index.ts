@@ -91,15 +91,15 @@ async function check(provider: Provider) {
       .addColumn("status", "varchar(16)", (c) => c.notNull())
       .execute();
 
-    // What a developer runs once: the command line tool creates the audit table.
+    // What a developer runs once: the command line tool finds audit.ts and creates the audit table.
     const env = { ...process.env, EXAMPLE_PROVIDER: provider, EXAMPLE_SQLITE_FILE: sqliteFile };
-    const output = execFileSync(process.execPath, [cli, "migrate", "--config", "audit.ts", "--yes"], {
+    const output = execFileSync(process.execPath, [cli, "migrate", "--yes"], {
       cwd: here,
       env,
       encoding: "utf8",
     });
     assert.match(output, /Done: ran \d+ statements\./);
-    const again = execFileSync(process.execPath, [cli, "migrate", "--config", "audit.ts", "--yes"], {
+    const again = execFileSync(process.execPath, [cli, "migrate", "--yes"], {
       cwd: here,
       env,
       encoding: "utf8",

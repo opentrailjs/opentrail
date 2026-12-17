@@ -44,7 +44,7 @@ const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/opentrai
 
 const plugins = [webhookSink({ url, secret: SECRET, batchSize: 2, retry: { base: 0 } })];
 
-// The tables the CLI writes with `opentrail generate --provider sqlite --config <file>`.
+// The tables the CLI writes with `opentrail generate --provider sqlite`, from the app's config.
 const schema = opentrailSchema({ plugins });
 const tables = {
   auditEvent: auditTable("sqlite", "audit_event", schema.fields),

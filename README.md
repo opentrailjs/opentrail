@@ -102,7 +102,7 @@ Everything ships in `opentrail`. Import what you use; the ORMs, Better Auth, Rea
 | `opentrail/explorer`    | `LogExplorer` and the headless `useLogExplorer` hook: search, filter, open and download events, plus a shadcn/ui version                                                                                                      |
 | `opentrail/test-utils`  | `runAdapterTests()`, the shared suite every adapter must pass                                                                                                                                                                 |
 
-The package also ships the `opentrail` CLI: `npx opentrail generate` writes the audit table for your schema, and with Kysely `npx opentrail migrate --config lib/audit.ts` creates it. `guard`, `checkpoint`, `verify`, `prune`, `export`, `health` and `erase` cover the append-only guard, signed checkpoints, retention, export, delivery health and erasure; see [the CLI page](https://opentrailjs.github.io/opentrail/docs/cli).
+The package also ships the `opentrail` CLI: `npx opentrail generate` writes the audit table for your schema, and with Kysely `npx opentrail migrate` creates it. `guard`, `checkpoint`, `verify`, `prune`, `export`, `health` and `erase` cover the append-only guard, signed checkpoints, retention, export, delivery health and erasure; see [the CLI page](https://opentrailjs.github.io/opentrail/docs/cli).
 
 ### Drizzle
 

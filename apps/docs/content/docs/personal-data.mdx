@@ -21,13 +21,13 @@ It needs [the secret](/docs/security#the-secret), which encrypts the people's ke
 
 To rotate the secret, put the new one first in the list: the first one encrypts new keys, and all of them are tried when reading. Then wrap the stored keys with the new secret:
 
-<Run command="opentrail rewrap-keys --config lib/audit.ts" />
+<Run command="opentrail rewrap-keys" />
 
 `audit.rewrapKeys()` does the same from code. It returns how many keys it checked and how many it rewrapped, and running it again changes nothing. Personal data no longer needs the old secret then; see [The secret](/docs/security#the-secret) for what else might.
 
 Personal data adds an `audit_subject_key` table. Create it with the CLI, then run your migration as usual:
 
-<Run command="opentrail generate --config lib/audit.ts" />
+<Run command="opentrail generate" />
 
 | `personalData` option | Default              | Meaning                                                                                       |
 | --------------------- | -------------------- | --------------------------------------------------------------------------------------------- |
@@ -68,7 +68,7 @@ await audit.erase("user_123", { reason: "Erasure request 2026-41" });
 
 Or from the command line, which asks first:
 
-<Run command="opentrail erase user_123 --config lib/audit.ts --reason 'Erasure request 2026-41'" />
+<Run command="opentrail erase user_123 --reason 'Erasure request 2026-41'" />
 
 Erasing logs a `personal_data.erased` event, with the reason. It works with `strictActions` without being declared. Erasing someone twice does nothing the second time.
 

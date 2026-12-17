@@ -1,4 +1,4 @@
-// lib/audit.ts in an app: the opentrail() instance, which `opentrail migrate --config` loads.
+// lib/audit.ts in an app: the opentrail() instance, which `opentrail migrate` finds and loads.
 import { defineActions, opentrail } from "opentrail";
 import { kyselyAdapter } from "opentrail/kysely";
 import { connect, type Provider } from "./db.ts";
