@@ -47,6 +47,7 @@ export function indexNames(tableName: string) {
     actor: identifier(`${tableName}_actor_idx`),
     action: identifier(`${tableName}_action_idx`),
     trace: identifier(`${tableName}_trace_idx`),
+    onBehalf: identifier(`${tableName}_on_behalf_idx`),
     idempotencyKey: identifier(`${tableName}_idempotency_key_idx`),
   };
 }
@@ -89,6 +90,7 @@ export function pgAuditTable(
       pgIndex(idx.actor).on(t.actorId, t.occurredAt.desc()),
       pgIndex(idx.action).on(t.action, t.occurredAt.desc()),
       pgIndex(idx.trace).on(t.traceId, t.occurredAt.desc()),
+      pgIndex(idx.onBehalf).on(t.onBehalfOf, t.occurredAt.desc()),
       pgUniqueIndex(idx.idempotencyKey).on(t.idempotencyKey),
     ],
   );
@@ -132,6 +134,7 @@ export function mysqlAuditTable(
       mysqlIndex(idx.actor).on(t.actorId, t.occurredAt),
       mysqlIndex(idx.action).on(t.action, t.occurredAt),
       mysqlIndex(idx.trace).on(t.traceId, t.occurredAt),
+      mysqlIndex(idx.onBehalf).on(t.onBehalfOf, t.occurredAt),
       mysqlUniqueIndex(idx.idempotencyKey).on(t.idempotencyKey),
     ],
   );
@@ -175,6 +178,7 @@ export function sqliteAuditTable(
       sqliteIndex(idx.actor).on(t.actorId, t.occurredAt),
       sqliteIndex(idx.action).on(t.action, t.occurredAt),
       sqliteIndex(idx.trace).on(t.traceId, t.occurredAt),
+      sqliteIndex(idx.onBehalf).on(t.onBehalfOf, t.occurredAt),
       sqliteUniqueIndex(idx.idempotencyKey).on(t.idempotencyKey),
     ],
   );

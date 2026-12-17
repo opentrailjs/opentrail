@@ -23,6 +23,10 @@ export interface ApiFeedQuery<A extends string = string> {
   targetId?: string;
   actorId?: string;
   actorType?: ActorType;
+  /** With `actorId`: also what others did for that actor. */
+  includeOnBehalfOf?: boolean;
+  /** What actors did for this person. */
+  onBehalfOf?: string;
   action?: A | readonly A[];
   organizationId?: string;
   traceId?: string;

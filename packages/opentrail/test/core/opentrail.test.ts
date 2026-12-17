@@ -391,6 +391,70 @@ describe("query", () => {
     expect(byOrg.events).toHaveLength(3);
   });
 
+  it("filters by whom the actor acted for", async () => {
+    const audit = opentrail({ database: memoryAdapter(), actions });
+    const agent = await audit.log({
+      action: "invoice.paid",
+      actor: { type: "agent", id: "agent_1", onBehalfOf: "u1" },
+      target: { type: "invoice", id: "inv_1" },
+    });
+    await audit.log({
+      action: "invoice.paid",
+      actor: { type: "user", id: "u1" },
+      target: { type: "invoice", id: "inv_2" },
+    });
+    expect((await audit.query({ onBehalfOf: "u1" })).events.map((e) => e.id)).toEqual([agent?.id]);
+    expect((await audit.query({ onBehalfOf: "U1" })).events).toEqual([]);
+    await expect(audit.query({ onBehalfOf: "" })).rejects.toMatchObject({ code: "INVALID_QUERY" });
+  });
+
+  it("reads a person's activity, what they did and what was done for them, in pages without gaps", async () => {
+    const audit = opentrail({ database: memoryAdapter(), actions });
+    const theirs: string[] = [];
+    for (let i = 0; i < 23; i++) {
+      // Their own events, an agent's and an admin's for them, and other people's, interleaved.
+      const actor =
+        i % 4 === 0
+          ? { type: "user" as const, id: "u1" }
+          : i % 4 === 1
+            ? { type: "agent" as const, id: "agent_1", onBehalfOf: "u1" }
+            : i % 4 === 2
+              ? { type: "user" as const, id: "admin_1", onBehalfOf: "u1" }
+              : { type: "user" as const, id: "u2" };
+      const e = await audit.log({ action: "invoice.paid", actor, target: { type: "invoice", id: `inv_${i}` } });
+      if (i % 4 !== 3) theirs.unshift(e?.id as string);
+    }
+    // One they did for themselves, on their own behalf, appears once.
+    const both = await audit.log({
+      action: "invoice.paid",
+      actor: { type: "user", id: "u1", onBehalfOf: "u1" },
+      target: { type: "invoice", id: "inv_both" },
+    });
+    theirs.unshift(both?.id as string);
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await audit.query({
+        actor: { id: "u1", includeOnBehalfOf: true },
+        limit: 4,
+        ...(cursor ? { cursor } : {}),
+      });
+      expect(page.events.length).toBeLessThanOrEqual(4);
+      seen.push(...page.events.map((e) => e.id));
+      cursor = page.nextCursor;
+    } while (cursor);
+    expect(seen).toEqual(theirs);
+    // The actor's type applies to what they did themselves: u1 is never an agent, so only what was done for them.
+    const asAgent = await audit.query({ actor: { id: "u1", type: "agent", includeOnBehalfOf: true }, limit: 100 });
+    expect(asAgent.events.map((e) => e.actor.onBehalfOf)).toEqual(Array(13).fill("u1"));
+    // With other filters, both halves keep them.
+    const one = await audit.query({
+      actor: { id: "u1", includeOnBehalfOf: true },
+      target: { type: "invoice", id: "inv_5" },
+    });
+    expect(one.events.map((e) => e.actor.id)).toEqual(["agent_1"]);
+  });
+
   it("caps the limit at 100 and defaults to 50", async () => {
     const audit = await seeded(120);
     expect((await audit.query()).events).toHaveLength(50);

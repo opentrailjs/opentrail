@@ -17,6 +17,8 @@ export interface ExplorerFilters {
   target?: { type: string; id: string; name?: string };
   /** Every event of one trace: an API call and the jobs it started. */
   traceId?: string;
+  /** What an agent or an admin did for one person. */
+  onBehalfOf?: string;
   /** For admins who read every organization. `authorize` still decides what they can read. */
   organizationId?: string;
   /** The first day to show, `"2026-12-01"`, in the viewer's time zone. */
@@ -50,6 +52,7 @@ export function explorerParams<A extends string = string>(filters: ExplorerFilte
   }
   if (filters.target?.type && filters.target.id) params.target = { type: filters.target.type, id: filters.target.id };
   if (filters.traceId) params.traceId = filters.traceId;
+  if (filters.onBehalfOf) params.onBehalfOf = filters.onBehalfOf;
   if (filters.organizationId?.trim()) params.organizationId = filters.organizationId.trim();
   const from = startOfDay(filters.from);
   const to = startOfDay(filters.to, 1);

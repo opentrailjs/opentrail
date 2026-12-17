@@ -641,6 +641,20 @@ describe("ownActivity", () => {
     expect(record?.actor).toEqual({ type: "user", id: abebe.user.id, name: "Abebe" });
   });
 
+  it("includes what an agent or an admin impersonating the user did for them, and no one else's", async () => {
+    const auth = {
+      api: { getSession: async () => ({ user: { id: "u_abebe", name: "Abebe" }, session: {} }) },
+    };
+    const feed = opentrail({ database: memoryAdapter(), authorize: ownActivity(auth) });
+    await feed.log({ action: "invoice.paid", actor: { type: "user", id: "u_abebe" } });
+    await feed.log({ action: "invoice.paid", actor: { type: "agent", id: "agent_1", onBehalfOf: "u_abebe" } });
+    await feed.log({ action: "invoice.paid", actor: { type: "user", id: "u_admin", onBehalfOf: "u_abebe" } });
+    await feed.log({ action: "invoice.paid", actor: { type: "agent", id: "agent_1", onBehalfOf: "u_sara" } });
+    const res = await feed.handler(new Request("https://app.example/api/audit/feed"));
+    const body = (await res.json()) as { events: { actor: { id: string } }[] };
+    expect(body.events.map((e) => e.actor.id)).toEqual(["u_admin", "agent_1", "u_abebe"]);
+  });
+
   it("names the admin, on the user's behalf, when an admin impersonates the user", async () => {
     const auth = {
       api: {

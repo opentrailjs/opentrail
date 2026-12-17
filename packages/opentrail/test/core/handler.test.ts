@@ -529,6 +529,86 @@ describe("per-user limit", () => {
   });
 });
 
+describe("what was done on someone's behalf", () => {
+  async function seeded(authorize: Authorize) {
+    const { audit, logger } = setup({ authorize });
+    await seed(audit);
+    // An agent and an admin acting for Alice, and an agent acting for Bob.
+    const agent = await audit.log({
+      action: "invoice.paid",
+      actor: { type: "agent", id: "agent_1", onBehalfOf: "u_alice" },
+      target: { type: "invoice", id: "3" },
+      organizationId: "org_a",
+    });
+    const admin = await audit.log({
+      action: "invoice.updated",
+      actor: { type: "user", id: "u_admin", onBehalfOf: "u_alice" },
+      target: { type: "invoice", id: "3" },
+      organizationId: "org_a",
+    });
+    const forBob = await audit.log({
+      action: "invoice.paid",
+      actor: { type: "agent", id: "agent_1", onBehalfOf: "u_bob" },
+      target: { type: "invoice", id: "4" },
+      organizationId: "org_b",
+    });
+    return { audit, logger, agent, admin, forBob };
+  }
+  const feed = async (audit: ReturnType<typeof setup>["audit"], path: string) => {
+    const res = await audit.handler(get(path));
+    return { status: res.status, body: res.status === 200 ? ((await res.json()) as FeedResponse) : undefined };
+  };
+
+  it("filters the feed by ?onBehalfOf=", async () => {
+    const { audit, agent, admin } = await seeded(() => ({ all: true }));
+    const { body } = await feed(audit, "/api/audit/feed?onBehalfOf=u_alice");
+    expect(body?.events.map((e) => e.id)).toEqual([admin?.id, agent?.id]);
+  });
+
+  it("reads a person's own events and those done for them, with includeOnBehalfOf from authorize", async () => {
+    const { audit, agent, admin, forBob } = await seeded(() => ({
+      actorId: "u_alice",
+      actorType: "user",
+      includeOnBehalfOf: true,
+    }));
+    const { body } = await feed(audit, "/api/audit/feed");
+    expect(body?.events.map((e) => e.actor.id)).toEqual(["u_admin", "agent_1", "u_alice", "u_alice"]);
+    expect((await audit.handler(get(`/api/audit/events/${agent?.id}`))).status).toBe(200);
+    expect((await audit.handler(get(`/api/audit/events/${admin?.id}`))).status).toBe(200);
+    expect((await audit.handler(get(`/api/audit/events/${forBob?.id}`))).status).toBe(404);
+    // Filters narrow inside it; another person's events stay out.
+    const paid = await feed(audit, "/api/audit/feed?action=invoice.paid");
+    expect(paid.body?.events.map((e) => e.actor.id)).toEqual(["agent_1", "u_alice"]);
+    expect((await feed(audit, "/api/audit/feed?actorId=u_bob")).status).toBe(403);
+    expect((await feed(audit, "/api/audit/feed?onBehalfOf=u_bob")).body?.events).toEqual([]);
+  });
+
+  it("doesn't let a request widen the scope with ?includeOnBehalfOf=", async () => {
+    const { audit } = await seeded(() => ({ actorId: "u_alice" }));
+    const { body } = await feed(audit, "/api/audit/feed?actorId=u_alice&includeOnBehalfOf=true");
+    expect(body?.events.map((e) => e.actor.id)).toEqual(["u_alice", "u_alice"]);
+  });
+
+  it("takes ?includeOnBehalfOf= with an actorId, when the scope allows the read", async () => {
+    const { audit, agent } = await seeded(() => ({ organizationId: "org_a" }));
+    const { body } = await feed(audit, "/api/audit/feed?actorId=u_alice&includeOnBehalfOf=true&action=invoice.paid");
+    expect(body?.events.map((e) => e.id)).toContain(agent?.id);
+    expect((await feed(audit, "/api/audit/feed?includeOnBehalfOf=true")).status).toBe(400);
+    expect((await feed(audit, "/api/audit/feed?actorId=u_alice&includeOnBehalfOf=yes")).status).toBe(400);
+  });
+
+  it("answers 500 for includeOnBehalfOf without an actorId, or that isn't true or false", async () => {
+    for (const result of [
+      { organizationId: "org_a", includeOnBehalfOf: true },
+      { actorId: "u_alice", includeOnBehalfOf: "yes" },
+    ]) {
+      const { audit, logger } = await seeded(() => result as never);
+      expect((await audit.handler(get("/api/audit/feed"))).status).toBe(500);
+      expect(logger.warn).toHaveBeenCalled();
+    }
+  });
+});
+
 describe("explorer filters", () => {
   it("searches and filters by outcome inside the forced organization", async () => {
     const { audit } = setup({ authorize: () => ({ organizationId: "org_a" }) });

@@ -763,8 +763,9 @@ export function betterAuthContext(auth: SessionReader) {
 
 /**
  * An `authorize` for apps where each person only sees their own activity:
- * every feed read is limited to events the signed-in user did, and a
- * signed-out request gets 403. Pass `{ organization: true }` to also keep the
+ * every feed read is limited to events the signed-in user did, or that an
+ * agent or an admin impersonating them did for them, and a signed-out
+ * request gets 403. Pass `{ organization: true }` to also keep the
  * reads inside the user's active organization. The signed-in user is the
  * `viewer`: the actor of the `audit_log.exported` event each download logs.
  *
@@ -782,10 +783,11 @@ export function ownActivity(auth: SessionReader, options: { organization?: boole
       return {
         actorId: session.user.id,
         actorType: "user",
+        includeOnBehalfOf: true,
         organizationId: session.session?.activeOrganizationId,
         viewer,
       };
     }
-    return { actorId: session.user.id, actorType: "user", viewer };
+    return { actorId: session.user.id, actorType: "user", includeOnBehalfOf: true, viewer };
   };
 }

@@ -145,6 +145,7 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
       if (q.actions !== undefined) where.push(inArray(table.action, q.actions));
       if (q.organizationId !== undefined) where.push(eq(table.organizationId, q.organizationId));
       if (q.traceId !== undefined) where.push(eq(table.traceId, q.traceId));
+      if (q.onBehalfOf !== undefined) where.push(eq(table.onBehalfOf, q.onBehalfOf));
       if (q.outcome !== undefined) where.push(eq(table.outcome, q.outcome));
       if (q.search !== undefined) {
         const pattern = searchPattern(q.search);

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FeedClient, FeedParams } from "../client";
-import { OpentrailClientError } from "../client";
+import { feedSearchParams, OpentrailClientError } from "../client";
 import type { ActionMap, AuditEvent } from "../index";
 
 export interface UseActivityOptions<A extends string = string> extends Omit<FeedParams<A>, "cursor"> {
@@ -46,19 +46,8 @@ const isAbort = (err: unknown) => err instanceof Error && err.name === "AbortErr
 export function useActivity<A extends string = string>(options: UseActivityOptions<A>): UseActivityResult<A> {
   const { client, refreshInterval, enabled = true, ...params } = options;
   // Re-run when the filters change, not when the caller passes a new object with the same values.
-  const key = JSON.stringify([
-    client.baseURL,
-    params.target,
-    params.actor,
-    params.action,
-    params.organizationId,
-    params.traceId,
-    params.outcome,
-    params.search?.trim(),
-    params.from instanceof Date ? params.from.toISOString() : params.from,
-    params.to instanceof Date ? params.to.toISOString() : params.to,
-    params.limit,
-  ]);
+  // The key is the query string the client sends, so every filter counts, a new one too.
+  const key = `${client.baseURL}?${feedSearchParams(params).toString()}`;
   // biome-ignore lint/correctness/useExhaustiveDependencies: `key` stands for `params`.
   const query = useMemo(() => params, [key]);
 

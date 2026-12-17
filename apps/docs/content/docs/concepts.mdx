@@ -127,7 +127,7 @@ const next = await audit.query({ target: { type: "invoice", id }, cursor: nextCu
 const one = await audit.get(eventId);
 ```
 
-Events come newest first. Filter by target, actor, action, organization, trace, outcome, text and time. `from` is inclusive and `to` is exclusive.
+Events come newest first. Filter by target, actor, whom the actor acted for, action, organization, trace, outcome, text and time. `from` is inclusive and `to` is exclusive.
 
 `audit.query()` reads every event: it doesn't run `authorize`. To read as the person making a request, in a Server Component for example, use [`audit.api.feed({ headers })`](/docs/feed#reading-on-the-server), which reads only what they may read.
 
@@ -135,7 +135,11 @@ Events come newest first. Filter by target, actor, action, organization, trace, 
 const steps = await audit.query({ traceId: event.context?.traceId }); // every event of one piece of work
 const failed = await audit.query({ outcome: "failure" }); // only failures
 const found = await audit.query({ search: "inv-001" }); // in the action, actor and target ids and names
+const forAbebe = await audit.query({ onBehalfOf: "u_abebe" }); // what agents and admins did for one person
+const abebe = await audit.query({ actor: { id: "u_abebe", includeOnBehalfOf: true } }); // what they did, and what was done for them
 ```
+
+`includeOnBehalfOf` is for a person's own history: an agent sending an invoice for them, or an admin impersonating them, is part of it. `actor.type` applies to what they did themselves. Opentrail reads it as two queries, one by `actor.id` and one by `onBehalfOf`, and pages through both together, so an adapter only filters by one column at a time.
 
 `search` ignores case and takes up to 100 characters. Letters beyond A to Z and accents compare as your database compares them: see [how each database compares letters](/docs/explorer#how-each-database-compares-letters).
 

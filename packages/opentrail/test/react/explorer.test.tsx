@@ -66,6 +66,7 @@ describe("explorerParams", () => {
       actor: { id: "u_1", name: "Ann" },
       target: { type: "invoice", id: "inv_1", name: "INV-1" },
       traceId: "t1",
+      onBehalfOf: "u_2",
       organizationId: " org_a ",
       from: "2026-12-01",
       to: "2026-12-31",
@@ -77,6 +78,7 @@ describe("explorerParams", () => {
       actor: { id: "u_1" },
       target: { type: "invoice", id: "inv_1" },
       traceId: "t1",
+      onBehalfOf: "u_2",
       organizationId: "org_a",
       from: new Date(2026, 11, 1),
       to: new Date(2027, 0, 1),
@@ -154,6 +156,29 @@ describe("LogExplorer", () => {
     fireEvent.click(screen.getByText("Only this record"));
     await waitFor(() => expect(rows()).toHaveLength(1));
     expect(screen.getByText(/Record: INV-1/)).toBeTruthy();
+  });
+
+  it("narrows to what was done for the person an agent acted for", async () => {
+    const { audit, client } = await setup(() => ({ organizationId: "org_a" }));
+    await audit.log({
+      action: "invoice.paid",
+      actor: { type: "agent", id: "agent_1", onBehalfOf: "u_abebe" },
+      target: { type: "invoice", id: "inv_2" },
+      organizationId: "org_a",
+    });
+    render(<LogExplorer client={client} searchDelay={0} />);
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    // The plain event has no such button.
+    fireEvent.click(within(rows()[1] as HTMLElement).getByRole("button"));
+    expect(
+      within(screen.getByRole("region", { name: "Event details" })).queryByText("Done for this person"),
+    ).toBeNull();
+    fireEvent.click(within(rows()[0] as HTMLElement).getByRole("button"));
+    fireEvent.click(within(screen.getByRole("region", { name: "Event details" })).getByText("Done for this person"));
+    await waitFor(() => expect(rows()).toHaveLength(1));
+    expect(screen.getByText(/For: u_abebe/)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("Remove filter: For: u_abebe"));
+    await waitFor(() => expect(rows()).toHaveLength(4));
   });
 
   it("moves focus to the details it opens, named in the row's aria-controls, and back when they close", async () => {

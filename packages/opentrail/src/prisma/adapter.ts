@@ -63,6 +63,7 @@ function sqliteSearch(
   equal("actorId", q.actorId);
   equal("organizationId", q.organizationId);
   equal("traceId", q.traceId);
+  equal("onBehalfOf", q.onBehalfOf);
   equal("outcome", q.outcome);
   if (q.actions !== undefined) {
     where.push(q.actions.length === 0 ? "0 = 1" : `${column("action")} IN (${q.actions.map(() => "?").join(", ")})`);
@@ -241,6 +242,7 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       if (q.actions !== undefined) and.push({ action: { in: q.actions } });
       if (q.organizationId !== undefined) and.push({ organizationId: q.organizationId });
       if (q.traceId !== undefined) and.push({ traceId: q.traceId });
+      if (q.onBehalfOf !== undefined) and.push({ onBehalfOf: q.onBehalfOf });
       if (q.outcome !== undefined) and.push({ outcome: q.outcome });
       if (q.search !== undefined) {
         if (provider === "sqlite") {

@@ -168,6 +168,27 @@ describe("audit.api", () => {
     await expect(audit.api.feed({ headers: {} })).rejects.toMatchObject({ status: 403 });
   });
 
+  it("filters by whom the actor acted for, and reads a person's history with what was done for them", async () => {
+    const audit = setup();
+    const own = await audit.log({
+      action: "invoice.paid",
+      actor: { type: "user", id: "u_1" },
+      organizationId: "team_a",
+    });
+    const agent = await audit.log({
+      action: "invoice.paid",
+      actor: { type: "agent", id: "agent_1", onBehalfOf: "u_1" },
+      organizationId: "team_a",
+    });
+    const headers = { "x-team": "team_a" };
+    const forThem = await audit.api.feed({ headers, query: { onBehalfOf: "u_1" } });
+    expect(forThem.events.map((e) => e.id)).toEqual([agent?.id]);
+    const history = await audit.api.feed({ headers, query: { actorId: "u_1", includeOnBehalfOf: true } });
+    expect(history.events.map((e) => e.id)).toEqual([agent?.id, own?.id]);
+    const onlyOwn = await audit.api.feed({ headers, query: { actorId: "u_1", includeOnBehalfOf: false } });
+    expect(onlyOwn.events.map((e) => e.id)).toEqual([own?.id]);
+  });
+
   it("has no api for an endpoint that isn't there", () => {
     const audit = setup();
     expect(Object.keys(audit.api).sort()).toEqual(["actions", "counts", "event", "export", "feed", "note"]);

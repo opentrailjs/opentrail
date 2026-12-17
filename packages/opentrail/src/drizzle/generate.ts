@@ -175,6 +175,7 @@ export const ${v} = pgTable(
     index("${identifier(`${t}_actor_idx`)}").on(t.actorId, t.occurredAt.desc()),
     index("${identifier(`${t}_action_idx`)}").on(t.action, t.occurredAt.desc()),
     index("${identifier(`${t}_trace_idx`)}").on(t.traceId, t.occurredAt.desc()),
+    index("${identifier(`${t}_on_behalf_idx`)}").on(t.onBehalfOf, t.occurredAt.desc()),
     uniqueIndex("${identifier(`${t}_idempotency_key_idx`)}").on(t.idempotencyKey),${extraIndexes(t, x, c)}
   ],
 );
@@ -215,6 +216,7 @@ export const ${v} = mysqlTable(
     index("${identifier(`${t}_actor_idx`)}").on(t.actorId, t.occurredAt),
     index("${identifier(`${t}_action_idx`)}").on(t.action, t.occurredAt),
     index("${identifier(`${t}_trace_idx`)}").on(t.traceId, t.occurredAt),
+    index("${identifier(`${t}_on_behalf_idx`)}").on(t.onBehalfOf, t.occurredAt),
     uniqueIndex("${identifier(`${t}_idempotency_key_idx`)}").on(t.idempotencyKey),${extraIndexes(t, x, c)}
   ],
 );
@@ -254,6 +256,7 @@ export const ${v} = sqliteTable(
     index("${identifier(`${t}_actor_idx`)}").on(t.actorId, t.occurredAt),
     index("${identifier(`${t}_action_idx`)}").on(t.action, t.occurredAt),
     index("${identifier(`${t}_trace_idx`)}").on(t.traceId, t.occurredAt),
+    index("${identifier(`${t}_on_behalf_idx`)}").on(t.onBehalfOf, t.occurredAt),
     uniqueIndex("${identifier(`${t}_idempotency_key_idx`)}").on(t.idempotencyKey),${extraIndexes(t, x, c)}
   ],
 );

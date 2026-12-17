@@ -25,6 +25,7 @@ function matches(e: AdapterRow, q: NormalizedQuery): boolean {
   if (q.actions !== undefined && !q.actions.includes(e.action)) return false;
   if (q.organizationId !== undefined && e.organizationId !== q.organizationId) return false;
   if (q.traceId !== undefined && e.traceId !== q.traceId) return false;
+  if (q.onBehalfOf !== undefined && e.onBehalfOf !== q.onBehalfOf) return false;
   if (q.outcome !== undefined && e.outcome !== q.outcome) return false;
   if (q.search !== undefined) {
     const needle = q.search.toLowerCase();

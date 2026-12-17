@@ -69,6 +69,25 @@ describe("the feed as Better Auth endpoints", () => {
     }
   });
 
+  it('shows each person what an agent or an admin did for them, with access "own"', async () => {
+    const t = await setup(true);
+    const abebe = await t.person("abebe@example.com", "Abebe");
+    const agent = await t.audit.log({
+      action: "invoice.paid",
+      actor: { type: "agent", id: "agent_1", onBehalfOf: abebe.id },
+      target: { type: "invoice", id: "inv_1" },
+    });
+    await t.audit.log({
+      action: "invoice.paid",
+      actor: { type: "agent", id: "agent_1", onBehalfOf: "someone_else" },
+      target: { type: "invoice", id: "inv_2" },
+    });
+    const { data } = await t.authClient.audit.feed({ fetchOptions: { headers: abebe.headers } });
+    expect(data?.events[0]?.id).toBe(agent?.id);
+    expect(data?.events.every((e) => e.actor.id === abebe.id || e.actor.onBehalfOf === abebe.id)).toBe(true);
+    expect((await t.feedClient(abebe.headers).event(agent?.id as string)).event.id).toBe(agent?.id);
+  });
+
   it("answers 401 to a request without a session", async () => {
     const t = await setup(true);
     await t.person("abebe@example.com", "Abebe");

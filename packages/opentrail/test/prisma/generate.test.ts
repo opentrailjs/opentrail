@@ -18,6 +18,7 @@ describe("generatePrismaModel", () => {
     const source = generatePrismaModel({ provider: "pg" });
     expect(source).toContain('traceId        String?  @map("trace_id")');
     expect(source).toContain('@@index([traceId, occurredAt(sort: Desc)], map: "audit_event_trace_idx")');
+    expect(source).toContain('@@index([onBehalfOf, occurredAt(sort: Desc)], map: "audit_event_on_behalf_idx")');
     expect(source).toContain('@@unique([idempotencyKey], map: "audit_event_idempotency_key_idx")');
     expect(generatePrismaModel({ provider: "mysql" })).toMatch(
       /idempotencyKey\s+String\?\s+@map\("idempotency_key"\) @db\.VarChar\(255\)/,

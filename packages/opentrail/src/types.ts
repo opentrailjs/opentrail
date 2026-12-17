@@ -120,6 +120,8 @@ export interface NormalizedQuery {
   targetId?: string;
   actorType?: ActorType;
   actorId?: string;
+  /** Events an actor did for this person, from `actor.onBehalfOf`. */
+  onBehalfOf?: string;
   actions?: string[];
   organizationId?: string;
   /** Events of one trace, from `context.traceId`. */

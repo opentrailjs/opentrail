@@ -20,6 +20,7 @@ export function exactMatch(q: NormalizedQuery, e: StoredEvent): boolean {
   if (q.targetType !== undefined && e.targetType !== q.targetType) return false;
   if (q.targetId !== undefined && e.targetId !== q.targetId) return false;
   if (q.traceId !== undefined && e.traceId !== q.traceId) return false;
+  if (q.onBehalfOf !== undefined && e.onBehalfOf !== q.onBehalfOf) return false;
   if (q.actions !== undefined && !q.actions.includes(e.action)) return false;
   if (q.outcome !== undefined && e.outcome !== q.outcome) return false;
   return true;

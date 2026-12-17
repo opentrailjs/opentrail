@@ -294,6 +294,7 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
       if (q.actions !== undefined) qb = qb.where(col("action"), "in", q.actions);
       if (q.organizationId !== undefined) qb = qb.where(col("organizationId"), "=", q.organizationId);
       if (q.traceId !== undefined) qb = qb.where(col("traceId"), "=", q.traceId);
+      if (q.onBehalfOf !== undefined) qb = qb.where(col("onBehalfOf"), "=", q.onBehalfOf);
       if (q.outcome !== undefined) qb = qb.where(col("outcome"), "=", q.outcome);
       if (q.search !== undefined) {
         const pattern = searchPattern(q.search);

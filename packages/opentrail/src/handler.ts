@@ -18,7 +18,10 @@ export interface HandlerQuery {
   /** `"feed"`, `"event"`, `"export"`, `"actions"`, or the key of a plugin endpoint. */
   endpoint: string;
   target?: { type: string; id: string };
-  actor?: { id: string; type?: ActorType };
+  /** With `includeOnBehalfOf`, from `?includeOnBehalfOf=true`: also what others did for this actor. */
+  actor?: { id: string; type?: ActorType; includeOnBehalfOf?: boolean };
+  /** What actors did for this person, from `?onBehalfOf=`. */
+  onBehalfOf?: string;
   action?: string[];
   organizationId?: string;
   /** Events of one trace. */
@@ -66,6 +69,12 @@ export type AuthorizeResult =
       organizationId?: string | number | bigint | null | undefined;
       actorId?: string | number | bigint | null | undefined;
       actorType?: ActorType | undefined;
+      /**
+       * With `actorId`: also what others did for that actor, with it as
+       * `actor.onBehalfOf`, such as an agent or an admin impersonating them.
+       * `actorType` applies to what they did themselves.
+       */
+      includeOnBehalfOf?: boolean | undefined;
       /** `true` reads every organization. Never together with an id. */
       all?: boolean | undefined;
       /**
@@ -95,8 +104,8 @@ export type Authorize = (request: Request, query: HandlerQuery) => MaybePromise<
 /** The scope `authorize` allowed. Endpoints must keep every read inside it. */
 export interface AccessScope {
   organizationId?: string;
-  /** Set when `authorize` limited reads to one actor's own events. */
-  actor?: { id: string; type?: ActorType };
+  /** Set when `authorize` limited reads to one actor's own events, and with `includeOnBehalfOf` those done for them. */
+  actor?: { id: string; type?: ActorType; includeOnBehalfOf?: boolean };
   /** Who is reading, when `authorize` said. */
   viewer?: Actor;
   /** Parts of each event this reader doesn't see. `hideFields(event, scope.hide)` leaves them out. */
@@ -106,7 +115,8 @@ export interface AccessScope {
 /** A query a plugin endpoint runs. The scope from `authorize` is applied for it. */
 export interface ScopedQuery {
   target?: { type: string; id: string };
-  actor?: { id: string; type?: ActorType };
+  actor?: { id: string; type?: ActorType; includeOnBehalfOf?: boolean };
+  onBehalfOf?: string;
   action?: string | string[];
   organizationId?: string;
   traceId?: string;
@@ -242,10 +252,19 @@ function parseQuery(url: URL, endpoint: string, params: Record<string, string>):
     throw new BadRequest(`actorType must be one of ${ACTOR_TYPES.join(", ")}.`);
   }
   if (actorType !== undefined && actorId === undefined) throw new BadRequest("actorType needs actorId.");
+  const includeOnBehalfOf = text("includeOnBehalfOf");
+  if (includeOnBehalfOf !== undefined && includeOnBehalfOf !== "true" && includeOnBehalfOf !== "false") {
+    throw new BadRequest("includeOnBehalfOf must be true or false.");
+  }
+  if (includeOnBehalfOf !== undefined && actorId === undefined)
+    throw new BadRequest("includeOnBehalfOf needs actorId.");
   if (actorId !== undefined) {
     q.actor = { id: actorId };
     if (actorType !== undefined) q.actor.type = actorType as ActorType;
+    if (includeOnBehalfOf === "true") q.actor.includeOnBehalfOf = true;
   }
+  const onBehalfOf = text("onBehalfOf");
+  if (onBehalfOf !== undefined) q.onBehalfOf = onBehalfOf;
   const actions = sp.getAll("action").filter((a) => a !== "");
   if (actions.length > MAX_ACTIONS) throw new BadRequest(`At most ${MAX_ACTIONS} actions.`);
   if (actions.length > 0) q.action = actions;
@@ -307,7 +326,7 @@ function matchPath(pattern: string, path: string): Record<string, string> | unde
   return params;
 }
 
-const SCOPE_KEYS = ["organizationId", "actorId", "actorType", "all", "viewer", "hide"];
+const SCOPE_KEYS = ["organizationId", "actorId", "actorType", "includeOnBehalfOf", "all", "viewer", "hide"];
 
 /** What an export record says about the export. */
 export interface ExportDetails {
@@ -385,7 +404,7 @@ function toScope(result: AuthorizeResult): AccessScope | undefined {
     throw new OpentrailError("CONFIG", "authorize returned an all that is not true or false.");
   }
   if (all === true) {
-    const limits = ["organizationId", "actorId", "actorType"].filter(
+    const limits = ["organizationId", "actorId", "actorType", "includeOnBehalfOf"].filter(
       (k) => (result as Record<string, unknown>)[k] !== undefined,
     );
     if (limits.length > 0) {
@@ -419,15 +438,22 @@ function toScope(result: AuthorizeResult): AccessScope | undefined {
   } else if (result.actorType !== undefined) {
     throw new OpentrailError("CONFIG", "authorize returned an actorType without an actorId.");
   }
+  const include = (result as { includeOnBehalfOf?: unknown }).includeOnBehalfOf;
+  if (include !== undefined && typeof include !== "boolean") {
+    throw new OpentrailError("CONFIG", "authorize returned an includeOnBehalfOf that is not true or false.");
+  }
+  if (include === true) {
+    if (!scope.actor) throw new OpentrailError("CONFIG", "authorize returned includeOnBehalfOf without an actorId.");
+    scope.actor.includeOnBehalfOf = true;
+  }
   // `{}` or `{ all: false }`: nothing allowed. Only `{ all: true }` reads everything.
   if (scope.organizationId === undefined && scope.actor === undefined) return undefined;
   return scope;
 }
 
-function applyScope<Q extends { organizationId?: string; actor?: { id: string; type?: ActorType } }>(
-  q: Q,
-  scope: AccessScope,
-): Q {
+function applyScope<
+  Q extends { organizationId?: string; actor?: { id: string; type?: ActorType; includeOnBehalfOf?: boolean } },
+>(q: Q, scope: AccessScope): Q {
   let out = q;
   if (scope.organizationId !== undefined) out = { ...out, organizationId: scope.organizationId };
   if (scope.actor !== undefined) out = { ...out, actor: { ...scope.actor } };
@@ -452,8 +478,10 @@ function outsideScope(query: HandlerQuery, scope: AccessScope): boolean {
 function inScope(event: AuditEvent, scope: AccessScope): boolean {
   if (scope.organizationId !== undefined && event.organizationId !== scope.organizationId) return false;
   if (scope.actor !== undefined) {
-    if (event.actor.id !== scope.actor.id) return false;
-    if (scope.actor.type !== undefined && event.actor.type !== scope.actor.type) return false;
+    const own =
+      event.actor.id === scope.actor.id && (scope.actor.type === undefined || event.actor.type === scope.actor.type);
+    const forThem = scope.actor.includeOnBehalfOf === true && event.actor.onBehalfOf === scope.actor.id;
+    if (!own && !forThem) return false;
   }
   return true;
 }
@@ -462,6 +490,7 @@ function toScopedQuery(q: HandlerQuery): ScopedQuery {
   const out: ScopedQuery = {};
   if (q.target) out.target = q.target;
   if (q.actor) out.actor = q.actor;
+  if (q.onBehalfOf !== undefined) out.onBehalfOf = q.onBehalfOf;
   if (q.action) out.action = q.action;
   if (q.organizationId !== undefined) out.organizationId = q.organizationId;
   if (q.traceId !== undefined) out.traceId = q.traceId;

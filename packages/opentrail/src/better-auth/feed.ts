@@ -17,7 +17,8 @@ export interface FeedSession {
 
 /**
  * Who reads what at the plugin's feed endpoints:
- * - `"own"`, the default: each person their own activity.
+ * - `"own"`, the default: each person their own activity, with what an
+ *   agent or an admin impersonating them did for them.
  * - `"organization"`: everything in the person's active organization, and
  *   nothing without one.
  * - A function of the session and the request's query, returning what
@@ -39,6 +40,9 @@ export interface FeedQuery {
   targetId?: string;
   actorId?: string;
   actorType?: string;
+  /** `"true"` with `actorId`: also what others did for that actor. */
+  includeOnBehalfOf?: boolean | "true" | "false";
+  onBehalfOf?: string;
   action?: string | string[];
   organizationId?: string;
   traceId?: string;
@@ -110,7 +114,8 @@ function authorizeFor(access: FeedAccess, session: FeedSession): Authorize {
       const organizationId = session.session.activeOrganizationId;
       return organizationId ? { organizationId, viewer } : false;
     }
-    return { actorId: session.user.id, actorType: "user", viewer };
+    // Their activity includes what an agent or an impersonating admin did for them.
+    return { actorId: session.user.id, actorType: "user", includeOnBehalfOf: true, viewer };
   };
 }
 

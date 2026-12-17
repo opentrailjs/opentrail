@@ -79,6 +79,7 @@ import { fromStoredEvent, toStoredEvent } from "./stored";
 import type {
   Actor,
   ActorType,
+  AdapterQueryResult,
   AuditEvent,
   Changes,
   ContextHeaderStatus,
@@ -258,7 +259,14 @@ type AnyLogInput<O> =
 
 export interface QueryInput<A extends string = string> {
   target?: { type: string; id: string };
-  actor?: { id: string; type?: ActorType };
+  /**
+   * What one actor did. With `includeOnBehalfOf`, also what others did for
+   * them, with this id as `actor.onBehalfOf`: an agent, or an admin
+   * impersonating them. `type` applies to what they did themselves.
+   */
+  actor?: { id: string; type?: ActorType; includeOnBehalfOf?: boolean };
+  /** What actors did for this person: events with it as `actor.onBehalfOf`. */
+  onBehalfOf?: string;
   action?: A | A[];
   organizationId?: string;
   /** Every event of one piece of work: an API call and the queue jobs it started. */
@@ -846,6 +854,32 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     return pd ? pd.decrypt(events, opts?.tx) : events;
   }
 
+  /**
+   * What one person did, or others did for them: the events with their id as
+   * the actor, and those with it as `onBehalfOf`, read as two queries and
+   * merged by id. Each reads a full page from the same cursor, so the newest
+   * `limit` of the two together are the page, and its last id the next
+   * cursor. Adapters only ever see plain filters.
+   */
+  async function personQuery(q: NormalizedQuery): Promise<AdapterQueryResult> {
+    const { actorId, actorType, ...rest } = q;
+    const [own, forThem] = await Promise.all([
+      adapter.query({ ...rest, actorId: actorId as string, ...(actorType ? { actorType } : {}) }),
+      // An onBehalfOf filter of the query's own still applies to both.
+      rest.onBehalfOf === undefined || rest.onBehalfOf === actorId
+        ? adapter.query({ ...rest, onBehalfOf: actorId as string })
+        : Promise.resolve<AdapterQueryResult>({ events: [] }),
+    ]);
+    const byId = new Map<string, StoredEvent>();
+    for (const e of [...own.events, ...forThem.events]) byId.set(e.id, e);
+    const all = [...byId.values()].sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+    const events = all.slice(0, q.limit);
+    const more = all.length > q.limit || own.nextCursor !== undefined || forThem.nextCursor !== undefined;
+    const last = events[events.length - 1];
+    // Every event of either half newer than `last` is on this page, so the next one starts there.
+    return more && last ? { events, nextCursor: last.id } : { events };
+  }
+
   function normalizeQuery(q: QueryInput<string>): NormalizedQuery {
     const bad = (msg: string): never => {
       throw new OpentrailError("INVALID_QUERY", msg);
@@ -867,6 +901,13 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       const actions = Array.isArray(q.action) ? q.action : [q.action];
       if (actions.length === 0) bad("action list is empty.");
       out.actions = actions;
+    }
+    if (q.onBehalfOf !== undefined) {
+      if (!isNonEmptyString(q.onBehalfOf)) bad("onBehalfOf must be a non-empty string.");
+      out.onBehalfOf = q.onBehalfOf;
+    }
+    if (q.actor?.includeOnBehalfOf !== undefined && typeof q.actor.includeOnBehalfOf !== "boolean") {
+      bad("actor.includeOnBehalfOf must be true or false.");
     }
     if (q.organizationId !== undefined) out.organizationId = q.organizationId;
     if (q.traceId !== undefined) {
@@ -1070,7 +1111,9 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       }
     },
     async query(q = {}) {
-      const result = await adapter.query(normalizeQuery(q as QueryInput<string>));
+      const input = q as QueryInput<string>;
+      const normalized = normalizeQuery(input);
+      const result = input.actor?.includeOnBehalfOf ? await personQuery(normalized) : await adapter.query(normalized);
       const out: QueryResult<ActionName<O>> = {
         events: await readable(result.events.map((e) => fromStoredEvent<ActionName<O>>(e))),
       };

@@ -32,6 +32,7 @@ const textOnly = () =>
             (q.actions === undefined || q.actions.includes(r.action)) &&
             (q.organizationId === undefined || r.organizationId === q.organizationId) &&
             (q.traceId === undefined || r.traceId === q.traceId) &&
+            (q.onBehalfOf === undefined || r.onBehalfOf === q.onBehalfOf) &&
             (q.outcome === undefined || r.outcome === q.outcome) &&
             (q.search === undefined ||
               SEARCH_FIELDS.some((f) =>

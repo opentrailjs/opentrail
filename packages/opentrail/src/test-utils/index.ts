@@ -211,6 +211,18 @@ export function runAdapterTests(source: AdapterSource, options: AdapterTestOptio
       expect(await ids({ targetType: "invoice", targetId: "inv_1", organizationId: "org_1" })).toEqual([a.id]);
     });
 
+    it("filters by whom the actor acted for", async () => {
+      const agent = makeEvent({ actorType: "agent", actorId: "agent_1", onBehalfOf: "user_1" });
+      const admin = makeEvent({ actorId: "admin_1", onBehalfOf: "user_1" });
+      const other = makeEvent({ actorId: "admin_1", onBehalfOf: "user_2" });
+      await adapter.insert([agent, admin, other, makeEvent()]);
+      const ids = async (q: Omit<Parameters<OpentrailAdapter["query"]>[0], "limit">) =>
+        (await adapter.query({ limit: 10, ...q })).events.map((e) => e.id);
+      expect(await ids({ onBehalfOf: "user_1" })).toEqual([admin.id, agent.id]);
+      expect(await ids({ onBehalfOf: "user_1", actorType: "agent" })).toEqual([agent.id]);
+      expect(await ids({ onBehalfOf: "nobody" })).toEqual([]);
+    });
+
     it("filters by outcome", async () => {
       const ok = makeEvent();
       const failed = makeEvent({ outcome: "failure" });

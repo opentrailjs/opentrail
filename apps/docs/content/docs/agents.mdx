@@ -72,6 +72,17 @@ const sendInvoice = auditTool(audit, "send_invoice", (args: { id: string }) => s
 });
 ```
 
+## What an agent did for someone
+
+`onBehalfOf` is a filter of its own, and a person's history can include what agents did for them:
+
+```ts
+await audit.query({ onBehalfOf: userId }); // every event an agent did for them
+await audit.query({ actor: { id: userId, includeOnBehalfOf: true } }); // what they did, and what agents did for them
+```
+
+The feed takes `?onBehalfOf=` too, and `authorize` returns `{ actorId, includeOnBehalfOf: true }` for a page of a person's own activity. See [A personal activity page](/docs/feed#a-personal-activity-page).
+
 ## Options
 
 | Option | Default | |

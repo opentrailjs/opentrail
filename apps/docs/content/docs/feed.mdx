@@ -31,7 +31,7 @@ See [Frameworks](/docs/frameworks) for each one. To call the feed from a page on
 | `GET {basePath}/export`     | The events as a CSV or NDJSON file. See [Export](/docs/retention#export) |
 | `GET {basePath}/actions`    | `{ actions }`: every action from `defineActions`, for a filter list |
 
-`/feed` takes `targetType` with `targetId`, `actorId`, `actorType`, `action` (repeat for several), `organizationId`, `traceId`, `outcome` (`success` or `failure`), `search` (up to 100 characters, see [Search](/docs/explorer#search)), `from`, `to`, `limit` (1 to 100) and `cursor`. `action` can be repeated up to 50 times. `from` and `to` must be ISO 8601: a date such as `2026-12-01`, or a date and time with `Z` or an offset, such as `2026-12-01T09:00:00Z`. `/export` takes the same filters. `basePath` defaults to `/api/audit`. Set it in `opentrail()` to mount the feed somewhere else.
+`/feed` takes `targetType` with `targetId`, `actorId`, `actorType`, `includeOnBehalfOf=true` (with `actorId`: also what others did for that actor), `onBehalfOf`, `action` (repeat for several), `organizationId`, `traceId`, `outcome` (`success` or `failure`), `search` (up to 100 characters, see [Search](/docs/explorer#search)), `from`, `to`, `limit` (1 to 100) and `cursor`. `action` can be repeated up to 50 times. `from` and `to` must be ISO 8601: a date such as `2026-12-01`, or a date and time with `Z` or an offset, such as `2026-12-01T09:00:00Z`. `/export` takes the same filters. `basePath` defaults to `/api/audit`. Set it in `opentrail()` to mount the feed somewhere else.
 
 ## Errors
 
@@ -71,6 +71,7 @@ opentrail({
 | `{ organizationId }`                        | Every read is limited to that organization. A request for another one gets 403 |
 | `{ actorId }`                               | Every read is limited to that person's own events. A request for another actor gets 403 |
 | `{ actorId, actorType }`                    | The same, for one kind of actor, such as `"user"` or `"api_key"`          |
+| `{ actorId, includeOnBehalfOf: true }`      | That person's own events, and what an agent or an admin impersonating them did for them. `actorType` applies to their own |
 | `{ organizationId, actorId }`               | Both: that person's own events in that organization                       |
 | `organizationId` or `actorId` empty         | 403. A missing id never means "everyone"                                  |
 | `{}` or `{ all: false }`                    | 403. An empty scope never means "everyone"                                |
@@ -155,9 +156,11 @@ authorize: async (request) => {
   const session = await auth.api.getSession({ headers: request.headers });
   if (!session) return false;
   const viewer = { id: session.user.id, name: session.user.name };
-  return { actorId: session.user.id, actorType: "user", viewer };
+  return { actorId: session.user.id, actorType: "user", includeOnBehalfOf: true, viewer };
 },
 ```
+
+`includeOnBehalfOf` adds what others did for them: an AI agent acting for them through [`opentrail/agent`](/docs/agents), or an admin impersonating them. Those events have their id as `actor.onBehalfOf`, and the actor is still the agent or the admin, so the page says who did it. A request can't add it: `?includeOnBehalfOf=true` only narrows inside what `authorize` allowed.
 
 With Better Auth, `ownActivity(auth)` does this for you, or Better Auth serves the feed itself with the session it has. See [Better Auth](/docs/better-auth#the-feed-served-by-better-auth).
 

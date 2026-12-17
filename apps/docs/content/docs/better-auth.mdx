@@ -108,7 +108,7 @@ export const auth = betterAuth({
 
 `access` says who reads what:
 
-- `"own"`, the default: each person their own activity.
+- `"own"`, the default: each person their own activity, with what an agent or an admin impersonating them did for them.
 - `"organization"`: everything in the person's active organization. Without one, the request gets 403.
 - A function of the session and the request's query, returning what `authorize` returns:
 
@@ -143,7 +143,7 @@ const one = await authClient.audit.event(id);
 
 ## Who can read the feed, from your own route
 
-When the feed is served by `audit.handler` on a route of your own, `ownActivity(auth)` is a ready-made `authorize` for the [feed](/docs/feed). Each person sees only what they did themselves. Pass `{ organization: true }` to also keep them inside their active organization.
+When the feed is served by `audit.handler` on a route of your own, `ownActivity(auth)` is a ready-made `authorize` for the [feed](/docs/feed). Each person sees what they did themselves, and what an agent or an admin impersonating them did for them. Pass `{ organization: true }` to also keep them inside their active organization.
 
 ```ts
 import { ownActivity } from "opentrail/better-auth";

@@ -167,7 +167,7 @@ opentrail({
 });
 ```
 
-Return `{ actorId: session.user.id }` instead to show each person only their own activity, or use `ownActivity(auth)` from `opentrail/better-auth`. See [the feed page](https://opentrailjs.github.io/opentrail/docs/feed).
+Return `{ actorId: session.user.id }` instead to show each person only their own activity, with `includeOnBehalfOf: true` to add what an agent or an admin impersonating them did for them, or use `ownActivity(auth)` from `opentrail/better-auth`, which does both. See [the feed page](https://opentrailjs.github.io/opentrail/docs/feed).
 
 With Better Auth, it can serve the feed for you instead, at `/api/auth/audit`, with the session it has: `opentrailAudit({ audit, feed: { access: "organization" } })`, and no route or `authorize` of your own. See [Better Auth](https://opentrailjs.github.io/opentrail/docs/better-auth#the-feed-served-by-better-auth).
 

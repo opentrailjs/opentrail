@@ -19,6 +19,7 @@ function caseInsensitiveAdapter(): OpentrailAdapter {
     (q.targetType === undefined || same(e.targetType, q.targetType)) &&
     (q.targetId === undefined || same(e.targetId, q.targetId)) &&
     (q.traceId === undefined || same(e.traceId, q.traceId)) &&
+    (q.onBehalfOf === undefined || same(e.onBehalfOf, q.onBehalfOf)) &&
     (q.actions === undefined || q.actions.some((a) => same(e.action, a))) &&
     (q.cursor === undefined || e.id < q.cursor);
   return {
@@ -93,6 +94,24 @@ describe("a database that compares text ignoring case", () => {
     for (const q of [{ actor: { id: "u_1" } }, { target: { type: "invoice", id: "inv_1" } }, { traceId: "abc" }]) {
       expect((await audit.query(q)).events.map((e) => e.id)).toEqual([keep?.id]);
     }
+  });
+
+  it("matches whom the actor acted for exactly, alone and in a person's history", async () => {
+    const audit = opentrail({ database: caseInsensitiveAdapter() });
+    const mine = await audit.log({ action: "invoice.paid", actor: { type: "user", id: "u_1" } });
+    const forMe = await audit.log({ action: "invoice.paid", actor: { type: "agent", id: "a_1", onBehalfOf: "u_1" } });
+    await audit.log({ action: "invoice.paid", actor: { type: "user", id: "U_1" } });
+    await audit.log({ action: "invoice.paid", actor: { type: "agent", id: "a_1", onBehalfOf: "U_1" } });
+    expect((await audit.query({ onBehalfOf: "u_1" })).events.map((e) => e.id)).toEqual([forMe?.id]);
+    const history = await audit.query({ actor: { id: "u_1", includeOnBehalfOf: true }, limit: 1 });
+    expect(history.events.map((e) => e.id)).toEqual([forMe?.id]);
+    const rest = await audit.query({
+      actor: { id: "u_1", includeOnBehalfOf: true },
+      limit: 1,
+      cursor: history.nextCursor,
+    });
+    expect(rest.events.map((e) => e.id)).toEqual([mine?.id]);
+    expect(rest.nextCursor).toBeUndefined();
   });
 
   it("keeps the feed inside the organization authorize returns", async () => {

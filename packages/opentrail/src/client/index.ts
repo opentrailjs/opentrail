@@ -155,7 +155,10 @@ export interface OpentrailClientOptions {
 
 export interface FeedParams<A extends string = string> {
   target?: { type: string; id: string };
-  actor?: { id: string; type?: ActorType };
+  /** With `includeOnBehalfOf`, also what others did for this actor: an agent, or an admin impersonating them. */
+  actor?: { id: string; type?: ActorType; includeOnBehalfOf?: boolean };
+  /** What actors did for this person. */
+  onBehalfOf?: string;
   action?: A | readonly A[];
   organizationId?: string;
   /** Every event of one trace: an API call and the jobs it started. */
@@ -276,7 +279,9 @@ export function feedSearchParams(params: FeedParams = {}): URLSearchParams {
   if (params.actor) {
     sp.set("actorId", params.actor.id);
     if (params.actor.type) sp.set("actorType", params.actor.type);
+    if (params.actor.includeOnBehalfOf) sp.set("includeOnBehalfOf", "true");
   }
+  if (params.onBehalfOf) sp.set("onBehalfOf", params.onBehalfOf);
   const actions =
     params.action === undefined ? [] : typeof params.action === "string" ? [params.action] : params.action;
   for (const a of actions) sp.append("action", a);

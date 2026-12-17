@@ -160,6 +160,7 @@ function eventIndexes(table: string, fields: Record<string, FieldDef>, col: (fie
     { name: identifier(`${table}_actor_idx`), columns: [{ name: col("actorId") }, at] },
     { name: identifier(`${table}_action_idx`), columns: [{ name: col("action") }, at] },
     { name: identifier(`${table}_trace_idx`), columns: [{ name: col("traceId") }, at] },
+    { name: identifier(`${table}_on_behalf_idx`), columns: [{ name: col("onBehalfOf") }, at] },
     {
       name: identifier(`${table}_idempotency_key_idx`),
       columns: [{ name: col("idempotencyKey") }],

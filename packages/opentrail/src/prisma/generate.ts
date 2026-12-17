@@ -229,6 +229,7 @@ ${lines(provider, columns).join("\n")}
   @@index([actorId, ${at}], map: "${identifier(`${table}_actor_idx`)}")
   @@index([action, ${at}], map: "${identifier(`${table}_action_idx`)}")
   @@index([traceId, ${at}], map: "${identifier(`${table}_trace_idx`)}")
+  @@index([onBehalfOf, ${at}], map: "${identifier(`${table}_on_behalf_idx`)}")
   @@unique([idempotencyKey], map: "${identifier(`${table}_idempotency_key_idx`)}")
 ${pluginIndexes.map((l) => `${l}\n`).join("")}  @@map("${table}")
 }

@@ -149,6 +149,11 @@ function Detail({
             Only this record
           </button>
         )}
+        {event.actor.onBehalfOf && (
+          <button type="button" onClick={() => onFilter({ onBehalfOf: event.actor.onBehalfOf })}>
+            Done for this person
+          </button>
+        )}
         {ctx.traceId && (
           <button type="button" onClick={() => onFilter({ traceId: ctx.traceId })}>
             Whole trace
@@ -293,6 +298,7 @@ export function LogExplorer({
   if (filters.actor) chips.push({ key: "actor", label: `Person: ${filters.actor.name ?? filters.actor.id}` });
   if (filters.target) chips.push({ key: "target", label: `Record: ${filters.target.name ?? filters.target.id}` });
   if (filters.traceId) chips.push({ key: "traceId", label: `Trace: ${filters.traceId.slice(0, 8)}` });
+  if (filters.onBehalfOf) chips.push({ key: "onBehalfOf", label: `For: ${filters.onBehalfOf}` });
 
   return (
     <div data-opentrail="explorer" className={className}>
