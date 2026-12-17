@@ -205,3 +205,8 @@ export type InferPluginErrorCodes<O> = UnionToIntersection<
 export type InferPluginTypes<O> = UnionToIntersection<
   PluginOf<O> extends infer P ? (P extends { $Infer: infer I } ? I : never) : never
 >;
+
+/** Every plugin's `endpoints`, together: `audit.api` has one call for each. */
+export type PluginEndpointsOf<O> = UnionToIntersection<
+  PluginOf<O> extends infer P ? (P extends { endpoints: infer E } ? E : never) : never
+>;

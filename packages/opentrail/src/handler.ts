@@ -188,13 +188,32 @@ const ACTOR_TYPES: readonly ActorType[] = ["user", "system", "api_key", "agent"]
 const MAX_ACTIONS = 50;
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2}))?$/i;
 
+/** The data a JSON answer was made from, for `audit.api`: events keep their Dates. */
+const DATA = Symbol("opentrail.data");
+
 function json(body: unknown, status = 200, headers?: HeadersInit): Response {
   const h = new Headers(headers);
   h.set("content-type", "application/json; charset=utf-8");
   // Audit events are per-user data; never let a shared cache keep them.
   h.set("cache-control", "no-store");
-  return new Response(JSON.stringify(body), { status, headers: h });
+  const response = new Response(JSON.stringify(body), { status, headers: h });
+  Object.defineProperty(response, DATA, { value: body });
+  return response;
 }
+
+/** What `audit.api` calls with: a route's name and its input. */
+export interface ApiCall {
+  headers?: HeadersInit;
+  asResponse?: boolean;
+  query?: Record<string, unknown>;
+  params?: Record<string, string>;
+  body?: unknown;
+}
+
+/** `audit.handler`, and `call` for `audit.api`. */
+export type Handler = ((request: Request) => Promise<Response>) & {
+  call(name: string, input?: ApiCall): Promise<unknown>;
+};
 
 function errorResponse(status: number, code: string, message: string, headers?: HeadersInit): Response {
   return json({ error: { code, message } }, status, headers);
@@ -470,7 +489,7 @@ export function normalizeBasePath(basePath: string | undefined): string {
 }
 
 /** Builds the `Request` to `Response` handler behind `audit.handler`. */
-export function createHandler(deps: HandlerDeps): (request: Request) => Promise<Response> {
+export function createHandler(deps: HandlerDeps): Handler {
   let warnedNoAuthorize = false;
   const origins = createOriginGuard(deps.trustedOrigins, deps.disableCSRFCheck ?? false);
   const limiter = createRateLimiter(deps.rateLimit, deps.logger, deps.database, deps.plugins);
@@ -711,7 +730,62 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
     return errorResponse(500, "INTERNAL_ERROR", BASE_ERROR_CODES.INTERNAL_ERROR.message);
   }
 
-  return async (request) => {
+  /** The method and path of the route `audit.api[name]` calls. */
+  function apiRoute(name: string, params: Record<string, string> = {}): { method: string; path: string } {
+    const fill = (path: string) =>
+      path.replace(/:([^/]+)/g, (_, key: string) => {
+        const value = params[key];
+        if (typeof value !== "string" || value === "") {
+          throw new OpentrailError("VALIDATION", `audit.api.${name} needs params.${key}.`);
+        }
+        return encodeURIComponent(value);
+      });
+    if (name === "feed" || name === "export" || name === "actions") return { method: "GET", path: `/${name}` };
+    if (name === "event") return { method: "GET", path: fill("/events/:id") };
+    for (const plugin of deps.plugins) {
+      const endpoint = plugin.endpoints?.[name];
+      if (endpoint) return { method: endpoint.method ?? "GET", path: fill(endpoint.path) };
+    }
+    throw new OpentrailError("VALIDATION", `audit.api has no route named "${name}".`);
+  }
+
+  /**
+   * Runs a route as a request with these headers would, `authorize` first,
+   * as Better Auth's `auth.api`: without the rate limit, the plugins'
+   * onRequest and onResponse or the origin check. Answers with the route's
+   * data, or throws an `APIError` with its status and code.
+   */
+  async function call(name: string, input: ApiCall = {}): Promise<unknown> {
+    const { method, path } = apiRoute(name, input.params);
+    const url = new URL(`http://localhost${deps.basePath}${path}`);
+    for (const [key, value] of Object.entries(input.query ?? {})) {
+      for (const one of Array.isArray(value) ? value : [value]) {
+        if (one === undefined || one === null) continue;
+        url.searchParams.append(key, one instanceof Date ? one.toISOString() : String(one));
+      }
+    }
+    const headers = new Headers(input.headers);
+    let body: string | undefined;
+    if (input.body !== undefined) {
+      body = JSON.stringify(input.body);
+      if (!headers.has("content-type")) headers.set("content-type", "application/json");
+    }
+    let response: Response;
+    try {
+      response = await route(new Request(url, { method, headers, body }), undefined);
+    } catch (error) {
+      response = failed(error);
+    }
+    if (input.asResponse) return response;
+    // A file, or a Response a plugin made itself, goes back as it is.
+    if (!(DATA in response)) return response;
+    const data = (response as { [DATA]: unknown })[DATA];
+    if (response.ok) return data;
+    const error = (data as { error?: { code: string; message: string } } | null)?.error;
+    throw new APIError(response.status, error ?? { code: "INTERNAL_ERROR" }, { headers: response.headers });
+  }
+
+  const handle = async (request: Request): Promise<Response> => {
     let corsOrigin: string | undefined;
     let response: Response;
     try {
@@ -735,4 +809,5 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
     // Errors too, so the page on the other origin can read why.
     return corsOrigin ? withCors(response, corsOrigin) : response;
   };
+  return Object.assign(handle, { call });
 }

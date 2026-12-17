@@ -1,4 +1,5 @@
 import { type ActionMap, isValidActionName } from "./actions";
+import { API_ROUTES, type OpentrailApi, type PluginApi } from "./api";
 import type {
   AcceptLateReport,
   AcceptLateRequest,
@@ -30,7 +31,7 @@ import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
 import { withExactQuery } from "./exact";
 import type { ExportFormat } from "./export";
-import type { Authorize } from "./handler";
+import type { ApiCall, Authorize, Handler } from "./handler";
 import { hideFields } from "./hide";
 import { generateId, idTimestamp, isEventId } from "./id";
 import { checkTrustedOrigins, type TrustedOrigins } from "./origins-config";
@@ -474,6 +475,16 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
    */
   decrypt<A extends string>(events: AuditEvent<A>[]): Promise<AuditEvent<A>[]>;
   readonly options: O;
+  /**
+   * The handler's routes, called on the server as the person in `headers`
+   * would call them, as Better Auth's `auth.api`: `authorize` decides the
+   * scope, and what it hides stays hidden. For a React Server Component:
+   * `await audit.api.feed({ headers: await headers() })`. Each plugin
+   * endpoint is here by its name. Errors throw an `APIError`. Unlike
+   * `audit.query()`, which reads everything, this reads only what the
+   * person may read.
+   */
+  readonly api: OpentrailApi<ActionName<O>> & PluginApi<O>;
   /** Types only: `typeof audit.$Infer.Event`, and the types every plugin's `$Infer` adds. */
   readonly $Infer: { Event: AuditEvent<ActionName<O>>; Action: ActionName<O> } & InferPluginTypes<O>;
   /**
@@ -987,7 +998,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   }
 
   // The feed endpoints load on the first request, so apps that only log don't carry them.
-  let handler: Promise<(request: Request) => Promise<Response>> | undefined;
+  let handler: Promise<Handler> | undefined;
   const loadHandler = () =>
     (handler ??= import("./handler").then((m) =>
       m.createHandler({
@@ -1119,6 +1130,12 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     erasedAt: async (subjectId) => (await requirePersonalData("erasedAt()")).erasedAt(subjectId),
     decrypt: async (events) => (await requirePersonalData("decrypt()")).decrypt(events),
     options,
+    api: Object.fromEntries(
+      [...API_ROUTES, ...plugins.flatMap((p) => Object.keys(p.endpoints ?? {}))].map((name) => [
+        name,
+        async (input?: ApiCall) => (await loadHandler()).call(name, input),
+      ]),
+    ) as Opentrail<O>["api"],
     $Infer: {} as Opentrail<O>["$Infer"],
     $ERROR_CODES: Object.assign(
       {},

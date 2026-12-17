@@ -65,6 +65,8 @@ import { audit } from "@/lib/audit";
 export const { GET, POST, PATCH, PUT, DELETE, OPTIONS } = toNextJsHandler(audit);
 ```
 
+In a Server Component, read as the signed-in person with `audit.api.feed({ headers: await headers() })`. See [Reading on the server](/docs/feed#reading-on-the-server).
+
 ## Hono
 
 ```ts

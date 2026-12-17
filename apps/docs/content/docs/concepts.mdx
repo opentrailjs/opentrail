@@ -129,6 +129,8 @@ const one = await audit.get(eventId);
 
 Events come newest first. Filter by target, actor, action, organization, trace, outcome, text and time. `from` is inclusive and `to` is exclusive.
 
+`audit.query()` reads every event: it doesn't run `authorize`. To read as the person making a request, in a Server Component for example, use [`audit.api.feed({ headers })`](/docs/feed#reading-on-the-server), which reads only what they may read.
+
 ```ts
 const steps = await audit.query({ traceId: event.context?.traceId }); // every event of one piece of work
 const failed = await audit.query({ outcome: "failure" }); // only failures
