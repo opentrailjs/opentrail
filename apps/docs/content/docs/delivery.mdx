@@ -164,28 +164,40 @@ Each sink's row in the mark table says which process has it, in two columns: `le
 
 `webhookSink` POSTs each batch as JSON, `{ "events": [...] }`, oldest first. Any answer other than 2xx is a failure.
 
-With `format: cloudEvents()` from `opentrail/formats`, the body is a CloudEvents batch instead: a bare JSON array sent as `application/cloudevents-batch+json`, as Azure Event Grid and Knative take it. `verifyWebhook` reads both shapes and returns `{ events }`.
+Requests follow [Standard Webhooks](https://www.standardwebhooks.com). Each one has a `webhook-id`, which stays the same when a batch is sent again, and a `webhook-timestamp`; with a `secret`, it also has a `webhook-signature`. So a receiver can check it with `verifyWebhook`, or with any Standard Webhooks library, in any language.
+
+With `format: cloudEvents()` from `opentrail/formats`, the body is a CloudEvents batch instead: a bare JSON array sent as `application/cloudevents-batch+json`, as Azure Event Grid and Knative take it. `verifyWebhook` reads both shapes and returns `{ id, events }`.
 
 | Option      | Default       | Meaning                                                         |
 | ----------- | ------------- | --------------------------------------------------------------- |
 | `url`       |               | Where to send. Required                                         |
 | `id`        | `"webhook"`   | Names the sink's mark. Give each webhook sink its own id        |
-| `secret`    |               | Signs each request in the `opentrail-signature` header          |
-| `headers`   |               | Extra headers, or a function that returns them. The sink's own `content-type`, `opentrail-attempt` and `opentrail-signature` win |
+| `secret`    |               | Signs each request in the `webhook-signature` header: `whsec_` and at least 24 bytes in base64. A list signs with each |
+| `headers`   |               | Extra headers, or a function that returns them. The sink's own `content-type`, `opentrail-attempt`, `webhook-id`, `webhook-timestamp` and `webhook-signature` win |
 | `batchSize` | `100`         | Events per request                                              |
 | `timeout`   | `"10s"`       | Gives up on a request after this long                           |
 | `startFrom` | `"beginning"` | `"now"` skips the events stored before the sink was added       |
 | `format`    |               | `ocsf()` or `cloudEvents()` from `opentrail/formats`            |
 | `retry`     | `1s` to `5m`  | Waits between tries: `{ base, max }`                            |
 
-Check the signature in the receiver with `verifyWebhook`. Pass the body as text, before parsing it:
+Make a secret once and keep it in an environment variable, such as `OPENTRAIL_WEBHOOK_SECRET`, on both sides:
+
+```ts
+import { generateWebhookSecret } from "opentrail/webhook";
+
+console.log(generateWebhookSecret()); // whsec_...
+```
+
+Any Standard Webhooks secret works, such as one a receiver gives you.
+
+Check the signature in the receiver with `verifyWebhook`. Pass the body as text, before parsing it, and the request's headers (`req.headers` in Node):
 
 ```ts title="receiver.ts"
 import { verifyWebhook } from "opentrail/webhook";
 
 export async function POST(request: Request) {
   const body = await request.text();
-  const payload = await verifyWebhook(body, request.headers.get("opentrail-signature"), {
+  const payload = await verifyWebhook(body, request.headers, {
     secret: process.env.OPENTRAIL_WEBHOOK_SECRET,
   });
   if (!payload) return new Response("Bad signature", { status: 401 });
@@ -197,7 +209,9 @@ export async function POST(request: Request) {
 }
 ```
 
-It refuses signatures older than 5 minutes. To change the secret, pass both, old and new, as a list until every sender uses the new one.
+It returns `{ id, events }`, where `id` is the `webhook-id`, or `null`. It refuses requests signed more than 5 minutes ago, or that far ahead.
+
+To change the secret without refusing a request, give the sink both, `[old, new]`, so it signs with each. Move every receiver to the new one, then take the old one off the sink. A receiver can also take a list.
 
 ## Kafka sink
 

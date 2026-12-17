@@ -50,7 +50,7 @@ For a first try without a database, use `memoryAdapter()` from `opentrail`.
 | `opentrail/trpc`        | `opentrailTrpc` middleware                                                                                                                           |
 | `opentrail/kafka`       | `kafkaSource`, `kafkaProducer` and `kafkaSink` for KafkaJS and Confluent                                                                             |
 | `opentrail/rabbitmq`    | `rabbitSource`, `rabbitPublisher` and `rabbitSink` for amqplib                                                                                       |
-| `opentrail/webhook`     | `webhookSink` and `verifyWebhook`                                                                                                                    |
+| `opentrail/webhook`     | `webhookSink`, `verifyWebhook` and `generateWebhookSecret`                                                                                           |
 | `opentrail/formats`     | `ocsf()` and `cloudEvents()` for any sink                                                                                                            |
 | `opentrail/datadog`     | `datadogSink`                                                                                                                                        |
 | `opentrail/splunk`      | `splunkSink` for Splunk's HTTP Event Collector                                                                                                       |

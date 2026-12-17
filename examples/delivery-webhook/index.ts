@@ -10,9 +10,10 @@ import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/libsql";
 import { opentrail, opentrailSchema } from "opentrail";
 import { auditTable, drizzleAdapter, pluginTable } from "opentrail/drizzle";
-import { verifyWebhook, webhookSink } from "opentrail/webhook";
+import { generateWebhookSecret, verifyWebhook, webhookSink } from "opentrail/webhook";
 
-const SECRET = "example-webhook-secret-of-32-chars!!";
+// A Standard Webhooks secret. In an app, make one once and keep it in an environment variable.
+const SECRET = generateWebhookSecret();
 
 // The receiver: checks the signature and skips ids it has already stored.
 let down = true;
@@ -29,7 +30,7 @@ const server = createServer((req, res) => {
       res.writeHead(503).end();
       return;
     }
-    const payload = await verifyWebhook(body, req.headers["opentrail-signature"] as string, { secret: SECRET });
+    const payload = await verifyWebhook(body, req.headers, { secret: SECRET });
     if (!payload) {
       res.writeHead(401).end();
       return;
