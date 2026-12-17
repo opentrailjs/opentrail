@@ -72,6 +72,7 @@ opentrailAudit({
   events: { "user.signed_out": false }, // turn off what you don't want
   logUnknownEmails: false,
   source: "better-auth", // context.source on every event
+  feed: { access: "own" }, // serve the feed at /api/auth/audit, see below
 });
 ```
 
@@ -88,9 +89,61 @@ import { withOpentrail } from "opentrail/next";
 export const PATCH = withOpentrail(audit, updateInvoice, betterAuthContext(auth));
 ```
 
-## Who can read the feed
+## The feed, served by Better Auth
 
-`ownActivity(auth)` is a ready-made `authorize` for the [feed](/docs/feed). Each person sees only what they did themselves. Pass `{ organization: true }` to also keep them inside their active organization.
+Better Auth can serve the [feed](/docs/feed) itself, at `/api/auth/audit`, with the session it already has. Then there is no route of your own and no `authorize` to write, and `lib/audit.ts` doesn't import `lib/auth.ts`:
+
+```ts title="lib/auth.ts"
+export const auth = betterAuth({
+  plugins: [organization(), opentrailAudit({ audit, feed: { access: "organization" } })],
+});
+```
+
+| Endpoint                         | `auth.api`        | What it answers                                                          |
+| -------------------------------- | ----------------- | ------------------------------------------------------------------------ |
+| `GET /api/auth/audit/feed`       | `getAuditFeed`    | A page of events, newest first, with the feed's filters                  |
+| `GET /api/auth/audit/events/:id` | `getAuditEvent`   | One event, or 404 when it is outside the reader's scope                  |
+| `GET /api/auth/audit/actions`    | `getAuditActions` | The actions, with their messages                                         |
+| `GET /api/auth/audit/export`     | `exportAuditLog`  | A CSV or NDJSON file, logged as `audit_log.exported` by the person reading |
+
+`access` says who reads what:
+
+- `"own"`, the default: each person their own activity.
+- `"organization"`: everything in the person's active organization. Without one, the request gets 403.
+- A function of the session and the request's query, returning what `authorize` returns:
+
+```ts
+opentrailAudit({
+  audit,
+  feed: { access: (session) => (session.user.role === "admin" ? { all: true } : { actorId: session.user.id }) },
+});
+```
+
+A request without a session gets Better Auth's 401, and Better Auth's rate limit and hooks apply as for its own endpoints. The reader is the `viewer`, so each download is logged with them as the actor; an admin impersonating someone is logged as the admin, on their behalf. Answers carry `cache-control: no-store`. Your `opentrail({ authorize })` isn't asked here: `audit.handler` and `audit.api` still use it.
+
+The endpoints sit at the same paths as `audit.handler`'s, so the feed components read them with the [client](/docs/client):
+
+```tsx
+const opentrailClient = createOpentrailClient<typeof audit>({ baseURL: "/api/auth/audit" });
+
+<ActivityFeed client={opentrailClient} />;
+```
+
+The auth client reads them with `opentrailAuditClient()`:
+
+```ts title="lib/auth-client.ts"
+import { createAuthClient } from "better-auth/react";
+import { opentrailAuditClient } from "opentrail/better-auth/client";
+
+export const authClient = createAuthClient({ plugins: [opentrailAuditClient()] });
+
+const { data, error } = await authClient.audit.feed({ query: { limit: 20 } });
+const one = await authClient.audit.event(id);
+```
+
+## Who can read the feed, from your own route
+
+When the feed is served by `audit.handler` on a route of your own, `ownActivity(auth)` is a ready-made `authorize` for the [feed](/docs/feed). Each person sees only what they did themselves. Pass `{ organization: true }` to also keep them inside their active organization.
 
 ```ts
 import { ownActivity } from "opentrail/better-auth";

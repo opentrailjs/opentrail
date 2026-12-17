@@ -5,8 +5,9 @@ import type { audit } from "@/lib/audit";
 import { ActivityFeed } from "./activity-feed";
 import { LogExplorer } from "./log-explorer";
 
-// Reads from app/api/audit/[...path]/route.ts. Action names are typed from the server's audit.
-const opentrailClient = createOpentrailClient<typeof audit>({ baseURL: "/api/audit" });
+// Reads the feed Better Auth serves (opentrailAudit's feed option in lib/auth.ts).
+// Action names are typed from the server's audit.
+const opentrailClient = createOpentrailClient<typeof audit>({ baseURL: "/api/auth/audit" });
 
 /** Every change to one invoice: "Abebe changed amount from 100 to 120". */
 export function InvoiceHistory({ invoiceId }: { invoiceId: string }) {

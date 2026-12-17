@@ -13,5 +13,11 @@ export const auth = betterAuth({
   secret: process.env.BETTER_AUTH_SECRET ?? "opentrail-example-secret-change-me-0123456789",
   database: drizzleAdapter(rawDb, { provider: "sqlite", schema }),
   emailAndPassword: { enabled: true },
-  plugins: [organization(), opentrailAudit({ audit }), nextCookies()],
+  plugins: [
+    organization(),
+    // Records sign-ins and team changes, and serves the feed at /api/auth/audit: each
+    // member reads their active team's log and nothing else.
+    opentrailAudit({ audit, feed: { access: "organization" } }),
+    nextCookies(),
+  ],
 });

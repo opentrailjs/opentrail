@@ -35,32 +35,33 @@ npx opentrail generate --adapter drizzle --provider pg   # or --adapter prisma, 
 
 For a first try without a database, use `memoryAdapter()` from `opentrail`.
 
-| Import                  | What it gives you                                                                                                                                    |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `opentrail`             | `opentrail()`, `log`, `query`, redaction, context, plugins, checkpoints, retention, export, per-person erasure, delivery health and the feed handler |
-| `opentrail/drizzle`     | `drizzleAdapter`, `withAudit` and the audit table schemas for Postgres, MySQL and SQLite                                                             |
-| `opentrail/prisma`      | `prismaAdapter` and `opentrailExtension` for Prisma 7                                                                                                |
-| `opentrail/kysely`      | `kyselyAdapter` for Postgres, MySQL, SQLite and SQL Server                                                                                           |
-| `opentrail/better-auth` | `opentrailAudit`, `betterAuthContext` and `ownActivity`                                                                                              |
-| `opentrail/next`        | `withOpentrail` for route handlers                                                                                                                   |
-| `opentrail/hono`        | `opentrailHono` middleware                                                                                                                           |
-| `opentrail/express`     | `opentrailExpress` middleware                                                                                                                        |
-| `opentrail/fastify`     | the `opentrailFastify` plugin                                                                                                                        |
-| `opentrail/nestjs`      | `OpentrailInterceptor`                                                                                                                               |
-| `opentrail/trpc`        | `opentrailTrpc` middleware                                                                                                                           |
-| `opentrail/kafka`       | `kafkaSource`, `kafkaProducer` and `kafkaSink` for KafkaJS and Confluent                                                                             |
-| `opentrail/rabbitmq`    | `rabbitSource`, `rabbitPublisher` and `rabbitSink` for amqplib                                                                                       |
-| `opentrail/webhook`     | `webhookSink`, `verifyWebhook` and `generateWebhookSecret`                                                                                           |
-| `opentrail/formats`     | `ocsf()` and `cloudEvents()` for any sink                                                                                                            |
-| `opentrail/datadog`     | `datadogSink`                                                                                                                                        |
-| `opentrail/splunk`      | `splunkSink` for Splunk's HTTP Event Collector                                                                                                       |
-| `opentrail/s3`          | `s3Sink` and `archiveCheckpoints` for S3, R2 and MinIO                                                                                               |
-| `opentrail/metrics`     | `deliveryMetrics` for OpenTelemetry                                                                                                                  |
-| `opentrail/agent`       | `opentrailMcp`, `opentrailTools` and `auditTool` for AI agent tool calls                                                                             |
-| `opentrail/client`      | `createOpentrailClient`, typed from your server, with client plugins                                                                                 |
-| `opentrail/react`       | `ActivityFeed` and `useActivity`, and the client                                                                                                     |
-| `opentrail/explorer`    | `LogExplorer` and `useLogExplorer`                                                                                                                   |
-| `opentrail/test-utils`  | The shared test suite every adapter passes                                                                                                           |
+| Import                         | What it gives you                                                                                                                                    |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `opentrail`                    | `opentrail()`, `log`, `query`, redaction, context, plugins, checkpoints, retention, export, per-person erasure, delivery health and the feed handler |
+| `opentrail/drizzle`            | `drizzleAdapter`, `withAudit` and the audit table schemas for Postgres, MySQL and SQLite                                                             |
+| `opentrail/prisma`             | `prismaAdapter` and `opentrailExtension` for Prisma 7                                                                                                |
+| `opentrail/kysely`             | `kyselyAdapter` for Postgres, MySQL, SQLite and SQL Server                                                                                           |
+| `opentrail/better-auth`        | `opentrailAudit`, `betterAuthContext` and `ownActivity`                                                                                              |
+| `opentrail/better-auth/client` | `opentrailAuditClient`, the auth client's plugin for the feed Better Auth serves                                                                     |
+| `opentrail/next`               | `withOpentrail` for route handlers                                                                                                                   |
+| `opentrail/hono`               | `opentrailHono` middleware                                                                                                                           |
+| `opentrail/express`            | `opentrailExpress` middleware                                                                                                                        |
+| `opentrail/fastify`            | the `opentrailFastify` plugin                                                                                                                        |
+| `opentrail/nestjs`             | `OpentrailInterceptor`                                                                                                                               |
+| `opentrail/trpc`               | `opentrailTrpc` middleware                                                                                                                           |
+| `opentrail/kafka`              | `kafkaSource`, `kafkaProducer` and `kafkaSink` for KafkaJS and Confluent                                                                             |
+| `opentrail/rabbitmq`           | `rabbitSource`, `rabbitPublisher` and `rabbitSink` for amqplib                                                                                       |
+| `opentrail/webhook`            | `webhookSink`, `verifyWebhook` and `generateWebhookSecret`                                                                                           |
+| `opentrail/formats`            | `ocsf()` and `cloudEvents()` for any sink                                                                                                            |
+| `opentrail/datadog`            | `datadogSink`                                                                                                                                        |
+| `opentrail/splunk`             | `splunkSink` for Splunk's HTTP Event Collector                                                                                                       |
+| `opentrail/s3`                 | `s3Sink` and `archiveCheckpoints` for S3, R2 and MinIO                                                                                               |
+| `opentrail/metrics`            | `deliveryMetrics` for OpenTelemetry                                                                                                                  |
+| `opentrail/agent`              | `opentrailMcp`, `opentrailTools` and `auditTool` for AI agent tool calls                                                                             |
+| `opentrail/client`             | `createOpentrailClient`, typed from your server, with client plugins                                                                                 |
+| `opentrail/react`              | `ActivityFeed` and `useActivity`, and the client                                                                                                     |
+| `opentrail/explorer`           | `LogExplorer` and `useLogExplorer`                                                                                                                   |
+| `opentrail/test-utils`         | The shared test suite every adapter passes                                                                                                           |
 
 `drizzle-orm`, `@prisma/client`, `kysely`, `better-auth`, `react`, `fastify` and the other framework libraries are optional peer dependencies: install the ones you use. The Kafka and RabbitMQ helpers work with the client you already have. The `opentrail` CLI writes the audit table (`npx opentrail generate`), runs Kysely migrations, and checks, prunes and exports the log, and `opentrail health` reports each sink's lag.
 

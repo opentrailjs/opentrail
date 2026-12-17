@@ -8,6 +8,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "opentrail/client": src("client/index.ts"),
+      "opentrail/better-auth/client": src("better-auth/client.ts"),
       "opentrail/react": src("react/index.ts"),
       "opentrail/explorer": src("explorer/index.ts"),
     },

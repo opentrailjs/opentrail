@@ -62,7 +62,7 @@ test("another team can't read the invoice or its history", async ({ browser }) =
   const id = await createInvoice(abebe, "Selam PLC", 100);
 
   const sara = await newTeamMember(browser, "Sara", "Another team");
-  const feed = await sara.request.get(`/api/audit/feed?targetType=invoice&targetId=${id}`);
+  const feed = await sara.request.get(`/api/auth/audit/feed?targetType=invoice&targetId=${id}`);
   expect(feed.status()).toBe(200);
   expect((await feed.json()).events).toEqual([]);
   const response = await sara.goto(`/invoices/${id}`);
@@ -70,9 +70,8 @@ test("another team can't read the invoice or its history", async ({ browser }) =
 });
 
 test("the feed refuses requests without a session", async ({ request }) => {
-  const response = await request.get("/api/audit/feed");
-  expect(response.status()).toBe(403);
-  expect(response.headers()["cache-control"]).toBe("no-store");
+  const response = await request.get("/api/auth/audit/feed");
+  expect(response.status()).toBe(401);
 });
 
 test("a wrong password shows an error", async ({ page }) => {
@@ -130,8 +129,9 @@ test("the audit log of one team never shows another team's events", async ({ bro
   await createInvoice(abebe, "Selam PLC", 100);
 
   const sara = await newTeamMember(browser, "Sara", "Another team");
-  // Asking for Orbit's organization by hand changes nothing: authorize forces Sara's own.
-  const feed = await sara.request.get("/api/audit/feed?search=selam");
+  // Searching for Orbit's invoice finds nothing: Sara reads her own team's log only.
+  const feed = await sara.request.get("/api/auth/audit/feed?search=selam");
+  expect(feed.headers()["cache-control"]).toBe("no-store");
   expect((await feed.json()).events).toEqual([]);
   await sara.goto("/activity");
   await sara.getByLabel("Search").fill("abebe");

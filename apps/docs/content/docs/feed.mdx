@@ -142,6 +142,8 @@ export default async function History({ id }: { id: string }) {
 
 `query` takes the feed's filters, with `Date`s for `from` and `to` and a list for `action`. An error throws an [`APIError`](/docs/plugins#errors) with the status and code the route would answer with, such as `403 FORBIDDEN` when `authorize` refuses. `asResponse: true` gives back the `Response` instead. As in Better Auth, these calls skip the [rate limit](/docs/security#rate-limiting), the plugins' `onRequest` and `onResponse`, and the [origin check](/docs/security#requests-from-other-sites), which are about requests from browsers.
 
+Code that already knows who is reading passes its own `authorize`, which takes and returns what `opentrail({ authorize })` does and decides that call's scope in its place: `audit.api.feed({ authorize: () => ({ actorId: user.id, viewer: { type: "user", id: user.id } }) })`. The [Better Auth plugin](/docs/better-auth#the-feed-served-by-better-auth) does this with the session it has.
+
 `audit.query()` is different: it reads every event, with no `authorize`. Use it in code that decides access itself, such as a job or an admin script, and `audit.api` wherever a person's request is behind the read.
 
 ## A personal activity page
@@ -157,6 +159,6 @@ authorize: async (request) => {
 },
 ```
 
-With Better Auth, `ownActivity(auth)` does this for you. See [Better Auth](/docs/better-auth#who-can-read-the-feed).
+With Better Auth, `ownActivity(auth)` does this for you, or Better Auth serves the feed itself with the session it has. See [Better Auth](/docs/better-auth#the-feed-served-by-better-auth).
 
 Read [Security](/docs/security) before you serve the feed to customers.

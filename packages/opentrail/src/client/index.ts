@@ -352,7 +352,12 @@ export function createOpentrailClient<
       body = undefined;
     }
     if (!res.ok) {
-      const error = (body as { error?: { code?: string; message?: string } } | undefined)?.error;
+      // audit.handler sends { error: { code, message } }; Better Auth's endpoints, { code, message }.
+      const sent = body as
+        | { error?: { code?: string; message?: string }; code?: unknown; message?: unknown }
+        | undefined;
+      const error =
+        sent?.error ?? (typeof sent?.code === "string" ? (sent as { code: string; message?: string }) : undefined);
       throw new OpentrailClientError(
         error?.message ?? `Request failed with status ${res.status}.`,
         res.status,

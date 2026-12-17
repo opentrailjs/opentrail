@@ -26,15 +26,14 @@ Set `BETTER_AUTH_SECRET` to a long random string before you run it anywhere but 
 
 ## Where Opentrail is wired in
 
-| File                               | What it does                                                                                                             |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `db/schema.ts`                     | Adds the `audit_event` table with `sqliteAuditTable()`.                                                                  |
-| `lib/audit.ts`                     | Creates `audit`, names the actions, wraps the database with `withAudit` and decides who may read the feed (`authorize`). |
-| `lib/auth.ts`                      | Adds the `opentrailAudit` Better Auth plugin.                                                                            |
-| `lib/session.ts`                   | Runs each server action inside `audit.withContext` with the signed-in user and team.                                     |
-| `app/api/audit/[...path]/route.ts` | Serves the feed with `audit.handler`.                                                                                    |
-| `components/activity-feed.tsx`     | The feed component from the Opentrail shadcn/ui registry.                                                                |
-| `components/feeds.tsx`             | The invoice history and the team feed.                                                                                   |
+| File                           | What it does                                                                                                                                                 |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `db/schema.ts`                 | Adds the `audit_event` table with `sqliteAuditTable()`.                                                                                                      |
+| `lib/audit.ts`                 | Creates `audit`, names the actions and wraps the database with `withAudit`.                                                                                  |
+| `lib/auth.ts`                  | Adds the `opentrailAudit` Better Auth plugin, which records sign-ins and team changes and serves the feed at `/api/auth/audit` to each member's active team. |
+| `lib/session.ts`               | Runs each server action inside `audit.withContext` with the signed-in user and team.                                                                         |
+| `components/activity-feed.tsx` | The feed component from the Opentrail shadcn/ui registry.                                                                                                    |
+| `components/feeds.tsx`         | The invoice history and the team feed.                                                                                                                       |
 
 ## Browser tests
 

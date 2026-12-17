@@ -129,6 +129,45 @@ describe("audit.api", () => {
     expect(onRequest).not.toHaveBeenCalled();
   });
 
+  it("takes the scope from the call's own authorize, on every route, as the Better Auth plugin passes it", async () => {
+    const audit = setup();
+    const { mine, theirs } = await seed(audit);
+    // The session is already known: no headers, and the instance's authorize is not asked.
+    const asTeamB = () => ({ organizationId: "team_b" });
+    expect((await audit.api.feed({ authorize: asTeamB })).events.map((e) => e.id)).toEqual([theirs?.id]);
+    expect((await audit.api.event({ authorize: asTeamB, params: { id: theirs?.id as string } })).event.id).toBe(
+      theirs?.id,
+    );
+    await expect(audit.api.event({ authorize: asTeamB, params: { id: mine?.id as string } })).rejects.toMatchObject({
+      status: 404,
+    });
+    expect((await audit.api.counts({ authorize: asTeamB })).count).toBe(1);
+    const file = await audit.api.export({
+      authorize: () => ({ organizationId: "team_a", viewer: { id: "u1" } }),
+      query: { format: "ndjson" },
+    });
+    expect(
+      (await file.text())
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line).id),
+    ).toEqual([mine?.id]);
+    expect((await audit.query({ action: "audit_log.exported" })).events[0]?.actor).toMatchObject({ id: "u1" });
+    // It sees the query, as the instance's would, and refusing still refuses.
+    const seen: unknown[] = [];
+    await audit.api.feed({
+      authorize: (_request, query) => {
+        seen.push(query);
+        return { organizationId: "team_a" };
+      },
+      query: { action: "invoice.paid" },
+    });
+    expect(seen).toEqual([{ endpoint: "feed", params: {}, action: ["invoice.paid"] }]);
+    await expect(audit.api.feed({ authorize: () => false })).rejects.toMatchObject({ status: 403 });
+    // Without one, the instance's authorize still decides.
+    await expect(audit.api.feed({ headers: {} })).rejects.toMatchObject({ status: 403 });
+  });
+
   it("has no api for an endpoint that isn't there", () => {
     const audit = setup();
     expect(Object.keys(audit.api).sort()).toEqual(["actions", "counts", "event", "export", "feed", "note"]);

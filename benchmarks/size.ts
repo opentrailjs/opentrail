@@ -19,6 +19,7 @@ const BUDGETS: Record<string, number> = {
   drizzle: 64,
   prisma: 59,
   "better-auth": 49,
+  "better-auth-client": 1,
   client: 4,
   react: 10,
   explorer: 15,
@@ -64,7 +65,7 @@ for (const [entry, budget] of Object.entries(BUDGETS)) {
   const ok = kb <= budget;
   if (!ok) over++;
   rows.push(
-    `| opentrail${entry === "index" ? "" : `/${entry}`} | ${(raw / 1024).toFixed(1)} kB | ${kb.toFixed(1)} kB | ${budget} kB | ${ok ? "ok" : "over"} |`,
+    `| opentrail${entry === "index" ? "" : `/${entry.replace("better-auth-client", "better-auth/client")}`} | ${(raw / 1024).toFixed(1)} kB | ${kb.toFixed(1)} kB | ${budget} kB | ${ok ? "ok" : "over"} |`,
   );
 }
 

@@ -204,6 +204,8 @@ function json(body: unknown, status = 200, headers?: HeadersInit): Response {
 /** What `audit.api` calls with: a route's name and its input. */
 export interface ApiCall {
   headers?: HeadersInit;
+  /** Decides this call's scope in place of the instance's `authorize`. */
+  authorize?: Authorize;
   asResponse?: boolean;
   query?: Record<string, unknown>;
   params?: Record<string, string>;
@@ -491,6 +493,8 @@ export function normalizeBasePath(basePath: string | undefined): string {
 /** Builds the `Request` to `Response` handler behind `audit.handler`. */
 export function createHandler(deps: HandlerDeps): Handler {
   let warnedNoAuthorize = false;
+  /** The `authorize` an `audit.api` call brought, by the request it made. */
+  const callAuthorize = new WeakMap<Request, Authorize>();
   const origins = createOriginGuard(deps.trustedOrigins, deps.disableCSRFCheck ?? false);
   const limiter = createRateLimiter(deps.rateLimit, deps.logger, deps.database, deps.plugins);
 
@@ -548,6 +552,8 @@ export function createHandler(deps: HandlerDeps): Handler {
   }
 
   async function authorizeRequest(request: Request, query: HandlerQuery): Promise<AccessScope | undefined> {
+    const own = callAuthorize.get(request);
+    if (own) return toScope(await own(request, query));
     if (!deps.authorize) {
       if (!warnedNoAuthorize) {
         warnedNoAuthorize = true;
@@ -770,9 +776,11 @@ export function createHandler(deps: HandlerDeps): Handler {
       body = JSON.stringify(input.body);
       if (!headers.has("content-type")) headers.set("content-type", "application/json");
     }
+    const request = new Request(url, { method, headers, body });
+    if (input.authorize) callAuthorize.set(request, input.authorize);
     let response: Response;
     try {
-      response = await route(new Request(url, { method, headers, body }), undefined);
+      response = await route(request, undefined);
     } catch (error) {
       response = failed(error);
     }

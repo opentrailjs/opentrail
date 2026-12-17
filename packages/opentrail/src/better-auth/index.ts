@@ -2,6 +2,9 @@ import type { BetterAuthPlugin } from "better-auth";
 import { createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { type Actor, type Authorize, defineActions, headersContext, OpentrailError, parseTraceparent } from "../index";
 import { cleanIp, inIpRange, ipBytes, ipRange } from "../request";
+import { type FeedApi, type FeedEndpoints, type FeedOptions, feedEndpoints } from "./feed";
+
+export type { FeedAccess, FeedApi, FeedEndpoints, FeedOptions, FeedQuery, FeedSession } from "./feed";
 
 /**
  * The actions this plugin records. Spread them into `defineActions` when the
@@ -41,6 +44,8 @@ export interface AuditLogger {
   log(event: any): Promise<unknown>;
   /** The context the app's own Opentrail middleware set, if any. */
   context?(): { ip?: string | undefined } | undefined;
+  /** `audit.api`, which the feed endpoints read through. */
+  api?: FeedApi;
 }
 
 export interface OpentrailAuditOptions {
@@ -56,7 +61,21 @@ export interface OpentrailAuditOptions {
   logUnknownEmails?: boolean;
   /** `context.source` on every event. Default `"better-auth"`. */
   source?: string;
+  /**
+   * Serve the feed as Better Auth endpoints, under `/audit` in Better Auth's
+   * path: `/api/auth/audit/feed`, `/events/:id`, `/actions` and `/export`.
+   * Each needs a session, and `access` says what it reads: each person's
+   * own activity by default. The app's `opentrail({ authorize })` isn't asked.
+   */
+  feed?: boolean | FeedOptions;
 }
+
+/** The plugin's endpoints: the feed's, unless `feed` is left out or `false`. */
+type EndpointsOf<O> = O extends { feed: infer F }
+  ? [F] extends [false | undefined]
+    ? Record<never, never>
+    : FeedEndpoints
+  : Record<never, never>;
 
 /** The parts of Better Auth's `advanced.ipAddress` that say where the client IP is. */
 interface AuthIpOptions {
@@ -235,8 +254,11 @@ function defined<T extends Record<string, unknown>>(obj: T): T | undefined {
  * List it after `twoFactor()`, whose hooks decide whether a sign-in has
  * finished. Listed before it, Better Auth refuses to start, with an error that says so.
  */
-export function opentrailAudit(options: OpentrailAuditOptions) {
+export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O) {
   const { audit } = options;
+  const endpoints = (
+    options.feed ? feedEndpoints(audit.api, options.feed === true ? {} : options.feed) : {}
+  ) as EndpointsOf<O>;
   const source = options.source ?? "better-auth";
   const enabled = (action: AuthAction) => options.events?.[action] !== false;
   // Values read in a before hook for the matching after hook, per request.
@@ -375,6 +397,7 @@ export function opentrailAudit(options: OpentrailAuditOptions) {
 
   return {
     id: "opentrail-audit",
+    endpoints,
     init(ctx: Ctx) {
       // After hooks run in the order plugins are listed. Listed before twoFactor(), this
       // plugin would see the password step's session before two-factor takes it back.

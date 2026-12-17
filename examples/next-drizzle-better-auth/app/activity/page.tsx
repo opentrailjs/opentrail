@@ -3,8 +3,8 @@ import { Header } from "@/components/header";
 import { requireTeam } from "@/lib/session";
 
 /**
- * The team's audit log. It reads /api/audit, where authorize limits every
- * read to the signed-in member's team, so a team never sees another's events.
+ * The team's audit log. It reads /api/auth/audit, where Better Auth limits
+ * every read to the signed-in member's team, so a team never sees another's events.
  */
 export default async function ActivityPage() {
   const { user, organizationId } = await requireTeam();

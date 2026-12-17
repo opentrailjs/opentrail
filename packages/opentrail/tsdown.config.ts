@@ -58,7 +58,13 @@ export default defineConfig([
     // must start with "use client" for Next.js, so they are built on their own.
     // Built together, the React entries share opentrail/client and the hooks
     // instead of a second copy.
-    entry: { client: "src/client/index.ts", react: "src/react/index.ts", explorer: "src/explorer/index.ts" },
+    entry: {
+      client: "src/client/index.ts",
+      react: "src/react/index.ts",
+      explorer: "src/explorer/index.ts",
+      // The auth client's plugin: types from the server plugin, and a few lines of code.
+      "better-auth-client": "src/better-auth/client.ts",
+    },
     format: ["esm", "cjs"],
     dts: true,
     sourcemap: true,

@@ -17,7 +17,7 @@ export const opentrailClient = createOpentrailClient<typeof audit>({ baseURL: "/
 
 | Option        | What it does                                                                   |
 | ------------- | ------------------------------------------------------------------------------ |
-| `baseURL`     | Where `audit.handler` is mounted, such as `"/api/audit"`                        |
+| `baseURL`     | Where `audit.handler` is mounted, such as `"/api/audit"`, or `"/api/auth/audit"` when [Better Auth serves the feed](/docs/better-auth#the-feed-served-by-better-auth) |
 | `fetch`       | Defaults to the global `fetch`                                                  |
 | `headers`     | Sent with every request, such as an auth header. A function is called each time |
 | `credentials` | Defaults to `"same-origin"`, so the app's session cookie goes along             |

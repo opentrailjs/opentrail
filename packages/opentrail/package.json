@@ -103,6 +103,16 @@
         "default": "./dist/better-auth.cjs"
       }
     },
+    "./better-auth/client": {
+      "import": {
+        "types": "./dist/better-auth-client.d.ts",
+        "default": "./dist/better-auth-client.js"
+      },
+      "require": {
+        "types": "./dist/better-auth-client.d.cts",
+        "default": "./dist/better-auth-client.cjs"
+      }
+    },
     "./client": {
       "import": {
         "types": "./dist/client.d.ts",

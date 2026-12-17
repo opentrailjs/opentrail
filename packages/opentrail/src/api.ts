@@ -1,5 +1,5 @@
 import type { ActionMap } from "./actions";
-import type { ActionsResponse } from "./handler";
+import type { ActionsResponse, Authorize } from "./handler";
 import type { PluginEndpointsOf } from "./plugin";
 import type { ActorType, AuditEvent, Outcome } from "./types";
 
@@ -7,6 +7,12 @@ import type { ActorType, AuditEvent, Outcome } from "./types";
 export interface ApiInput {
   /** The request's headers, such as `await headers()` in a Next.js Server Component: `authorize` reads them. */
   headers?: HeadersInit;
+  /**
+   * Decides this call's scope in place of `opentrail({ authorize })`, for code
+   * that already knows who is reading, as the Better Auth plugin's endpoints
+   * do with the session. It takes and returns what `authorize` does.
+   */
+  authorize?: Authorize;
   /** Answer with the `Response` the handler would send, instead of its data. */
   asResponse?: boolean;
 }
