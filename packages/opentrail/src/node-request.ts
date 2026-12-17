@@ -1,28 +1,15 @@
+import { type NodeHeaders, nodeHeaders } from "./node-headers";
 import { cleanIp, headersContext, type RequestContextOptions } from "./request";
 import type { RequestContext } from "./types";
 
+export { nodeHeaders } from "./node-headers";
+
 /** The parts of a Node request (Express, Fastify, NestJS, `http`) the helpers read. */
 export interface NodeLikeRequest {
-  headers: Record<string, string | string[] | number | undefined>;
+  headers: NodeHeaders;
   /** The client IP worked out by the framework, which follows its trust proxy setting. */
   ip?: string;
   socket?: { remoteAddress?: string } | null;
-}
-
-/** Turns Node's header object into a standard `Headers`. */
-export function nodeHeaders(raw: NodeLikeRequest["headers"]): Headers {
-  const headers = new Headers();
-  for (const [name, value] of Object.entries(raw)) {
-    if (value === undefined || name.startsWith(":")) continue;
-    for (const item of Array.isArray(value) ? value : [value]) {
-      try {
-        headers.append(name, String(item));
-      } catch {
-        // A header Headers won't accept (a bad name or value) is skipped, not fatal.
-      }
-    }
-  }
-  return headers;
 }
 
 /**

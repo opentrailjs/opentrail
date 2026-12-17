@@ -4,13 +4,23 @@ description: Serve events to the browser, and decide who can read which ones.
 icon: Rss
 ---
 
-`audit.handler` takes a `Request` and returns a `Response`, so it mounts in any framework.
+`audit.handler` takes a `Request` and returns a `Response`, so it mounts in any framework. In Next.js, `toNextJsHandler` gives the route every method, as Better Auth's does, so [plugin endpoints](/docs/plugins) that take `POST` work too:
 
 ```ts title="app/api/audit/[...path]/route.ts"
+import { toNextJsHandler } from "opentrail/next";
 import { audit } from "@/lib/audit";
 
-export const GET = (request: Request) => audit.handler(request);
+export const { GET, POST, PATCH, PUT, DELETE } = toNextJsHandler(audit);
 ```
+
+| Framework | Mount it with |
+| --------- | ------------- |
+| Next.js   | `toNextJsHandler(audit)` from `opentrail/next` |
+| Express, NestJS, `node:http` | `toNodeHandler(audit)` from `opentrail/node` |
+| Fastify   | `toFastifyHandler(audit)` from `opentrail/fastify` |
+| Hono, Bun, Deno, Workers | `audit.handler(request)` |
+
+See [Frameworks](/docs/frameworks) for each one.
 
 ## Routes
 

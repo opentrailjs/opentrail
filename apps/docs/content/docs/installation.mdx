@@ -131,9 +131,10 @@ In route handlers, `withOpentrail` from `opentrail/next` does this for you. See 
 See [The feed endpoint](/docs/feed) for who can read what.
 
 ```ts title="app/api/audit/[...path]/route.ts"
+import { toNextJsHandler } from "opentrail/next";
 import { audit } from "@/lib/audit";
 
-export const GET = (request: Request) => audit.handler(request);
+export const { GET, POST, PATCH, PUT, DELETE } = toNextJsHandler(audit);
 ```
 
 </Step>

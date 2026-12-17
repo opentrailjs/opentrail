@@ -31,6 +31,7 @@ export default defineConfig([
       hono: "src/hono.ts",
       next: "src/next.ts",
       express: "src/express.ts",
+      node: "src/node.ts",
       fastify: "src/fastify.ts",
       nestjs: "src/nestjs.ts",
       trpc: "src/trpc.ts",

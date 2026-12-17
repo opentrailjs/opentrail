@@ -1,3 +1,4 @@
+import { type FetchHandler, fetchHandler } from "./fetch-handler";
 import type { ContextRunner, HelperOptions } from "./integrations";
 import { requestContext } from "./request";
 
@@ -26,4 +27,25 @@ export function withOpentrail<Args extends unknown[], R>(
       async () => handler(request, ...args),
     );
   };
+}
+
+type RouteHandler = (request: Request) => Promise<Response>;
+
+/**
+ * The route handlers for `app/api/audit/[...path]/route.ts`, every method
+ * served by `audit.handler`, as Better Auth's `toNextJsHandler` does:
+ *
+ * ```ts
+ * export const { GET, POST, PATCH, PUT, DELETE } = toNextJsHandler(audit);
+ * ```
+ */
+export function toNextJsHandler(target: FetchHandler): {
+  GET: RouteHandler;
+  POST: RouteHandler;
+  PATCH: RouteHandler;
+  PUT: RouteHandler;
+  DELETE: RouteHandler;
+} {
+  const handler = fetchHandler(target);
+  return { GET: handler, POST: handler, PATCH: handler, PUT: handler, DELETE: handler };
 }

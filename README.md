@@ -152,7 +152,7 @@ Mount the handler once. It refuses every request until you say who may read what
 
 ```ts
 // app/api/audit/[...path]/route.ts
-export const GET = (request: Request) => audit.handler(request);
+export const { GET, POST, PATCH, PUT, DELETE } = toNextJsHandler(audit); // opentrail/next
 
 // lib/audit.ts
 opentrail({

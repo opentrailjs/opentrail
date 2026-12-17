@@ -56,10 +56,13 @@ A small helper keeps this to one line per action. The [invoices example](https:/
 
 ### The feed endpoint
 
+`toNextJsHandler` gives the route every method, each served by `audit.handler`:
+
 ```ts title="app/api/audit/[...path]/route.ts"
+import { toNextJsHandler } from "opentrail/next";
 import { audit } from "@/lib/audit";
 
-export const GET = (request: Request) => audit.handler(request);
+export const { GET, POST, PATCH, PUT, DELETE } = toNextJsHandler(audit);
 ```
 
 ## Hono
@@ -75,7 +78,7 @@ app.use(
   }),
 );
 
-app.get("/api/audit/*", (c) => audit.handler(c.req.raw));
+app.all("/api/audit/*", (c) => audit.handler(c.req.raw));
 ```
 
 ## Express
@@ -95,6 +98,14 @@ app.use(
 
 The IP is `req.ip`. Behind a load balancer or proxy, set Express's [`trust proxy`](https://expressjs.com/en/guide/behind-proxies.html) so it is the client's address and not the proxy's. Works with Express 4 and 5.
 
+Serve the feed with `toNodeHandler`. It can go before or after `express.json()`: a body Express already parsed is passed on.
+
+```ts
+import { toNodeHandler } from "opentrail/node";
+
+app.all("/api/audit/*splat", toNodeHandler(audit)); // Express 4: "/api/audit/*"
+```
+
 ## Fastify
 
 Register the plugin after your auth hooks. It applies to every route in the app:
@@ -111,6 +122,14 @@ await app.register(
 
 The context starts in a `preHandler` hook, so it covers the route handler and the hooks after it. The IP is `request.ip`: set Fastify's `trustProxy` behind a proxy.
 
+Serve the feed with `toFastifyHandler`. It takes the body Fastify parsed, and the reply goes through Fastify, so hooks such as CORS still apply:
+
+```ts
+import { toFastifyHandler } from "opentrail/fastify";
+
+app.all("/api/audit/*", toFastifyHandler(audit));
+```
+
 ## NestJS
 
 An interceptor, because Nest runs interceptors after guards, so the user your auth guard sets is there:
@@ -125,7 +144,17 @@ app.useGlobalInterceptors(
 );
 ```
 
-It works on the Express and Fastify platforms. To use it in a module instead, provide it as `{ provide: APP_INTERCEPTOR, useFactory: () => new OpentrailInterceptor(audit, options) }`. Calls that aren't HTTP, such as microservice messages, pass through unchanged.
+Serve the feed from `main.ts` with `toNodeHandler`, which takes the body Nest's parser read:
+
+```ts title="main.ts"
+import { toNodeHandler } from "opentrail/node";
+
+app.use("/api/audit", toNodeHandler(audit));
+```
+
+On the Fastify platform, use `toFastifyHandler` on `app.getHttpAdapter().getInstance()` instead.
+
+The interceptor works on the Express and Fastify platforms. To use it in a module instead, provide it as `{ provide: APP_INTERCEPTOR, useFactory: () => new OpentrailInterceptor(audit, options) }`. Calls that aren't HTTP, such as microservice messages, pass through unchanged.
 
 ## tRPC
 
@@ -172,6 +201,11 @@ await audit.withContext({ actor: { type: "system", id: "billing-job" } }, () => 
 
 // The feed: any server that takes a Request and returns a Response
 const response = await audit.handler(request);
+
+// The feed from Node's own http server
+import { createServer } from "node:http";
+import { toNodeHandler } from "opentrail/node";
+createServer(toNodeHandler(audit)).listen(3000);
 ```
 
 On Cloudflare Workers, turn on the `nodejs_als` or `nodejs_compat` compatibility flag for AsyncLocalStorage.

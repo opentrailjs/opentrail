@@ -1,5 +1,7 @@
-import type { FastifyPluginCallback, FastifyRequest } from "fastify";
+import type { FastifyPluginCallback, FastifyReply, FastifyRequest } from "fastify";
+import { type FetchHandler, fetchHandler, internalError, mountLogger } from "./fetch-handler";
 import type { ContextRunner, HelperOptions } from "./integrations";
+import { nodeBody, nodeToRequest, responseHeaders } from "./node";
 import { nodeRequestContext } from "./node-request";
 
 export type OpentrailFastifyOptions = HelperOptions<FastifyRequest>;
@@ -37,4 +39,37 @@ export function opentrailFastify(audit: ContextRunner, options: OpentrailFastify
     [Symbol.for("fastify.display-name")]: "opentrail",
   });
   return plugin;
+}
+
+/**
+ * A Fastify route handler that serves `audit.handler`, with the body Fastify
+ * parsed. The reply goes through Fastify, so its hooks (CORS, say) still run.
+ *
+ * ```ts
+ * app.all("/api/audit/*", toFastifyHandler(audit));
+ * ```
+ */
+export function toFastifyHandler(
+  target: FetchHandler,
+): (request: FastifyRequest, reply: FastifyReply) => Promise<unknown> {
+  const handle = fetchHandler(target);
+  const logger = mountLogger(target);
+  return async (request, reply) => {
+    const controller = new AbortController();
+    reply.raw.once("close", () => {
+      if (!reply.raw.writableFinished) controller.abort();
+    });
+    let response: Response;
+    try {
+      response = await handle(
+        await nodeToRequest(request.raw, controller.signal, { body: request.body, url: request.url }),
+      );
+    } catch (error) {
+      logger.warn("[opentrail] The audit handler failed.", error);
+      response = internalError();
+    }
+    reply.status(response.status);
+    for (const [name, value] of responseHeaders(response)) reply.header(name, value);
+    return reply.send(nodeBody(response));
+  };
 }

@@ -153,6 +153,16 @@
         "default": "./dist/express.cjs"
       }
     },
+    "./node": {
+      "import": {
+        "types": "./dist/node.d.ts",
+        "default": "./dist/node.js"
+      },
+      "require": {
+        "types": "./dist/node.d.cts",
+        "default": "./dist/node.cjs"
+      }
+    },
     "./fastify": {
       "import": {
         "types": "./dist/fastify.d.ts",
