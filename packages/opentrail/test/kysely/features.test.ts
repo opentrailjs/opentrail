@@ -144,6 +144,32 @@ for (const target of kyselyDatabases) {
       await checkDeadLetters(audit, sink);
     });
 
+    it("insertRow keeps one row, without an error, when many writers insert the same key at once", async () => {
+      const rateLimit = { storage: "database" as const, tableName: "k_rate_limit" };
+      const audit = await fresh({ rateLimit }, "k_event");
+      // On a server, four pools, so sixteen writers really run at once.
+      const pools = target.server ? await Promise.all([1, 2, 3].map(() => target.connect())) : [];
+      try {
+        const adapters = [
+          audit.options.database,
+          ...pools.map(
+            (db) => opentrail({ database: kyselyAdapter(db, { tableName: "k_event" }), rateLimit }).options.database,
+          ),
+        ];
+        for (let round = 0; round < 30; round++) {
+          const key = `race-${round}`;
+          const row = (i: number) => ({ key, count: i, resetAt: new Date(), token: `t${i}` });
+          const results = await Promise.allSettled(
+            Array.from({ length: 16 }, (_, i) => adapters[i % adapters.length]?.insertRow?.("k_rate_limit", row(i))),
+          );
+          expect(results.filter((r) => r.status === "rejected")).toEqual([]);
+          expect(await audit.options.database.getRow?.("k_rate_limit", key)).toMatchObject({ key });
+        }
+      } finally {
+        for (const db of pools) await db.destroy();
+      }
+    });
+
     it("deleteRow removes a rate limit count only while its token still holds the value", async () => {
       const audit = await fresh({ rateLimit: { storage: "database", tableName: "k_rate_limit" } }, "k_event");
       await checkDeleteRow(audit.options.database, "k_rate_limit");

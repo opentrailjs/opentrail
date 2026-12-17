@@ -19,6 +19,8 @@ interface Target {
   name: string;
   provider: KyselyProvider;
   enabled: boolean;
+  /** A database server: each `connect()` is another pool on the same data, for writers that really run at once. */
+  server?: boolean;
   connect(): Promise<Kysely<Any>>;
   /** SQL Server only: a connection with XACT_ABORT ON, which tedious's `abortTransactionOnError` sets. */
   connectAborting?(): Promise<Kysely<Any>>;
@@ -83,6 +85,7 @@ const targets: Target[] = [
     name: "Postgres (node-postgres)",
     provider: "pg",
     enabled: Boolean(PG_URL),
+    server: true,
     async connect() {
       const { Pool } = await import("pg");
       const { PostgresDialect } = await import("kysely");
@@ -95,6 +98,7 @@ const targets: Target[] = [
     name: "MySQL (mysql2)",
     provider: "mysql",
     enabled: Boolean(MYSQL_URL),
+    server: true,
     async connect() {
       const mysql = await import("mysql2");
       const { MysqlDialect } = await import("kysely");
@@ -107,6 +111,7 @@ const targets: Target[] = [
     name: "SQL Server (tedious)",
     provider: "mssql",
     enabled: Boolean(MSSQL_URL),
+    server: true,
     async connect() {
       return new Kysely<Any>({ dialect: await mssqlDialect(MSSQL_URL as string) });
     },

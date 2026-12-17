@@ -111,6 +111,27 @@ for (const target of kyselyDatabases) {
       expect(await adapter.get(dropped.id)).toBeNull();
     });
 
+    it("stores one event, without an error, when many writers log the same idempotency key at once", async () => {
+      const { db } = await connect();
+      // On a server, four pools, so sixteen writers really run at once.
+      const pools = target.server ? await Promise.all([1, 2, 3].map(() => target.connect())) : [];
+      try {
+        const audits = [db, ...pools].map((d) => opentrail({ database: kyselyAdapter(d) }));
+        for (let round = 0; round < 30; round++) {
+          const idempotencyKey = `race-job-${round}-${crypto.randomUUID()}`;
+          const results = await Promise.allSettled(
+            Array.from({ length: 16 }, (_, i) =>
+              audits[i % audits.length]?.log({ action: "invoice.charged", idempotencyKey }),
+            ),
+          );
+          expect(results.filter((r) => r.status === "rejected")).toEqual([]);
+          expect(await kyselyAdapter(db).getByIdempotencyKeys?.([idempotencyKey])).toHaveLength(1);
+        }
+      } finally {
+        for (const d of pools) await d.destroy();
+      }
+    });
+
     it("skips a repeated idempotency key inside a transaction, which goes on and commits", async () => {
       const { db } = await connect();
       const audit = opentrail({ database: kyselyAdapter(db) });

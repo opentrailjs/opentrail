@@ -82,9 +82,11 @@ function isDuplicateKey(error: unknown): boolean {
 /**
  * Inserts one row on SQL Server unless a row with its `column` value is
  * stored. A duplicate-key error, even one the code catches, dooms the caller's
- * transaction when XACT_ABORT is ON, so this raises none. UPDLOCK and HOLDLOCK
- * hold the value's range until the transaction ends, so two writers can't both
- * find it free.
+ * transaction when XACT_ABORT is ON, so this raises none. The check and the
+ * insert are one statement, so UPDLOCK and HOLDLOCK hold the value's range
+ * until the insert commits, with or without the caller's transaction, and two
+ * writers can't both find it free. (`IF NOT EXISTS ... INSERT` is two
+ * statements: outside a transaction the lock went with the first.)
  */
 async function insertUnlessStored(
   executor: AnyKysely,
@@ -93,7 +95,7 @@ async function insertUnlessStored(
   column: string,
 ): Promise<void> {
   const columns = Object.keys(values);
-  await sql`IF NOT EXISTS (SELECT 1 FROM ${sql.table(table)} WITH (UPDLOCK, HOLDLOCK) WHERE ${sql.ref(column)} = ${values[column]}) INSERT INTO ${sql.table(table)} (${sql.join(columns.map((c) => sql.ref(c)))}) VALUES (${sql.join(columns.map((c) => values[c]))})`.execute(
+  await sql`INSERT INTO ${sql.table(table)} (${sql.join(columns.map((c) => sql.ref(c)))}) SELECT ${sql.join(columns.map((c) => values[c]))} WHERE NOT EXISTS (SELECT 1 FROM ${sql.table(table)} WITH (UPDLOCK, HOLDLOCK) WHERE ${sql.ref(column)} = ${values[column]})`.execute(
     executor,
   );
 }
