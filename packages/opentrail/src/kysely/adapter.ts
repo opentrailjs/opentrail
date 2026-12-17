@@ -379,6 +379,15 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
         .executeTakeFirst();
       return Number(result?.numUpdatedRows ?? 0) > 0;
     },
+    async deleteRow(name, key, { where }) {
+      const { def } = tableColumns(name);
+      const result = await db
+        .deleteFrom(name)
+        .where(columnName(def.primaryKey), "=", key)
+        .where(columnName(where.field), where.equals === null ? "is" : "=", where.equals)
+        .executeTakeFirst();
+      return Number(result?.numDeletedRows ?? 0) > 0;
+    },
     schema: {
       generate: ({ tableName: name }) =>
         generateKyselySchema({ provider, tableName: name, schema: schema as Partial<OpentrailSchema> }),

@@ -46,7 +46,7 @@ import {
   type HeaderSource,
   readContextHeader,
 } from "./propagation";
-import { checkRateLimitOptions, type RateLimitOptions } from "./rate-limit-config";
+import { checkRateLimitAdapter, checkRateLimitOptions, type RateLimitOptions } from "./rate-limit-config";
 import { createRedactor, type RedactOptions } from "./redact";
 import { requestContext, truncateIp } from "./request";
 import type { Holds, PruneOptions, PruneReport } from "./retention";
@@ -613,6 +613,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   const pluginCtx: OpentrailContext = { options, adapter, context: () => store.get(), logger };
   const schema = opentrailSchema(options);
   adapter.configure?.(schema);
+  checkRateLimitAdapter(options.rateLimit, adapter);
 
   let initPromise: Promise<void> | undefined;
   function ensureInit(): Promise<void> {
@@ -968,6 +969,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         trustedOrigins: options.trustedOrigins,
         disableCSRFCheck: options.disableCSRFCheck,
         rateLimit: options.rateLimit,
+        database: adapter,
         authorize: options.authorize,
         actions: options.actions,
         plugins,

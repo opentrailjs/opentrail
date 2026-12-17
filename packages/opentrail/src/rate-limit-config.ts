@@ -1,5 +1,6 @@
 import { OpentrailError } from "./errors";
 import type { ClientIp } from "./request";
+import type { OpentrailAdapter } from "./types";
 
 /** How many requests a client may make to a route in a window. */
 export interface RateLimitRule {
@@ -34,8 +35,14 @@ export interface RateLimitOptions {
   window?: number;
   /** Requests per window, for each client IP and route. Default 100. */
   max?: number;
-  /** Where the counts are kept. Default `"memory"`, one count per server. */
-  storage?: "memory";
+  /**
+   * Where the counts are kept. `"memory"` (the default) counts on each
+   * server on its own; `"database"` counts every server's requests together,
+   * in the `audit_rate_limit` table that `opentrail generate` adds.
+   */
+  storage?: "memory" | "database";
+  /** The table with `storage: "database"`. Default `"audit_rate_limit"`. */
+  tableName?: string;
   /** Your own store, used instead of `storage`. */
   customStorage?: RateLimitStorage;
   /**
@@ -83,11 +90,23 @@ export function checkRateLimitOptions(options: RateLimitOptions | undefined): vo
   if (max !== undefined && !(Number.isInteger(max) && max >= 1)) {
     throw new OpentrailError("CONFIG", "rateLimit.max must be a whole number of 1 or more.");
   }
-  if (storage !== undefined && storage !== "memory") {
-    throw new OpentrailError("CONFIG", 'rateLimit.storage must be "memory", or use customStorage.');
+  if (storage !== undefined && storage !== "memory" && storage !== "database") {
+    throw new OpentrailError("CONFIG", 'rateLimit.storage must be "memory" or "database", or use customStorage.');
   }
   if (customStorage !== undefined && typeof customStorage?.consume !== "function") {
     throw new OpentrailError("CONFIG", "rateLimit.customStorage needs a consume(key, rule) function.");
   }
   for (const [path, rule] of Object.entries(customRules ?? {})) badRule(`rateLimit.customRules["${path}"]`, rule);
+}
+
+/** With `storage: "database"`, the adapter must be able to count: checked when `opentrail()` starts. */
+export function checkRateLimitAdapter(options: RateLimitOptions | undefined, adapter: OpentrailAdapter): void {
+  if (options?.storage !== "database" || options.customStorage) return;
+  const a = adapter;
+  if (!a.getRow || !a.insertRow || !a.updateRow || !a.deleteRow || !a.readRows) {
+    throw new OpentrailError(
+      "CONFIG",
+      `The "${a.id}" adapter can't keep rate limit counts: it needs getRow, insertRow, updateRow, deleteRow and readRows. Use storage: "memory" or customStorage.`,
+    );
+  }
 }

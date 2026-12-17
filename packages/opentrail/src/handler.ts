@@ -7,7 +7,7 @@ import type { TrustedOrigins } from "./origins-config";
 import type { Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
 import { createRateLimiter } from "./rate-limit";
 import type { RateLimitOptions } from "./rate-limit-config";
-import type { Actor, ActorType, AuditEvent, Outcome } from "./types";
+import type { Actor, ActorType, AuditEvent, OpentrailAdapter, Outcome } from "./types";
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -157,6 +157,8 @@ interface HandlerDeps {
   trustedOrigins?: TrustedOrigins;
   disableCSRFCheck?: boolean;
   rateLimit?: RateLimitOptions;
+  /** Where the rate limit keeps its counts with `storage: "database"`. */
+  database?: OpentrailAdapter;
   authorize: Authorize | undefined;
   actions: ActionMap | undefined;
   plugins: readonly OpentrailPlugin[];
@@ -469,7 +471,7 @@ export function normalizeBasePath(basePath: string | undefined): string {
 export function createHandler(deps: HandlerDeps): (request: Request) => Promise<Response> {
   let warnedNoAuthorize = false;
   const origins = createOriginGuard(deps.trustedOrigins, deps.disableCSRFCheck ?? false);
-  const limiter = createRateLimiter(deps.rateLimit, deps.logger);
+  const limiter = createRateLimiter(deps.rateLimit, deps.logger, deps.database);
 
   /** The request's path under basePath, or `undefined` outside it. */
   function under(request: Request): string | undefined {

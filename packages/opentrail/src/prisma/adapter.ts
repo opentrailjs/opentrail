@@ -174,7 +174,7 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       throw new OpentrailError(
         "CONFIG",
         `The Prisma client has no "${name}" model for the "${table}" table. Add it with ` +
-          "`npx opentrail generate --adapter prisma --config <file>`, then run `prisma generate`.",
+          "`npx opentrail generate --adapter prisma`, then run `prisma generate`.",
       );
     }
     return { d, def };
@@ -349,6 +349,11 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
         where: { [def.primaryKey]: key, [where.field]: where.equals },
         data,
       });
+      return Number(count) > 0;
+    },
+    async deleteRow(table, key, { where }) {
+      const { d, def } = pluginTable(table);
+      const { count } = await d.deleteMany({ where: { [def.primaryKey]: key, [where.field]: where.equals } });
       return Number(count) > 0;
     },
     schema: {

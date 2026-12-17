@@ -4,6 +4,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
 import { toNodeHandler } from "../../src/node";
 import { type OpentrailOptions, opentrail } from "../../src/opentrail";
+import type { RateLimitOptions } from "../../src/rate-limit-config";
+import { opentrailSchema, rateLimitTable } from "../../src/schema";
+import { checkDeleteRow, checkSharedCount, pingPlugin } from "./rate-limit-checks";
 
 const APP = "http://app.test/api/audit";
 
@@ -206,5 +209,106 @@ describe("the client IP from a Node server", () => {
     expect((await fetch(`${base}/export`)).status).toBe(200);
     const { events } = await audit.query({ action: "audit_log.exported" });
     expect(events[0]?.context?.ip).toBe("127.0.0.1");
+  });
+});
+
+describe("rate limit counts in the database", () => {
+  const TABLE = "audit_rate_limit";
+  const options = (extra: Partial<RateLimitOptions> = {}) => ({
+    rateLimit: { enabled: true, storage: "database" as const, ...extra },
+    authorize: () => ({ all: true as const }),
+    plugins: [pingPlugin],
+    logger: { warn: vi.fn() },
+  });
+  const rows = (database: ReturnType<typeof memoryAdapter>) => [...(database.tables.get(TABLE)?.values() ?? [])];
+
+  it("adds the audit_rate_limit table to the schema, or the one tableName names", () => {
+    expect(opentrailSchema({ rateLimit: { storage: "database" } }).tables).toEqual({ [TABLE]: rateLimitTable() });
+    expect(Object.keys(opentrailSchema({ rateLimit: { storage: "database", tableName: "rl" } }).tables)).toEqual([
+      "rl",
+    ]);
+    expect(opentrailSchema({ rateLimit: { storage: "memory" } }).tables).toEqual({});
+    expect(rateLimitTable()).toEqual({
+      primaryKey: "key",
+      fields: {
+        key: { type: "string", required: true },
+        count: { type: "number", required: true },
+        resetAt: { type: "date", required: true },
+        token: { type: "string" },
+      },
+    });
+  });
+
+  it("counts every server's requests together", async () => {
+    const database = memoryAdapter();
+    const one = opentrail({ database, ...options({ max: 3 }) });
+    const two = opentrail({ database, ...options({ max: 3 }) });
+    const seen = [];
+    for (const audit of [one, two, one, two]) seen.push((await audit.handler(from("203.0.113.5"))).status);
+    expect(seen).toEqual([200, 200, 200, 429]);
+    expect(rows(database)).toEqual([
+      { key: "203.0.113.5|/feed", count: 3, resetAt: expect.any(Date), token: expect.any(String) },
+    ]);
+    // A changed rule takes the stored count as it is.
+    expect((await opentrail({ database, ...options({ max: 4 }) }).handler(from("203.0.113.5"))).status).toBe(200);
+  });
+
+  it("starts a new window when the last one has ended, with Retry-After until then", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-17T10:00:00Z") });
+    const database = memoryAdapter();
+    const audit = opentrail({ database, ...options({ window: 10, max: 1 }) });
+    expect((await audit.handler(from("203.0.113.5"))).status).toBe(200);
+    vi.setSystemTime(new Date("2026-12-17T10:00:04Z"));
+    const limited = await audit.handler(from("203.0.113.5"));
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBe("6");
+    vi.setSystemTime(new Date("2026-12-17T10:00:10Z"));
+    expect((await audit.handler(from("203.0.113.5"))).status).toBe(200);
+    expect(rows(database)[0]).toMatchObject({ count: 1, resetAt: new Date("2026-12-17T10:00:20Z") });
+  });
+
+  it("drops the counts of windows that have ended, a few at a time", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-17T10:00:00Z") });
+    const database = memoryAdapter();
+    const audit = opentrail({ database, ...options({ window: 1, max: 1000 }) });
+    for (let i = 0; i < 150; i++) await audit.handler(from(`198.51.100.${i}`));
+    expect(rows(database)).toHaveLength(150);
+    vi.setSystemTime(new Date("2026-12-17T10:00:02Z"));
+    for (let i = 0; i < 400; i++) await audit.handler(from("203.0.113.5"));
+    await vi.waitFor(() => expect(rows(database).map((r) => r.key)).toEqual(["203.0.113.5|/feed"]));
+  });
+
+  it("keeps a key short enough for any database, however long the route", async () => {
+    const database = memoryAdapter();
+    const path = `/${"long-part/".repeat(40)}end`;
+    const audit = opentrail({
+      database,
+      ...options(),
+      plugins: [{ id: "long", endpoints: { long: { path, handler: () => "ok" } } }],
+    });
+    expect((await audit.handler(from("2001:db8:1:2::1", path))).status).toBe(200);
+    const [row] = rows(database);
+    expect(String(row?.key).length).toBeLessThanOrEqual(255);
+    expect(row?.key).toMatch(/^2001:0db8:0001:0002::\/64\|#[0-9a-f]{64}$/);
+  });
+
+  it("needs an adapter that can count", () => {
+    const database = memoryAdapter();
+    delete (database as { deleteRow?: unknown }).deleteRow;
+    expect(() => opentrail({ database, ...options() })).toThrow(
+      /can't keep rate limit counts: it needs getRow, insertRow, updateRow, deleteRow and readRows/,
+    );
+    expect(() => opentrail({ database: memoryAdapter(), ...options({ tableName: "bad name" }) })).toThrow(/bad name/);
+  });
+
+  it("deleteRow removes a row only while a field still holds the value", async () => {
+    const database = memoryAdapter();
+    opentrail({ database, ...options() });
+    await checkDeleteRow(database, TABLE);
+  });
+
+  it("lets exactly max requests through when two servers count at once", async () => {
+    const database = memoryAdapter();
+    await checkSharedCount((o) => opentrail({ database, ...o }), TABLE);
   });
 });

@@ -57,6 +57,12 @@ So that only one server sends to a sink at a time, delivery also uses `insertRow
 | ---------------------------------------------------- | -------------------------------------------------------------- |
 | `updateRow(table, key, values, { where: { field, equals } })` | Sets `values` on the row with this key, in one statement, only while the string field `field` holds `equals`, or is empty when `equals` is `null`. A `null` value stores NULL, as in `upsertRow`. Returns whether it wrote the row |
 
+The [rate limit](/docs/security#rate-limiting) with `storage: "database"` needs `getRow`, `insertRow`, `updateRow`, `readRows` and one more method:
+
+| Method                                         | What it does                                                   |
+| ---------------------------------------------- | -------------------------------------------------------------- |
+| `deleteRow(table, key, { where: { field, equals } })` | Deletes the row with this key, in one statement, only while the string field `field` holds `equals`, or is empty when `equals` is `null`. Returns whether it deleted a row |
+
 [Retention](/docs/retention) needs all of those, `upsertRow` for releasing a hold, and `deleteEvents(ids)`, which deletes the events with these ids and returns how many it deleted. `createAdapter` passes it at most 500 ids at a time, or fewer when you set `maxParameters` lower: the most values your database binds in one statement.
 
 The [Kysely adapter](/docs/kysely) covers Postgres, MySQL, SQLite and SQL Server without an ORM. A MongoDB adapter is on the [roadmap](/docs/roadmap).

@@ -34,6 +34,16 @@ export const OUTBOX_SCHEMA: OpentrailSchema = {
         resentAt: { type: "date" },
       },
     },
+    // The rate limit's table, with rateLimit: { storage: "database" }.
+    outbox_rate_limit: {
+      primaryKey: "key",
+      fields: {
+        key: { type: "string", required: true },
+        count: { type: "number", required: true },
+        resetAt: { type: "date", required: true },
+        token: { type: "string" },
+      },
+    },
     // A plugin table with an optional JSON field (NOTE_TABLE in test/core/json-checks.ts).
     outbox_note: {
       primaryKey: "id",

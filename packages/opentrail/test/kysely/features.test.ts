@@ -14,6 +14,7 @@ import { checkDeadLetters, skippingSink } from "../core/dead-letter-checks";
 import { checkJsonNull, checkJsonValues, notesPlugin } from "../core/json-checks";
 import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
 import { oldEvents } from "../core/old-events";
+import { checkDeleteRow, checkSharedCount, pingPlugin } from "../core/rate-limit-checks";
 import { type KyselyTestDatabase, kyselyDatabases, openKysely } from "./setup/databases";
 
 const open: KyselyTestDatabase[] = [];
@@ -73,6 +74,7 @@ const TABLES = [
   "k_hold",
   "k_subject_key",
   "k_note",
+  "k_rate_limit",
   "m_event",
   "m_delivery",
 ];
@@ -140,6 +142,21 @@ for (const target of kyselyDatabases) {
         "k_event",
       );
       await checkDeadLetters(audit, sink);
+    });
+
+    it("deleteRow removes a rate limit count only while its token still holds the value", async () => {
+      const audit = await fresh({ rateLimit: { storage: "database", tableName: "k_rate_limit" } }, "k_event");
+      await checkDeleteRow(audit.options.database, "k_rate_limit");
+    });
+
+    it("counts two servers' requests together in the rate limit table, exactly", async () => {
+      const rateLimit = { storage: "database" as const, tableName: "k_rate_limit" };
+      await fresh({ rateLimit, plugins: [pingPlugin] }, "k_event");
+      const { db } = await connect();
+      await checkSharedCount(
+        (o) => opentrail({ ...o, database: kyselyAdapter(db, { tableName: "k_event" }) }),
+        "k_rate_limit",
+      );
     });
 
     it("updateRow changes a mark only while a field still holds the value", async () => {

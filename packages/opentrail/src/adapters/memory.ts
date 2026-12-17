@@ -134,6 +134,11 @@ export function memoryAdapter(): MemoryAdapter {
       Object.assign(found, structuredClone(values));
       return true;
     },
+    async deleteRow(table, key, { where }) {
+      const found = tables.get(table)?.get(key);
+      if (!found || (found[where.field] ?? null) !== where.equals) return false;
+      return tables.get(table)?.delete(key) ?? false;
+    },
   });
   return {
     ...base,

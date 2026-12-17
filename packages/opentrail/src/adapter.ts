@@ -79,6 +79,12 @@ export interface CreateAdapterConfig {
    * See `OpentrailAdapter.updateRow`.
    */
   updateRow?(table: string, key: string, values: Record<string, unknown>, opts: RowUpdateOptions): Promise<boolean>;
+  /**
+   * Deletes the row with this key only while `where.field` holds
+   * `where.equals`, in one statement, and returns whether it deleted a row.
+   * See `OpentrailAdapter.deleteRow`.
+   */
+  deleteRow?(table: string, key: string, opts: RowUpdateOptions): Promise<boolean>;
   /** Deletes the events with these ids (at most 500 at a time) and returns how many were deleted. Used by retention. */
   deleteEvents?(ids: string[], opts: { tableName: string }): Promise<number>;
 }
@@ -227,7 +233,17 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
     },
   };
   if (config.schema) adapter.schema = config.schema;
-  const { readAfter, getRow, upsertRow, readRows, insertRow, updateRow, getByIdempotencyKeys, deleteEvents } = config;
+  const {
+    readAfter,
+    getRow,
+    upsertRow,
+    readRows,
+    insertRow,
+    updateRow,
+    deleteRow,
+    getByIdempotencyKeys,
+    deleteEvents,
+  } = config;
   const idBatch = Math.min(ID_BATCH, checkMaxParameters(config.maxParameters, ID_BATCH));
   if (deleteEvents) {
     adapter.deleteEvents = async (ids) => {
@@ -287,16 +303,27 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
       await insertRow(table, encodeRow(table, row), { tx: opts?.tx });
     };
   }
+  /** The field a conditional write checks: a string field of the table, other than its key. */
+  const checkWhere = (method: string, table: string, opts: RowUpdateOptions) => {
+    const def = tableDef(table);
+    const where = def.fields[opts.where.field];
+    if (where?.type !== "string" || opts.where.field === def.primaryKey) {
+      throw new OpentrailError(
+        "CONFIG",
+        `${method} needs a string field of "${table}" other than its key, not "${opts.where.field}".`,
+      );
+    }
+    return def;
+  };
+  if (deleteRow) {
+    adapter.deleteRow = async (table, key, opts) => {
+      checkWhere("deleteRow", table, opts);
+      return deleteRow(table, key, { where: opts.where });
+    };
+  }
   if (updateRow) {
     adapter.updateRow = async (table, key, values, opts) => {
-      const def = tableDef(table);
-      const where = def.fields[opts.where.field];
-      if (where?.type !== "string" || opts.where.field === def.primaryKey) {
-        throw new OpentrailError(
-          "CONFIG",
-          `updateRow needs a string field of "${table}" other than its key, not "${opts.where.field}".`,
-        );
-      }
+      const def = checkWhere("updateRow", table, opts);
       const out: Record<string, unknown> = {};
       for (const [name, value] of Object.entries(values)) {
         const fd = def.fields[name];

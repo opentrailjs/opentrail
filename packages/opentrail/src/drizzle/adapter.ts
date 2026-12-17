@@ -235,6 +235,23 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
       }
       return changed > 0;
     },
+    async deleteRow(name, key, { where }) {
+      const { t, def } = pluginTableFor(name);
+      const remove = db
+        .delete(t)
+        .where(
+          and(
+            eq(t[def.primaryKey], key),
+            where.equals === null ? isNull(t[where.field]) : eq(t[where.field], where.equals),
+          ),
+        );
+      if (provider !== "mysql") return (await remove.returning({ key: t[def.primaryKey] })).length > 0;
+      const deleted = affectedRows(await remove, -1);
+      if (deleted < 0) {
+        throw new OpentrailError("WRITE_FAILED", "The MySQL driver didn't say how many rows the delete removed.");
+      }
+      return deleted > 0;
+    },
     schema: {
       generate: ({ tableName: name }) => generateDrizzleSchema({ provider, tableName: name, schema }),
       provider,

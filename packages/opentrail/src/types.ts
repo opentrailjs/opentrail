@@ -207,13 +207,23 @@ export interface OpentrailAdapter {
    */
   updateRow?(table: string, key: string, values: Record<string, unknown>, opts: RowUpdateOptions): Promise<boolean>;
   /**
+   * Deletes one row of a plugin table, but only while the string field
+   * `where.field` still holds `where.equals` (`null`: is empty), in one
+   * statement. Returns whether it deleted a row. Used by the rate limit's
+   * database storage, to drop counts whose window has ended.
+   */
+  deleteRow?(table: string, key: string, opts: RowUpdateOptions): Promise<boolean>;
+  /**
    * Deletes the events with these ids and returns how many were deleted. Used
    * only by retention (`audit.prune()`), never by `log()` or the feed.
    */
   deleteEvents?(ids: string[]): Promise<number>;
 }
 
-/** The condition for `updateRow`: the row changes only while `field` holds `equals`, or is empty when it is `null`. */
+/**
+ * The condition for `updateRow` and `deleteRow`: the row changes only while
+ * `field` holds `equals`, or is empty when it is `null`.
+ */
 export interface RowUpdateOptions {
   where: { field: string; equals: string | null };
 }

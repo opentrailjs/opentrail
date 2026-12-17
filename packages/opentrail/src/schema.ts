@@ -53,6 +53,26 @@ export function camelName(table: string): string {
  * commits a little late is still sent, once. `failedBatch` keeps the ids of a
  * batch that failed, so it is sent again just as it was.
  */
+/** The table the rate limit keeps its counts in, with `rateLimit: { storage: "database" }`. */
+export const DEFAULT_RATE_LIMIT_TABLE = "audit_rate_limit";
+
+/** One count of the rate limit: a client's requests to one route in the current window. */
+export function rateLimitTable(): TableDef {
+  return {
+    primaryKey: "key",
+    fields: {
+      /** The client's IP, an IPv6 address's /64, and the route. */
+      key: { type: "string", required: true },
+      /** Requests counted in this window. */
+      count: { type: "number", required: true },
+      /** When the window ends and the count starts again. */
+      resetAt: { type: "date", required: true },
+      /** New on every write, so two servers counting at once don't lose a request. */
+      token: { type: "string" },
+    },
+  };
+}
+
 export function deliveryTable(): TableDef {
   return {
     primaryKey: "sinkId",
@@ -120,14 +140,17 @@ export interface SchemaOptions {
   retention?: { tableName?: string; holdTableName?: string };
   /** Adds the table of personal data keys. */
   personalData?: { tableName?: string };
+  /** Adds the rate limit's table with `storage: "database"`, unless `customStorage` is set. */
+  rateLimit?: { storage?: "memory" | "database"; tableName?: string; customStorage?: unknown };
 }
 
 /**
  * Everything the plugins add to the database: extra event columns from
  * `schema`, tables from `tables`, the delivery mark table when a plugin
  * has a `sink`, the dead letter table when a sink has `onRejected: "skip"`, the checkpoint table when `checkpoints` is set, and the legal
- * hold and retention record tables when `retention` is set, and the personal
- * data key table when `personalData` is set. The CLI writes
+ * hold and retention record tables when `retention` is set, the personal
+ * data key table when `personalData` is set, and the rate limit table with
+ * `rateLimit: { storage: "database" }`. The CLI writes
  * these; adapters get them through `configure`.
  */
 export function opentrailSchema(options: SchemaOptions): OpentrailSchema {
@@ -198,6 +221,9 @@ export function opentrailSchema(options: SchemaOptions): OpentrailSchema {
   }
   if (options.personalData) {
     addTable("Personal data", options.personalData.tableName ?? DEFAULT_KEY_TABLE, subjectKeyTable());
+  }
+  if (options.rateLimit?.storage === "database" && !options.rateLimit.customStorage) {
+    addTable("Rate limit", options.rateLimit.tableName ?? DEFAULT_RATE_LIMIT_TABLE, rateLimitTable());
   }
   return { fields, tables };
 }

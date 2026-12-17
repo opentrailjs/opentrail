@@ -66,6 +66,7 @@ const TABLES = [
   "outbox_delivery",
   "outbox_dead_letter",
   "outbox_note",
+  "outbox_rate_limit",
   ...PROOF_TABLES,
   ...KEPT_TABLES,
 ];

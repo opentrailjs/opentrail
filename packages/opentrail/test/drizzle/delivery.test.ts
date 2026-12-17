@@ -9,6 +9,7 @@ import { checkDeadLetters, skippingSink } from "../core/dead-letter-checks";
 import { checkJsonNull, checkJsonValues, NOTE_TABLE, notesPlugin } from "../core/json-checks";
 import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
 import { idAt } from "../core/old-events";
+import { checkDeleteRow, checkSharedCount } from "../core/rate-limit-checks";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
 
 const open: TestDatabase[] = [];
@@ -47,24 +48,27 @@ const TABLE = "outbox_event";
 const MARKS = "outbox_delivery";
 const LETTERS = "outbox_dead_letter";
 const NOTES = "outbox_note";
+const RATES = "outbox_rate_limit";
 
 for (const target of testDatabases) {
   const schema = opentrailSchema({
     plugins: [region, sinkPlugin().plugin, skippingSink().plugin],
     delivery: { tableName: MARKS, deadLetterTableName: LETTERS },
+    rateLimit: { storage: "database", tableName: RATES },
   });
   const events = auditTable(target.provider, TABLE, schema.fields);
   const marks = pluginTable(target.provider, MARKS, schema.tables[MARKS] as never);
   const letters = pluginTable(target.provider, LETTERS, schema.tables[LETTERS] as never);
   const notes = pluginTable(target.provider, NOTES, NOTE_TABLE as never);
+  const rates = pluginTable(target.provider, RATES, schema.tables[RATES] as never);
   let tdb: TestDatabase | undefined;
   const ready = async () => {
     if (!tdb) {
       tdb = await openDatabase(target);
       open.push(tdb);
-      await tdb.createTables({ events, marks, letters, notes });
+      await tdb.createTables({ events, marks, letters, notes, rates });
     }
-    await tdb.truncate([events, marks, letters, notes]);
+    await tdb.truncate([events, marks, letters, notes, rates]);
     return tdb;
   };
   const setup = async () => {
@@ -95,6 +99,22 @@ for (const target of testDatabases) {
     it("updateRow changes a mark only while a field still holds the value", async () => {
       const { audit } = await setup();
       await checkUpdateRow(audit.options.database, MARKS);
+    });
+
+    it("deleteRow removes a rate limit count only while its token still holds the value", async () => {
+      const { db } = await setup();
+      await checkDeleteRow(
+        opentrail({
+          database: drizzleAdapter(db, { tableName: TABLE }),
+          ...{ rateLimit: { storage: "database", tableName: RATES } },
+        }).options.database,
+        RATES,
+      );
+    });
+
+    it("counts two servers' requests together in the rate limit table, exactly", async () => {
+      const { db } = await setup();
+      await checkSharedCount((o) => opentrail({ database: drizzleAdapter(db, { tableName: TABLE }), ...o }), RATES);
     });
 
     it("keeps JSON values as they went in, strings that look like JSON too", async () => {

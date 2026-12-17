@@ -5,9 +5,11 @@ import type { AuditEvent } from "../../src/types";
 import { checkDeadLetters, skippingSink } from "../core/dead-letter-checks";
 import { checkJsonNull, checkJsonValues, notesPlugin } from "../core/json-checks";
 import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
+import { checkDeleteRow, checkSharedCount } from "../core/rate-limit-checks";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
 import { OUTBOX_SCHEMA } from "./setup/prepare-schema";
 
+const RATES = "outbox_rate_limit";
 const open: TestDatabase[] = [];
 afterAll(async () => {
   for (const d of open) await d.close();
@@ -42,6 +44,7 @@ it("the test schema matches what the plugins ask for", () => {
     opentrailSchema({
       plugins: [region, sinkPlugin().plugin, notesPlugin("outbox_note")],
       delivery: { tableName: "outbox_delivery", deadLetterTableName: "outbox_dead_letter" },
+      rateLimit: { storage: "database", tableName: RATES },
     }),
   ).toEqual(OUTBOX_SCHEMA);
 });
@@ -80,6 +83,25 @@ for (const target of testDatabases) {
     it("updateRow changes a mark only while a field still holds the value", async () => {
       const { audit } = await setup();
       await checkUpdateRow(audit.options.database, "outbox_delivery");
+    });
+
+    it("deleteRow removes a rate limit count only while its token still holds the value", async () => {
+      const { prisma } = await setup();
+      await checkDeleteRow(
+        opentrail({
+          database: prismaAdapter(prisma, { tableName: "outbox_event" }),
+          ...{ rateLimit: { storage: "database", tableName: RATES } },
+        }).options.database,
+        RATES,
+      );
+    });
+
+    it("counts two servers' requests together in the rate limit table, exactly", async () => {
+      const { prisma } = await setup();
+      await checkSharedCount(
+        (o) => opentrail({ database: prismaAdapter(prisma, { tableName: "outbox_event" }), ...o }),
+        RATES,
+      );
     });
 
     it("keeps JSON values as they went in, strings that look like JSON too", async () => {
