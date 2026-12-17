@@ -21,6 +21,7 @@ import { getTableConfig as sqliteTableConfig } from "drizzle-orm/sqlite-core";
 import { diff, normalize, stableString } from "../capture-values";
 import { type Changes, type LogInput, type Opentrail, OpentrailError } from "../index";
 import { tableNameRedactor } from "../redact-table";
+import { resolveSecret } from "../secret";
 import { type AnyDrizzle, detectProvider } from "./dialect";
 import type { DrizzleProvider } from "./schema";
 
@@ -224,7 +225,7 @@ function describeTable(shared: Shared, table: Table): TableInfo | null {
     pk,
     unique,
     autoId,
-    redact: tableNameRedactor(shared.audit.options.redact, name, target),
+    redact: tableNameRedactor(shared.audit.options.redact, name, target, resolveSecret(shared.audit.options.secret)),
     captured: true,
   };
   shared.tables.set(name, info);

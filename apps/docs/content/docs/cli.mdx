@@ -50,9 +50,10 @@ Run the command again after adding a plugin, then create a migration.
 | `opentrail prune`      | Removes events older than `retention.keep`, except those on legal hold or not yet sent to a sink, until none are left. It asks first; `-y, --yes` skips the question, and is needed without a terminal, as in a cron job. `--dry-run` shows what would be removed and removes nothing |
 | `opentrail export`     | Writes events to `./audit-export.csv`. Takes `--format csv` or `ndjson`, `--organization`, `--from`, `--to`, `-o, --output` and `--force` |
 | `opentrail health`     | Shows each sink's delivery lag, waiting events and failed tries, and exits with 1 when one is failing or behind. Takes `--behind-after` and `--json` |
+| `opentrail secret` | Prints a new secret, as `OPENTRAIL_SECRET`. See [The secret](/docs/security#the-secret) |
 | `opentrail keygen` | Prints a new Ed25519 key pair for signing checkpoints, as `OPENTRAIL_CHECKPOINT_PRIVATE_KEY` and `OPENTRAIL_CHECKPOINT_PUBLIC_KEY` |
 | `opentrail erase <id>` | Erases one person's details by deleting their key. Asks first. Takes `--reason`, `--ignore-holds` and `-y, --yes`. Needs `personalData` in the config |
-| `opentrail rewrap-keys` | Wraps every person's key with the first `personalData.secret`, so older secrets can be dropped. Needs `personalData` in the config |
+| `opentrail rewrap-keys` | Wraps every person's key with the first secret, so older secrets can be dropped. Needs `personalData` in the config |
 
 `migrate`, `checkpoint`, `verify`, `accept-late`, `prune`, `export`, `health`, `erase` and `rewrap-keys` need `--config`, the file that exports your `opentrail()` instance. Without a terminal to ask in, `migrate` and `erase` need `--yes`.
 

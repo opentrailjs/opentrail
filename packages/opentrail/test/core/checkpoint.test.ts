@@ -34,7 +34,8 @@ function setup(options: { maxEvents?: number; secret?: string | string[]; delay?
     opentrail({
       database,
       plugins: [region],
-      checkpoints: { secret, delay: options.delay ?? 0, maxEvents: options.maxEvents },
+      secret: secret,
+      checkpoints: { delay: options.delay ?? 0, maxEvents: options.maxEvents },
     });
   const audit = make();
   const rows = () => database.events as unknown as AdapterRow[];
@@ -270,7 +271,7 @@ describe("checkpoints", () => {
 
   it("waits five minutes by default before covering events", async () => {
     const database = memoryAdapter();
-    const audit = opentrail({ database, checkpoints: { secret: SECRET } });
+    const audit = opentrail({ database, secret: SECRET, checkpoints: {} });
     await database.insert([
       {
         ...toStoredEvent({
@@ -328,8 +329,8 @@ describe("checkpoints", () => {
   describe("signed with an Ed25519 key pair", () => {
     const withKeys = (
       database: ReturnType<typeof memoryAdapter>,
-      checkpoints: { secret?: string; privateKey?: string; publicKey?: string | string[] },
-    ) => opentrail({ database, plugins: [region], checkpoints: { delay: 0, maxEvents: 2, ...checkpoints } });
+      { secret, ...checkpoints }: { secret?: string; privateKey?: string; publicKey?: string | string[] },
+    ) => opentrail({ database, secret, plugins: [region], checkpoints: { delay: 0, maxEvents: 2, ...checkpoints } });
 
     it("signs with the private key, and verifies with the public key alone", async () => {
       const { privateKey, publicKey } = await keyPair();
@@ -391,7 +392,7 @@ describe("checkpoints", () => {
         /publicKey/,
       );
       expect(() => opentrail({ database: memoryAdapter(), checkpoints: {} })).toThrow(
-        /secret, a privateKey or a publicKey/,
+        /secret option or OPENTRAIL_SECRET/,
       );
       // Base64 of something else fails when the key is first used.
       const swapped = opentrail({ database: memoryAdapter(), checkpoints: { privateKey: publicKey, delay: 0 } });
@@ -424,19 +425,19 @@ describe("checkpoints", () => {
     const audit = opentrail({ database: memoryAdapter() });
     await expect(audit.checkpoint()).rejects.toThrow(OpentrailError);
     await expect(audit.verify()).rejects.toThrow(/checkpoints option/);
-    expect(() => opentrail({ database: memoryAdapter(), checkpoints: { secret: "short" } })).toThrow(/32 characters/);
-    expect(() => opentrail({ database: memoryAdapter(), checkpoints: { secret: SECRET, maxEvents: 0 } })).toThrow(
+    expect(() => opentrail({ database: memoryAdapter(), secret: "short", checkpoints: {} })).toThrow(/32 characters/);
+    expect(() => opentrail({ database: memoryAdapter(), secret: SECRET, checkpoints: { maxEvents: 0 } })).toThrow(
       /maxEvents/,
     );
     expect(() =>
-      opentrail({ database: memoryAdapter(), checkpoints: { secret: SECRET, delay: "soon" as "1s" } }),
+      opentrail({ database: memoryAdapter(), secret: SECRET, checkpoints: { delay: "soon" as "1s" } }),
     ).toThrow(/delay/);
   });
 
   it("refuses an adapter that can't read plugin tables", async () => {
     const base = memoryAdapter();
     const { readRows: _r, insertRow: _i, ...rest } = base;
-    const audit = opentrail({ database: rest, checkpoints: { secret: SECRET } });
+    const audit = opentrail({ database: rest, secret: SECRET, checkpoints: {} });
     await expect(audit.checkpoint()).rejects.toThrow(/readRows/);
   });
 });

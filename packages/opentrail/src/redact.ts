@@ -1,4 +1,4 @@
-import { OpentrailError } from "./errors";
+import { hmacKey } from "./secret";
 import type { Changes } from "./types";
 
 export const REDACTED = "[REDACTED]";
@@ -51,13 +51,6 @@ export interface RedactOptions {
   keys?: RedactKey[];
   /** Extra keys for events whose `target.type` is the table name. */
   tables?: Record<string, RedactKey[]>;
-  /**
-   * A secret for `hash` mode. With it, hashed values are HMAC-SHA-256 with
-   * this key, so nobody can guess a short value (a salary, a phone number)
-   * by hashing candidates. Keep it out of the database, for example in an
-   * environment variable. Without it, hash mode uses plain SHA-256.
-   */
-  hashKey?: string;
 }
 
 type Mode = "redact" | "hash";
@@ -130,18 +123,18 @@ function toHex(buffer: ArrayBuffer): string {
   return hex;
 }
 
-function hasher(hashKey: string | undefined): (value: unknown) => Promise<string> {
+/**
+ * `hash` mode: HMAC-SHA-256 with a key derived from the app's secret, so
+ * nobody can guess a short value (a salary, a phone number) by hashing
+ * candidates. Without a secret, plain SHA-256, marked `sha256:`.
+ */
+function hasher(secret: string | undefined): (value: unknown) => Promise<string> {
   const encoder = new TextEncoder();
   const encode = (value: unknown) => encoder.encode(JSON.stringify(value) ?? "undefined");
-  if (hashKey === undefined) {
+  if (secret === undefined) {
     return async (value) => `sha256:${toHex(await crypto.subtle.digest("SHA-256", encode(value)))}`;
   }
-  if (typeof hashKey !== "string" || hashKey.length < 16) {
-    throw new OpentrailError("CONFIG", "redact.hashKey must be a string of at least 16 characters.");
-  }
-  const key = crypto.subtle.importKey("raw", encoder.encode(hashKey), { name: "HMAC", hash: "SHA-256" }, false, [
-    "sign",
-  ]);
+  const key = hmacKey(secret, "redact", ["sign"]);
   return async (value) => `hmac-sha256:${toHex(await crypto.subtle.sign("HMAC", await key, encode(value)))}`;
 }
 
@@ -150,8 +143,8 @@ function hasher(hashKey: string | undefined): (value: unknown) => Promise<string
  * is written. Default keys are always replaced with `"[REDACTED]"`; app keys
  * can use `hash` mode instead.
  */
-export function createRedactor(options: RedactOptions = {}): Redactor {
-  const hash = hasher(options.hashKey);
+export function createRedactor(options: RedactOptions = {}, secret?: string): Redactor {
+  const hash = hasher(secret);
   const global = toMatchers(options.keys);
   const tables = new Map<string, Matcher[]>();
   for (const [table, keys] of Object.entries(options.tables ?? {})) tables.set(table, toMatchers(keys));

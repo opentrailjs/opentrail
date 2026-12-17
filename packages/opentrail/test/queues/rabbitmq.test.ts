@@ -17,7 +17,7 @@ const TRACE = "4bf92f3577b34da6a3ce929d0e0e4736";
 
 function setup() {
   const logger = { warn: vi.fn() };
-  const audit = opentrail({ database: memoryAdapter(), contextSecret: SECRET, logger });
+  const audit = opentrail({ database: memoryAdapter(), secret: SECRET, logger });
   return { audit, logger };
 }
 
@@ -152,7 +152,7 @@ describe("rabbitPublisher and rabbitSource", () => {
     ] as const) {
       const worker = opentrail({
         database: memoryAdapter(),
-        contextSecret: SECRET,
+        secret: SECRET,
         logger: { warn: () => {} },
         ...(contextAudience ? { contextAudience } : {}),
       });

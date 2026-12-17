@@ -18,7 +18,6 @@ const TABLE = "pd_event";
 const CHECKPOINTS = "pd_checkpoint";
 const KEYS = "pd_subject_key";
 const PERSONAL_SECRET = "a-personal-data-secret-of-32-chars!";
-const CHECKPOINT_SECRET = "a-checkpoint-secret-of-at-least-32-chars";
 
 for (const target of testDatabases) {
   const options = { checkpoints: { tableName: CHECKPOINTS }, personalData: { tableName: KEYS } };
@@ -44,8 +43,9 @@ for (const target of testDatabases) {
     const make = (secret: string | string[] = PERSONAL_SECRET) =>
       opentrail({
         database: drizzleAdapter(tdb?.db, { tableName: TABLE }),
-        checkpoints: { secret: CHECKPOINT_SECRET, tableName: CHECKPOINTS, delay: 0 },
-        personalData: { secret, tableName: KEYS, cacheTtl: 0 },
+        secret,
+        checkpoints: { tableName: CHECKPOINTS, delay: 0 },
+        personalData: { tableName: KEYS, cacheTtl: 0 },
       });
     return { db: tdb.db, tdb, audit: make(), make };
   };
@@ -103,7 +103,7 @@ for (const target of testDatabases) {
       expect(await make([NEW, PERSONAL_SECRET]).rewrapKeys()).toEqual({ checked: 1, rewrapped: 1 });
       const alan = (await make(NEW).query()).events.find((e) => e.actor?.id === "user_2");
       expect(alan?.actor?.name).toBe("Alan Turing");
-      await expect(make(PERSONAL_SECRET).query()).rejects.toThrow(/None of the personalData secrets/);
+      await expect(make(PERSONAL_SECRET).query()).rejects.toThrow(/None of the secrets opens the personal data key/);
     });
 
     it("writes the key and the event in one transaction", async ({ skip }) => {

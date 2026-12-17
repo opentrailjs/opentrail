@@ -46,9 +46,10 @@ for (const target of testDatabases) {
     const database = prismaAdapter(prisma, { tableName: TABLE });
     const audit = opentrail({
       database,
-      checkpoints: { secret: SECRET, tableName: "kept_checkpoint", delay: 0, maxEvents: 3 },
+      secret: SECRET,
+      checkpoints: { tableName: "kept_checkpoint", delay: 0, maxEvents: 3 },
       retention: { keep: "365d", tableName: "kept_retention", holdTableName: "kept_hold" },
-      personalData: { secret: "a-personal-data-secret-of-32-chars!", tableName: "kept_subject_key", cacheTtl: 0 },
+      personalData: { tableName: "kept_subject_key", cacheTtl: 0 },
     });
     const old = oldEvents(6, 400);
     await database.insert(old);

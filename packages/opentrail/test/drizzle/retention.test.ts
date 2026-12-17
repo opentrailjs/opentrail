@@ -55,7 +55,7 @@ for (const target of testDatabases) {
     const audit = opentrail({
       database,
       retention: { keep: "365d", tableName: RECORDS, holdTableName: HOLDS },
-      ...(opts.checkpoints ? { checkpoints: { secret: SECRET, tableName: CHECKPOINTS, delay: 0, maxEvents: 3 } } : {}),
+      ...(opts.checkpoints ? { secret: SECRET, checkpoints: { tableName: CHECKPOINTS, delay: 0, maxEvents: 3 } } : {}),
     });
     const old = oldEvents(6, 400);
     await database.insert(old);
@@ -118,7 +118,8 @@ for (const target of testDatabases) {
           },
         },
         retention: { keep: "365d", tableName: RECORDS, holdTableName: HOLDS, maxEvents: 5000 },
-        checkpoints: { secret: SECRET, tableName: CHECKPOINTS, delay: 0, maxEvents: 2200 },
+        secret: SECRET,
+        checkpoints: { tableName: CHECKPOINTS, delay: 0, maxEvents: 2200 },
       });
       // More ids than SQL Server (2100) or older SQLite (999) take in one statement.
       await database.insert(oldEvents(2200, 400));

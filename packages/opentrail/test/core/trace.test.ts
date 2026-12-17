@@ -44,7 +44,7 @@ describe("trace id", () => {
   });
 
   it("follows a job through a queue into the same trace", async () => {
-    const audit = opentrail({ database: memoryAdapter(), contextSecret: "x".repeat(32) });
+    const audit = opentrail({ database: memoryAdapter(), secret: "x".repeat(32) });
     const headers = await audit.withContext({ traceId: TRACE, actor: { type: "user", id: "u1" } }, async () => {
       await audit.log({ action: "invoice.paid" });
       return audit.contextHeaders();

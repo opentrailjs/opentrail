@@ -11,8 +11,8 @@ const audit = opentrail({
     "invoice.payment_requested": { target: "invoice" },
     "invoice.paid": { target: "invoice" },
   }),
-  // In a real app: process.env.AUDIT_CONTEXT_SECRET, the same in the API and the worker.
-  contextSecret: "example-secret-0123456789abcdef0123456789",
+  // In a real app, leave this out and set OPENTRAIL_SECRET, the same in the API and the worker.
+  secret: "example-secret-0123456789abcdef0123456789",
   logger: { warn: () => {} },
 });
 

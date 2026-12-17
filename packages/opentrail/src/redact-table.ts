@@ -15,12 +15,13 @@ export function tableNameRedactor(
   redact: RedactOptions | undefined,
   table: string,
   target: string,
+  secret: readonly string[] | undefined,
 ): ((changes: Changes) => Promise<Changes>) | undefined {
   const rules = redact?.tables?.[table];
   if (!rules || table === target) return undefined;
   const core = new Set([...(redact?.keys ?? []), ...(redact?.tables?.[target] ?? [])].map(keyOf));
   const own = rules.filter((k) => !core.has(keyOf(k)));
   if (own.length === 0) return undefined;
-  const redactor = createRedactor({ tables: { [table]: own }, hashKey: redact?.hashKey });
+  const redactor = createRedactor({ tables: { [table]: own } }, secret?.[0]);
   return (changes) => redactor.redactChanges(changes, table);
 }

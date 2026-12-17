@@ -20,7 +20,7 @@ const TRACE = "4bf92f3577b34da6a3ce929d0e0e4736";
 function setup() {
   return opentrail({
     database: memoryAdapter(),
-    contextSecret: SECRET,
+    secret: SECRET,
     logger: { warn: () => {} },
   });
 }

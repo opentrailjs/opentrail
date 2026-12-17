@@ -24,7 +24,7 @@ function setup(
       ...(opts.maxEvents ? { maxEvents: opts.maxEvents } : {}),
       ...(opts.archive ? { archive: opts.archive } : {}),
     },
-    ...(opts.checkpoints ? { checkpoints: { secret: SECRET, delay: 0, maxEvents: 3 } } : {}),
+    ...(opts.checkpoints ? { secret: SECRET, checkpoints: { delay: 0, maxEvents: 3 } } : {}),
   });
   const rows = () => database.events as unknown as AdapterRow[];
   const records = () => [...(database.tables.get(DEFAULT_RETENTION_TABLE)?.values() ?? [])];
@@ -299,7 +299,8 @@ describe("prune with checkpoints, when things go wrong", () => {
     const audit = opentrail({
       database,
       retention: { keep: "365d", maxEvents: 5000 },
-      checkpoints: { secret: SECRET, delay: 0, maxEvents: 1200 },
+      secret: SECRET,
+      checkpoints: { delay: 0, maxEvents: 1200 },
     });
     await database.insert(oldEvents(1200, 400));
     await audit.checkpoint();
@@ -478,7 +479,7 @@ function setupWithSinks(
       keep: "365d",
       ...(opts.waitForDelivery !== undefined ? { waitForDelivery: opts.waitForDelivery } : {}),
     },
-    ...(opts.checkpoints ? { checkpoints: { secret: SECRET, delay: 0, maxEvents: 3 } } : {}),
+    ...(opts.checkpoints ? { secret: SECRET, checkpoints: { delay: 0, maxEvents: 3 } } : {}),
   });
   const records = () => [...(database.tables.get(DEFAULT_RETENTION_TABLE)?.values() ?? [])];
   return { database, audit, records };

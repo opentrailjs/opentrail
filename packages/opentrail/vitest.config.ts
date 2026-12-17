@@ -16,6 +16,8 @@ export default defineConfig({
     fileParallelism: false,
     testTimeout: 30_000,
     hookTimeout: 60_000,
+    // The tests pass the secret themselves; one in the shell would turn on features they test without it.
+    env: { OPENTRAIL_SECRET: "" },
     projects: [
       { extends: true, test: { name: "react", include: ["test/react/**/*.test.{ts,tsx}"], environment: "jsdom" } },
       { extends: true, test: { name: "node", include: ["test/**/*.test.ts"], exclude: ["test/react/**"] } },

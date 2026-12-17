@@ -8,7 +8,7 @@ icon: Waypoints
 
 <Install packages="opentrail kafkajs" />
 
-Set `contextSecret` first, the same in the API and the worker. See [Queues and jobs](/docs/queues).
+Set the same `OPENTRAIL_SECRET` in the API and the worker first. See [Queues and jobs](/docs/queues).
 
 To send every audit event to a Kafka topic, use `kafkaSink`. See [Sinks and delivery](/docs/delivery#kafka-sink).
 

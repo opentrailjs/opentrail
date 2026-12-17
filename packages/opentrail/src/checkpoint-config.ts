@@ -6,7 +6,7 @@
 import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
 import type { Duration } from "./plugin";
-import { normalizeSecrets } from "./propagation";
+import { missingSecret } from "./secret";
 import type { TableDef } from "./types";
 
 /** The checkpoint table's name when `checkpoints.tableName` isn't set. */
@@ -16,14 +16,6 @@ const DEFAULT_MAX_EVENTS = 1000;
 const MAX_MAX_EVENTS = 10_000;
 
 export interface CheckpointOptions {
-  /**
-   * Signs each checkpoint with HMAC-SHA256, so someone who can write to the
-   * database but doesn't have this secret can't make a checkpoint that
-   * verifies. At least 32 characters; keep it out of the database. Pass a
-   * list to rotate: the first one signs, all of them are accepted. Whoever
-   * can verify with it can also sign: use `privateKey` so auditors can't.
-   */
-  secret?: string | readonly string[];
   /**
    * An Ed25519 private key that signs new checkpoints instead of `secret`:
    * PKCS#8, as PEM or base64. `opentrail keygen` makes a pair. Anyone with
@@ -113,14 +105,17 @@ function keyOption(text: unknown, name: string): Uint8Array<ArrayBuffer> {
 }
 
 /** Checks the options once, when `opentrail()` runs, so a bad secret fails at startup. */
-export function resolveCheckpointOptions(options: CheckpointOptions): CheckpointConfig {
-  const secrets = normalizeSecrets(options.secret, "checkpoints.secret") ?? [];
+export function resolveCheckpointOptions(
+  options: CheckpointOptions,
+  secret: readonly string[] | undefined,
+): CheckpointConfig {
+  const secrets = secret ?? [];
   const privateKey = options.privateKey === undefined ? undefined : keyOption(options.privateKey, "privateKey");
   const publicKeys = (typeof options.publicKey === "string" ? [options.publicKey] : [...(options.publicKey ?? [])]).map(
     (k) => keyOption(k, "publicKey"),
   );
   if (secrets.length === 0 && !privateKey && publicKeys.length === 0) {
-    throw new OpentrailError("CONFIG", "checkpoints needs a secret, a privateKey or a publicKey.");
+    throw missingSecret("checkpoints, without a privateKey or publicKey,");
   }
   const maxEvents = options.maxEvents ?? DEFAULT_MAX_EVENTS;
   if (!Number.isInteger(maxEvents) || maxEvents < 1 || maxEvents > MAX_MAX_EVENTS) {

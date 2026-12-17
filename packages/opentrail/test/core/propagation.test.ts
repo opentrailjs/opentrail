@@ -16,7 +16,7 @@ function setup(
   const logger = { warn: vi.fn() };
   const audit = opentrail({
     database,
-    contextSecret: opts.secret ?? SECRET,
+    secret: opts.secret ?? SECRET,
     ...(opts.maxAge === undefined ? {} : { contextMaxAge: opts.maxAge }),
     ...(opts.ip === undefined ? {} : { ip: opts.ip }),
     ...(opts.audience === undefined ? {} : { contextAudience: opts.audience }),
@@ -297,7 +297,7 @@ describe("context headers", () => {
     const { audit } = setup();
     await expect(audit.contextHeaders({ audience: "" })).rejects.toMatchObject({ code: "VALIDATION" });
     await expect(audit.contextHeaders({ bind: "x".repeat(256) })).rejects.toMatchObject({ code: "VALIDATION" });
-    expect(() => opentrail({ database: memoryAdapter(), contextSecret: SECRET, contextAudience: "" })).toThrow(
+    expect(() => opentrail({ database: memoryAdapter(), secret: SECRET, contextAudience: "" })).toThrow(
       /contextAudience/,
     );
   });
@@ -332,7 +332,7 @@ describe("context headers", () => {
   });
 });
 
-describe("contextSecret", () => {
+describe("the secret, for context headers", () => {
   it("is required by contextHeaders and withHeaders", async () => {
     const audit = opentrail({ database: memoryAdapter(), logger: quiet });
     await expect(audit.contextHeaders()).rejects.toMatchObject({ code: "CONFIG" });
@@ -340,15 +340,13 @@ describe("contextSecret", () => {
   });
 
   it("must be long enough", () => {
-    expect(() => opentrail({ database: memoryAdapter(), contextSecret: "short" })).toThrow(/at least 32/);
-    expect(() => opentrail({ database: memoryAdapter(), contextSecret: [] })).toThrow(/empty/);
-    expect(() => opentrail({ database: memoryAdapter(), contextSecret: SECRET, contextMaxAge: 0 })).toThrow(
+    expect(() => opentrail({ database: memoryAdapter(), secret: "short" })).toThrow(/at least 32/);
+    expect(() => opentrail({ database: memoryAdapter(), secret: [] })).toThrow(/empty/);
+    expect(() => opentrail({ database: memoryAdapter(), secret: SECRET, contextMaxAge: 0 })).toThrow(/contextMaxAge/);
+    expect(() => opentrail({ database: memoryAdapter(), secret: SECRET, contextMaxAge: "1 week" as "7d" })).toThrow(
       /contextMaxAge/,
     );
-    expect(() =>
-      opentrail({ database: memoryAdapter(), contextSecret: SECRET, contextMaxAge: "1 week" as "7d" }),
-    ).toThrow(/contextMaxAge/);
-    expect(() => opentrail({ database: memoryAdapter(), contextSecret: SECRET, contextMaxAge: "14d" })).not.toThrow();
+    expect(() => opentrail({ database: memoryAdapter(), secret: SECRET, contextMaxAge: "14d" })).not.toThrow();
   });
 });
 

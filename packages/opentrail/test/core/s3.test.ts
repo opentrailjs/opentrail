@@ -226,7 +226,8 @@ describe("s3Sink", () => {
     const { endpoint, puts } = await fakeS3();
     const audit = opentrail({
       database: memoryAdapter(),
-      checkpoints: { secret: "checkpoint-secret-that-is-32-chars-long", delay: 0 },
+      secret: "checkpoint-secret-that-is-32-chars-long",
+      checkpoints: { delay: 0 },
       logger: { warn: () => {} },
     });
     await audit.log({ action: "invoice.created" });

@@ -190,19 +190,15 @@ describe("redaction", () => {
     expect(same.email?.before).toBe(same.email?.after);
   });
 
-  it("uses HMAC with hashKey, so a short value can't be guessed from its hash", async () => {
+  it("uses HMAC with a key from the app's secret, so a short value can't be guessed from its hash", async () => {
     const plain = createRedactor({ keys: [{ key: "salary", mode: "hash" }] });
-    const keyed = createRedactor({ keys: [{ key: "salary", mode: "hash" }], hashKey: "a-secret-of-16+chars" });
-    const other = createRedactor({ keys: [{ key: "salary", mode: "hash" }], hashKey: "another-secret-key!!" });
+    const keyed = createRedactor({ keys: [{ key: "salary", mode: "hash" }] }, "an-app-secret-of-at-least-32-chars!!");
+    const other = createRedactor({ keys: [{ key: "salary", mode: "hash" }] }, "another-app-secret-of-32-chars-long!");
     const a = await keyed.redactValue({ salary: 5000 });
     expect(a.salary).toMatch(/^hmac-sha256:[0-9a-f]{64}$/);
     expect((await keyed.redactValue({ salary: 5000 })).salary).toBe(a.salary);
     expect((await other.redactValue({ salary: 5000 })).salary).not.toBe(a.salary);
     expect((await plain.redactValue({ salary: 5000 })).salary).not.toBe(a.salary);
-  });
-
-  it("refuses a short hashKey", () => {
-    expect(() => createRedactor({ hashKey: "short" })).toThrow(/at least 16/);
   });
 
   it("keeps empty values empty in hash mode", async () => {

@@ -43,7 +43,6 @@ import {
   DEFAULT_CONTEXT_MAX_AGE,
   generateTraceId,
   type HeaderSource,
-  normalizeSecrets,
   readContextHeader,
 } from "./propagation";
 import { createRedactor, type RedactOptions } from "./redact";
@@ -53,6 +52,7 @@ import { isRetentionAction, type RetentionOptions, resolveRetentionOptions } fro
 import { checkEndpoints } from "./routes";
 import { checkFieldValues, DEFAULT_DEAD_LETTER_TABLE, DEFAULT_DELIVERY_TABLE, opentrailSchema } from "./schema";
 import { MAX_SEARCH_LENGTH } from "./search";
+import { missingSecret, refuseReplacedSecrets, resolveSecret } from "./secret";
 import { fromStoredEvent, toStoredEvent } from "./stored";
 import type {
   Actor,
@@ -97,13 +97,15 @@ export interface OpentrailOptions {
   /** Where `audit.handler` is mounted. Default `"/api/audit"`. */
   basePath?: string;
   /**
-   * Encrypts the context header that `contextHeaders()` makes and
-   * `withHeaders()` checks, so a queue message can't claim to come from
-   * someone else and nobody on the way can read who it came from. At least
-   * 32 characters; every service that shares the queue needs the same one.
-   * Pass a list to rotate: the first one encrypts, all of them are tried.
+   * The app's secret, at least 32 characters. Default: `OPENTRAIL_SECRET`
+   * from the environment. Every feature that needs a key derives its own
+   * from it with HKDF: context headers, checkpoint signatures, personal data
+   * keys and hashed values. Every service that shares context headers or
+   * reads the same personal data needs the same one. Pass a list to rotate:
+   * the first one makes new keys, signatures and headers, and all of them
+   * read old ones. Make one with `npx opentrail secret`.
    */
-  contextSecret?: string | readonly string[];
+  secret?: string | readonly string[];
   /** How long a context header stays valid, e.g. `"7d"`. Default `"1d"`. */
   contextMaxAge?: Duration;
   /**
@@ -137,7 +139,7 @@ export interface OpentrailOptions {
    * person is forgotten while `verify()` still passes.
    *
    * ```ts
-   * opentrail({ database, personalData: { secret: process.env.OPENTRAIL_PERSONAL_DATA_SECRET } });
+   * opentrail({ database, personalData: {} }); // with OPENTRAIL_SECRET set
    * ```
    */
   personalData?: PersonalDataOptions;
@@ -268,7 +270,7 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
   /**
    * Returns the `opentrail-context` header for a queue message or a call to
    * another service: the current actor, organization, request id, trace id
-   * and IP, encrypted with `contextSecret`. `audience` names the service it
+   * and IP, encrypted with a key from the secret. `audience` names the service it
    * is for (its `contextAudience`), and `bind` the message, such as a job id.
    *
    * ```ts
@@ -353,7 +355,7 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
   /**
    * Hashes the events written since the last checkpoint together with that
    * checkpoint's hash, signs the result with `checkpoints.privateKey`, or
-   * `checkpoints.secret` without one, and stores it. Run it from a cron job,
+   * the secret without one, and stores it. Run it from a cron job,
    * every hour for example. Writes don't slow down: `log()` never hashes
    * anything.
    *
@@ -423,9 +425,10 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
   /** When a person was erased with `erase()`, or `null` when they weren't. */
   erasedAt(subjectId: string): Promise<Date | null>;
   /**
-   * Wraps every person's key with the first `personalData.secret`, so the
-   * older secrets in the list can be dropped. Put the new secret first, run
-   * this, then remove the old ones. Running it again changes nothing. Needs
+   * Wraps every person's key with the first secret, so the
+   * older secrets in the list are no longer needed for personal data. Put
+   * the new secret first and run this; checkpoints signed with an old secret
+   * still need it to verify. Running it again changes nothing. Needs
    * the `personalData` option. Also run by `opentrail rewrap-keys`.
    */
   rewrapKeys(): Promise<RewrapResult>;
@@ -564,9 +567,10 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   checkEndpoints(plugins);
   const logger: Logger = options.logger ?? console;
   const store = createContextStore();
-  const redactor = createRedactor(options.redact);
+  refuseReplacedSecrets(options);
+  const secrets = resolveSecret(options.secret);
+  const redactor = createRedactor(options.redact, secrets?.[0]);
   const ipMode = options.ip ?? "full";
-  const secrets = normalizeSecrets(options.contextSecret);
   const contextAudience = (() => {
     try {
       return checkBinding(options.contextAudience, "contextAudience");
@@ -578,12 +582,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     ? createContextSigner(secrets, parseDuration(options.contextMaxAge ?? DEFAULT_CONTEXT_MAX_AGE, "contextMaxAge"))
     : undefined;
   function requireSigner(method: string) {
-    if (!signer) {
-      throw new OpentrailError(
-        "CONFIG",
-        `${method} needs the contextSecret option. Make one with \`openssl rand -base64 32\`.`,
-      );
-    }
+    if (!signer) throw missingSecret(method);
     return signer;
   }
 
@@ -840,13 +839,13 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   });
 
   // The options are checked now; the code that hashes and verifies loads on first use.
-  const checkpointConfig = options.checkpoints ? resolveCheckpointOptions(options.checkpoints) : undefined;
+  const checkpointConfig = options.checkpoints ? resolveCheckpointOptions(options.checkpoints, secrets) : undefined;
   let checkpoints: Promise<ReturnType<typeof import("./checkpoint").createCheckpoints>> | undefined;
   function requireCheckpoints(method: string) {
     if (!checkpointConfig) {
       throw new OpentrailError(
         "CONFIG",
-        `${method} needs the checkpoints option: opentrail({ checkpoints: { secret: process.env.OPENTRAIL_CHECKPOINT_SECRET } }).`,
+        `${method} needs the checkpoints option: opentrail({ checkpoints: {} }), with OPENTRAIL_SECRET set.`,
       );
     }
     checkpoints ??= import("./checkpoint").then((m) =>
@@ -863,13 +862,15 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   const retentionConfig = options.retention ? resolveRetentionOptions(options.retention) : undefined;
 
   // The options are checked now; the code that encrypts and erases loads on first use.
-  const personalDataConfig = options.personalData ? resolvePersonalDataOptions(options.personalData) : undefined;
+  const personalDataConfig = options.personalData
+    ? resolvePersonalDataOptions(options.personalData, secrets)
+    : undefined;
   let personalData: Promise<import("./personal-data").PersonalData> | undefined;
   function requirePersonalData(method: string) {
     if (!personalDataConfig) {
       throw new OpentrailError(
         "CONFIG",
-        `${method} needs the personalData option: opentrail({ personalData: { secret: process.env.OPENTRAIL_PERSONAL_DATA_SECRET } }).`,
+        `${method} needs the personalData option: opentrail({ personalData: {} }), with OPENTRAIL_SECRET set.`,
       );
     }
     personalData ??= import("./personal-data").then((m) =>

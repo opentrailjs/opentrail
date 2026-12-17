@@ -15,12 +15,12 @@ Neither one runs inside `log()`, so writing an event costs the same as before. S
 
 ## Turn on checkpoints
 
-Add a secret of at least 32 characters. Keep it out of the database, in an environment variable or a secret manager:
+Checkpoints are signed with a key derived from [the secret](/docs/security#the-secret), `OPENTRAIL_SECRET`:
 
 ```ts title="lib/audit.ts"
 export const audit = opentrail({
   database: drizzleAdapter(db),
-  checkpoints: { secret: process.env.OPENTRAIL_CHECKPOINT_SECRET },
+  checkpoints: {},
 });
 ```
 
@@ -46,8 +46,7 @@ Or from a terminal or a cron job, with the CLI:
 
 | `checkpoints` option | Default            | Meaning                                                                 |
 | -------------------- | ------------------ | ----------------------------------------------------------------------- |
-| `secret`             |                    | Signs each checkpoint with HMAC. A list rotates: the first one signs, all of them verify |
-| `privateKey`         |                    | An Ed25519 private key that signs new checkpoints instead of `secret`. See [Sign with a key pair](#sign-with-a-key-pair) |
+| `privateKey`         |                    | An Ed25519 private key that signs new checkpoints instead of the secret. See [Sign with a key pair](#sign-with-a-key-pair) |
 | `publicKey`          |                    | Ed25519 public keys `verify` accepts, besides the private key's own. A list rotates |
 | `tableName`          | `audit_checkpoint` | The checkpoint table                                                    |
 | `maxEvents`          | `1000`             | Most events in one checkpoint, up to 10000                              |
@@ -55,7 +54,7 @@ Or from a terminal or a cron job, with the CLI:
 
 Two processes can run `checkpoint()` at the same time. Only one of them stores each checkpoint, and the other carries on from it.
 
-One of `secret`, `privateKey` or `publicKey` is required.
+Without a `privateKey` or `publicKey`, checkpoints need the secret.
 
 ### Sign with a key pair
 

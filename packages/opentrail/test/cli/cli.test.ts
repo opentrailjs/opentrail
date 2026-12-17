@@ -210,7 +210,7 @@ describe("opentrail guard", () => {
 
     writeFileSync(
       join(cwd, "audit.mjs"),
-      `export const audit = { log() {}, options: { plugins: [{ id: "r", schema: { region: { type: "string" } } }], checkpoints: { secret: "x", tableName: "proof" } } };\n`,
+      `export const audit = { log() {}, options: { plugins: [{ id: "r", schema: { region: { type: "string" } } }], secret: "x", checkpoints: { tableName: "proof" } } };\n`,
     );
     const mysql = io(cwd);
     expect(await run(["guard", "--provider", "mysql", "--config", "audit.mjs", "-o", "-"], mysql)).toBe(0);
@@ -243,7 +243,7 @@ import { memoryAdapter } from ${JSON.stringify(join(src, "adapters/memory.ts"))}
 export const database = memoryAdapter();
 export const audit = opentrail({
   database,
-  checkpoints: { secret: "a-checkpoint-secret-of-at-least-32-chars", delay: 0 },
+  secret: "a-checkpoint-secret-of-at-least-32-chars", checkpoints: { delay: 0 },
 });
 `;
 
@@ -474,7 +474,7 @@ export const audit = opentrail({ database, retention: { keep: "365d", maxEvents:
     const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
     writeFileSync(
       join(cwd, "audit.mjs"),
-      `export const audit = { log() {}, options: { checkpoints: { secret: "x" }, retention: { keep: "30d" } } };\n`,
+      `export const audit = { log() {}, options: { secret: "x", checkpoints: {}, retention: { keep: "30d" } } };\n`,
     );
     const t = io(cwd);
     expect(await run(["guard", "--provider", "pg", "--config", "audit.mjs", "-o", "-"], t)).toBe(0);
@@ -663,13 +663,31 @@ describe("opentrail keygen", () => {
   });
 });
 
+describe("opentrail secret", () => {
+  it("prints a new secret, as an environment variable, that opentrail() takes", async () => {
+    const t = io(tmpdir());
+    expect(await run(["secret"], t)).toBe(0);
+    const secret = /^OPENTRAIL_SECRET=(\S+)$/m.exec(t.stdout.join(""))?.[1];
+    expect(secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(t.stderr.join("")).toContain("keep it out of the database");
+    const again = io(tmpdir());
+    await run(["secret"], again);
+    expect(again.stdout.join("")).not.toContain(secret);
+    const app = opentrail({ database: memoryAdapter(), secret, checkpoints: { delay: 0 } });
+    await app.log({ action: "invoice.paid" });
+    await new Promise((r) => setTimeout(r, 5));
+    await app.checkpoint();
+    expect(await app.verify()).toMatchObject({ ok: true, events: 1 });
+  });
+});
+
 describe("opentrail erase", () => {
   const src = join(__dirname, "../../src");
   const config = `
 import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
 import { memoryAdapter } from ${JSON.stringify(join(src, "adapters/memory.ts"))};
 export const database = memoryAdapter();
-export const audit = opentrail({ database, personalData: { secret: "a-personal-data-secret-of-32-chars!" } });
+export const audit = opentrail({ database, secret: "a-personal-data-secret-of-32-chars!", personalData: {} });
 `;
 
   it("asks, erases and says so", async () => {
@@ -717,7 +735,7 @@ describe("opentrail rewrap-keys", () => {
 import { opentrail } from ${JSON.stringify(join(src, "index.ts"))};
 import { memoryAdapter } from ${JSON.stringify(join(src, "adapters/memory.ts"))};
 export const database = globalThis.__rewrapDatabase ??= memoryAdapter();
-export const audit = opentrail({ database, personalData: { secret: ${secret} } });
+export const audit = opentrail({ database, secret: ${secret}, personalData: {} });
 `;
 
   it("rewraps every key with the first secret and says how many", async () => {

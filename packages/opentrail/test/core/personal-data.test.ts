@@ -9,7 +9,6 @@ import { opentrailSchema } from "../../src/schema";
 import type { AuditEvent } from "../../src/types";
 
 const SECRET = "a-personal-data-secret-of-32-chars!";
-const CHECKPOINT_SECRET = "a-checkpoint-secret-of-at-least-32-chars";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function setup(opts: { cacheTtl?: number; encryptCopies?: boolean; retention?: boolean; sink?: OpentrailPlugin } = {}) {
@@ -17,9 +16,9 @@ function setup(opts: { cacheTtl?: number; encryptCopies?: boolean; retention?: b
   const make = (secret: string | string[] = SECRET) =>
     opentrail({
       database,
-      checkpoints: { secret: CHECKPOINT_SECRET, delay: 0 },
+      secret,
+      checkpoints: { delay: 0 },
       personalData: {
-        secret,
         ...(opts.cacheTtl !== undefined ? { cacheTtl: opts.cacheTtl } : {}),
         ...(opts.encryptCopies ? { encryptCopies: true } : {}),
       },
@@ -47,8 +46,10 @@ describe("personal data options", () => {
     expect(opentrailSchema({ personalData: {} }).tables).toEqual({ [DEFAULT_KEY_TABLE]: subjectKeyTable() });
     expect(opentrailSchema({ personalData: { tableName: "pii_keys" } }).tables).toHaveProperty("pii_keys");
     const database = memoryAdapter();
-    expect(() => opentrail({ database, personalData: { secret: "short" } })).toThrow(/personalData.secret/);
-    expect(() => opentrail({ database, personalData: { secret: SECRET, cacheTtl: "soon" as never } })).toThrow(
+    expect(() => opentrail({ database, secret: "short", personalData: {} })).toThrow(
+      /secret must be at least 32 characters/,
+    );
+    expect(() => opentrail({ database, secret: SECRET, personalData: { cacheTtl: "soon" as never } })).toThrow(
       /cacheTtl/,
     );
   });
@@ -105,8 +106,8 @@ describe("per-person encryption", () => {
     const database = memoryAdapter();
     const audit = opentrail({
       database,
+      secret: SECRET,
       personalData: {
-        secret: SECRET,
         subjects: (e) => ({ target: e.target?.type === "customer" ? e.target.id : undefined }),
       },
     });
@@ -155,7 +156,7 @@ describe("per-person encryption", () => {
     const rotated = make(["a-brand-new-secret-of-at-least-32-chars", SECRET]);
     expect((await rotated.get(logged?.id as string))?.actor.name).toBe("Alice Doe");
     const wrong = make("the-wrong-secret-of-at-least-32-chars!");
-    await expect(wrong.query()).rejects.toThrow(/None of the personalData secrets/);
+    await expect(wrong.query()).rejects.toThrow(/None of the secrets opens the personal data key/);
   });
 
   it("rewraps every key with the first secret, so the old one can go", async () => {
@@ -174,7 +175,7 @@ describe("per-person encryption", () => {
     const rotated = make(NEW);
     expect((await rotated.get(logged?.id as string))?.actor.name).toBe("Alice Doe");
     expect((await rotated.query({ actor: { id: "user_204" } })).events[0]?.actor.name).toBe("User 204");
-    await expect(make(SECRET).query()).rejects.toThrow(/None of the personalData secrets/);
+    await expect(make(SECRET).query()).rejects.toThrow(/None of the secrets opens the personal data key/);
   });
 
   it("needs personalData for rewrapKeys", async () => {
@@ -342,7 +343,8 @@ describe("erase()", () => {
       actions: defineActions({ "user.updated": { target: "user" } }),
       strictActions: true,
       onError: "throw",
-      personalData: { secret: SECRET },
+      secret: SECRET,
+      personalData: {},
     });
     await audit.erase("user_alice");
     expect(database.events.map((e) => e.action)).toEqual(["personal_data.erased"]);

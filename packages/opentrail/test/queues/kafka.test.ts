@@ -11,7 +11,7 @@ const TRACE = "4bf92f3577b34da6a3ce929d0e0e4736";
 
 function setup() {
   const logger = { warn: vi.fn() };
-  const audit = opentrail({ database: memoryAdapter(), contextSecret: SECRET, logger });
+  const audit = opentrail({ database: memoryAdapter(), secret: SECRET, logger });
   return { audit, logger };
 }
 
@@ -235,7 +235,7 @@ describe("kafkaProducer and kafkaSource", () => {
     ] as const) {
       const worker = opentrail({
         database: memoryAdapter(),
-        contextSecret: SECRET,
+        secret: SECRET,
         logger: { warn: () => {} },
         ...(contextAudience ? { contextAudience } : {}),
       });
@@ -244,7 +244,7 @@ describe("kafkaProducer and kafkaSource", () => {
     }
   });
 
-  it("needs contextSecret", async () => {
+  it("needs the secret", async () => {
     const audit = opentrail({ database: memoryAdapter() });
     const producer = kafkaProducer(audit, fakeProducer());
     await expect(producer.send({ topic: "jobs", messages: [] })).rejects.toBeInstanceOf(OpentrailError);

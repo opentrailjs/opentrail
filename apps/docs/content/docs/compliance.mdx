@@ -84,7 +84,7 @@ These are the audit-log questions that come up most in security questionnaires, 
 - Write the policies the criteria ask for: what you log, how long you keep it, who reviews it and how often.
 - Review the events. SOC 2 asks that someone looks at them; Opentrail only records and sends them. Set alerts in your security tool.
 - Run `checkpoint()`, `prune()` and `startDelivery()` on a schedule, and keep evidence that they ran.
-- Keep the checkpoint secret, the redaction hash key and the context secret in a secret manager, and limit who can read them.
+- Keep the [secret](/docs/security#the-secret) and the checkpoint private key in a secret manager, and limit who can read them.
 - Keep a copy of the newest checkpoint hash outside the database. See [Keep a copy of the newest hash](/docs/tamper-evident#keep-a-copy-of-the-newest-hash).
 
 ## ISO 27001

@@ -99,7 +99,7 @@ async function guardSql(provider: DrizzleProvider): Promise<string[]> {
   const config = join(mkdtempSync(join(tmpdir(), "opentrail-bench-")), "audit.mjs");
   writeFileSync(
     config,
-    `export const audit = { log() {}, options: { plugins: [{ id: "region", schema: { region: { type: "string" } } }], checkpoints: { secret: "x", tableName: "${CHECKPOINTS}" } } };\n`,
+    `export const audit = { log() {}, options: { plugins: [{ id: "region", schema: { region: { type: "string" } } }], secret: "x", checkpoints: { tableName: "${CHECKPOINTS}" } } };\n`,
   );
   const text = execFileSync(
     process.execPath,
@@ -158,7 +158,8 @@ async function bench(target: Target): Promise<Row> {
     const audit = opentrail({
       database: drizzleAdapter(db, { tableName: TABLE, provider: target.provider }),
       plugins: [region],
-      checkpoints: { secret: SECRET, tableName: CHECKPOINTS, delay: 0, maxEvents: 1000 },
+      secret: SECRET,
+      checkpoints: { tableName: CHECKPOINTS, delay: 0, maxEvents: 1000 },
     });
 
     await reset();

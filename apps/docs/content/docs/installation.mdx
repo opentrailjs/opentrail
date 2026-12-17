@@ -26,6 +26,22 @@ One package holds everything. Drizzle, React and Better Auth are peer dependenci
 
 <Step>
 
+### Set the secret
+
+Checkpoints, personal data encryption, queue context headers and hashed values need a secret. Make one and add it to your `.env`:
+
+<Run command="opentrail secret" />
+
+```txt title=".env"
+OPENTRAIL_SECRET=...
+```
+
+`opentrail()` reads `OPENTRAIL_SECRET` itself. The audit log and the feed work without it, and a feature that needs it says so when you turn it on. See [The secret](/docs/security#the-secret).
+
+</Step>
+
+<Step>
+
 ### Add the table
 
 Add the audit table to your Drizzle schema:

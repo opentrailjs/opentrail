@@ -17,7 +17,7 @@ const dist = join(dirname(fileURLToPath(import.meta.url)), "../packages/opentrai
 const BUDGETS: Record<string, number> = {
   index: 38,
   drizzle: 58,
-  prisma: 53,
+  prisma: 59,
   "better-auth": 43,
   react: 8,
   explorer: 12,

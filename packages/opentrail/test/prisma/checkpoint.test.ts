@@ -49,7 +49,8 @@ for (const target of testDatabases) {
       opentrail({
         database: prismaAdapter(prisma, { tableName: TABLE }),
         plugins: [region],
-        checkpoints: { secret: SECRET, tableName: CHECKPOINTS, delay: 0, maxEvents: 3 },
+        secret: SECRET,
+        checkpoints: { tableName: CHECKPOINTS, delay: 0, maxEvents: 3 },
       });
     return { prisma, audit: make(), make };
   };

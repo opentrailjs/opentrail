@@ -2,6 +2,7 @@ import { Prisma } from "@prisma/client/extension";
 import { diff, filterShape, normalize, type Row } from "../capture-values";
 import { type Changes, type LogInput, type Opentrail, OpentrailError } from "../index";
 import { tableNameRedactor } from "../redact-table";
+import { resolveSecret } from "../secret";
 import { type AnyPrisma, delegateName, modelName, readProvider, readSchema } from "./client";
 import type { GenerateProvider } from "./generate";
 import {
@@ -182,7 +183,7 @@ function describeModels(
       ignore: new Set(o.ignore ?? []),
       label: o.name,
       id,
-      redact: tableNameRedactor(audit.options.redact, table, target),
+      redact: tableNameRedactor(audit.options.redact, table, target, resolveSecret(audit.options.secret)),
       captured: true,
     });
   }

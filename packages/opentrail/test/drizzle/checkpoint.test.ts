@@ -49,7 +49,8 @@ for (const target of testDatabases) {
       opentrail({
         database: drizzleAdapter(tdb?.db, { tableName: TABLE }),
         plugins: [region],
-        checkpoints: { secret: SECRET, tableName: CHECKPOINTS, delay: 0, maxEvents: 3 },
+        secret: SECRET,
+        checkpoints: { tableName: CHECKPOINTS, delay: 0, maxEvents: 3 },
       });
     return { db: tdb.db, exec: tdb.exec, audit: make(), make };
   };

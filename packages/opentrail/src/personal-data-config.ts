@@ -7,7 +7,7 @@
 import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
 import type { Duration } from "./plugin";
-import { normalizeSecrets } from "./propagation";
+import { missingSecret } from "./secret";
 import type { AuditEvent, TableDef } from "./types";
 
 /** The key table's name when `personalData.tableName` isn't set. */
@@ -28,13 +28,6 @@ export interface EventSubjects {
 }
 
 export interface PersonalDataOptions {
-  /**
-   * Encrypts each person's key before it is stored, so someone with a copy
-   * of the database alone can't read personal data. At least 32 characters;
-   * keep it out of the database. Pass a list to rotate: the first one
-   * encrypts new keys, all of them are tried when reading.
-   */
-  secret: string | readonly string[];
   /**
    * Names the person each part of an event belongs to. Their key encrypts
    * that part, and `audit.erase(id)` makes it unreadable for good. Default:
@@ -99,9 +92,12 @@ export interface PersonalDataConfig {
 }
 
 /** Checks the options once, when `opentrail()` runs, so a bad secret fails at startup. */
-export function resolvePersonalDataOptions(options: PersonalDataOptions): PersonalDataConfig {
-  const secrets = normalizeSecrets(options.secret, "personalData.secret");
-  if (!secrets) throw new OpentrailError("CONFIG", "personalData needs a secret.");
+export function resolvePersonalDataOptions(
+  options: PersonalDataOptions,
+  secret: readonly string[] | undefined,
+): PersonalDataConfig {
+  if (!secret) throw missingSecret("personalData");
+  const secrets = secret;
   if (options.subjects !== undefined && typeof options.subjects !== "function") {
     throw new OpentrailError("CONFIG", "personalData.subjects must be a function.");
   }

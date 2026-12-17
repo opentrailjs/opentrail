@@ -207,7 +207,7 @@ import { opentrailMcp } from "opentrail/agent";
 opentrailMcp(audit, mcpServer, { agent: { id: "billing-mcp", name: "Billing assistant" } });
 
 // Through a queue: the worker's events keep the person who started the work
-const producer = kafkaProducer(audit, kafka.producer()); // adds a header encrypted with contextSecret
+const producer = kafkaProducer(audit, kafka.producer()); // adds a header encrypted with OPENTRAIL_SECRET
 await consumer.run({ eachMessage: kafkaSource(audit, ({ message }) => payInvoice(message)) });
 ```
 

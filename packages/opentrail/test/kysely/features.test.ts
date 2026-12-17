@@ -213,7 +213,7 @@ for (const target of kyselyDatabases) {
 
     it("signs checkpoints that verify, and names an event changed in the database", async () => {
       const audit = await fresh(
-        { plugins: [region], checkpoints: { secret: SECRET, tableName: "k_checkpoint", delay: 0, maxEvents: 3 } },
+        { plugins: [region], secret: SECRET, checkpoints: { tableName: "k_checkpoint", delay: 0, maxEvents: 3 } },
         "k_event",
       );
       for (let i = 0; i < 7; i++) {
@@ -231,7 +231,7 @@ for (const target of kyselyDatabases) {
 
     it("accepts a late event with a revision that reads back right after its checkpoint", async () => {
       const audit = await fresh(
-        { plugins: [region], checkpoints: { secret: SECRET, tableName: "k_checkpoint", delay: 0, maxEvents: 3 } },
+        { plugins: [region], secret: SECRET, checkpoints: { tableName: "k_checkpoint", delay: 0, maxEvents: 3 } },
         "k_event",
       );
       for (let i = 0; i < 3; i++) await audit.log({ action: "invoice.updated", fields: { score: i } });
@@ -254,8 +254,9 @@ for (const target of kyselyDatabases) {
 
     it("locks one person's data, erases it, and verify still passes", async () => {
       const options = {
-        checkpoints: { secret: SECRET, tableName: "k_checkpoint", delay: 0 },
-        personalData: { secret: "a-personal-data-secret-of-32-chars!", tableName: "k_subject_key", cacheTtl: 0 },
+        secret: SECRET,
+        checkpoints: { tableName: "k_checkpoint", delay: 0 },
+        personalData: { tableName: "k_subject_key", cacheTtl: 0 },
       } as const;
       const audit = await fresh(options, "k_event");
       for (const [id, name] of [
@@ -289,8 +290,9 @@ for (const target of kyselyDatabases) {
     });
 
     it("rewraps every person's key with a new secret, so the old one can go", async () => {
-      const personalData = { secret: "a-personal-data-secret-of-32-chars!", tableName: "k_subject_key", cacheTtl: 0 };
-      const audit = await fresh({ personalData }, "k_event");
+      const OLD = "a-personal-data-secret-of-32-chars!";
+      const personalData = { tableName: "k_subject_key", cacheTtl: 0 };
+      const audit = await fresh({ secret: OLD, personalData }, "k_event");
       for (const [id, name] of [
         ["user_1", "Ada"],
         ["user_2", "Alan"],
@@ -301,17 +303,18 @@ for (const target of kyselyDatabases) {
       const { db } = await connect();
       const NEW = "a-brand-new-secret-of-at-least-32-chars";
       const make = (secret: string | string[]) =>
-        opentrail({ database: kyselyAdapter(db, { tableName: "k_event" }), personalData: { ...personalData, secret } });
-      expect(await make([NEW, personalData.secret]).rewrapKeys()).toEqual({ checked: 1, rewrapped: 1 });
+        opentrail({ database: kyselyAdapter(db, { tableName: "k_event" }), secret, personalData });
+      expect(await make([NEW, OLD]).rewrapKeys()).toEqual({ checked: 1, rewrapped: 1 });
       expect((await make(NEW).query()).events.find((e) => e.actor?.id === "user_2")?.actor?.name).toBe("Alan");
-      await expect(make(personalData.secret).query()).rejects.toThrow(/None of the personalData secrets/);
+      await expect(make(OLD).query()).rejects.toThrow(/None of the secrets opens the personal data key/);
     });
 
     it("prunes old events, keeps held ones, and verify still passes", async () => {
       const audit = await fresh(
         {
           retention: { keep: "365d", tableName: "k_retention", holdTableName: "k_hold" },
-          checkpoints: { secret: SECRET, tableName: "k_checkpoint", delay: 0, maxEvents: 3 },
+          secret: SECRET,
+          checkpoints: { tableName: "k_checkpoint", delay: 0, maxEvents: 3 },
         },
         "k_event",
       );
@@ -347,7 +350,8 @@ for (const target of kyselyDatabases) {
     it("works under the append-only guard", async () => {
       const options = {
         plugins: [region],
-        checkpoints: { secret: SECRET, tableName: "k_checkpoint", delay: 0, maxEvents: 3 },
+        secret: SECRET,
+        checkpoints: { tableName: "k_checkpoint", delay: 0, maxEvents: 3 },
       };
       const audit = await fresh(options, "k_event");
       await runGuard(
@@ -423,7 +427,8 @@ for (const target of kyselyDatabases) {
       const audit = await fresh(
         {
           retention: { keep: "365d", tableName: "k_retention", holdTableName: "k_hold" },
-          checkpoints: { secret: SECRET, tableName: "k_checkpoint", delay: 0, maxEvents: 3 },
+          secret: SECRET,
+          checkpoints: { tableName: "k_checkpoint", delay: 0, maxEvents: 3 },
         },
         "k_event",
       );

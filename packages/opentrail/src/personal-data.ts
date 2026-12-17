@@ -202,7 +202,7 @@ export function createPersonalData(deps: Deps) {
     }
     throw new OpentrailError(
       "CONFIG",
-      `None of the personalData secrets opens key ${keyId}. Check personalData.secret: keep every secret that made keys in the list, or run rewrapKeys() before dropping one.`,
+      `None of the secrets opens the personal data key ${keyId}. Check the secret option: keep every secret that made keys in the list, or run rewrapKeys() before dropping one.`,
     );
   }
 

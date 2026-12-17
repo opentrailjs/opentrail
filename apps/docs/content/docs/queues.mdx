@@ -8,19 +8,12 @@ An API call often hands work to a queue. Without help, the worker's events say "
 
 ## Set a secret
 
-Every service that writes to or reads from the queue needs the same secret, at least 32 characters:
-
-```ts title="lib/audit.ts"
-export const audit = opentrail({
-  database: drizzleAdapter(db),
-  contextSecret: process.env.AUDIT_CONTEXT_SECRET, // openssl rand -base64 32
-});
-```
+Every service that writes to or reads from the queue needs the same [secret](/docs/security#the-secret): set the same `OPENTRAIL_SECRET` in each.
 
 The header is encrypted with AES-GCM, with a new key for each message made from the secret, so a message can't claim to come from someone else, and nobody who sees the message can read the actor, organization or IP in it. To rotate the secret, pass a list: the first one encrypts, and all of them are tried, so messages already in the queue keep working.
 
 ```ts
-contextSecret: [process.env.AUDIT_CONTEXT_SECRET_NEW, process.env.AUDIT_CONTEXT_SECRET_OLD],
+secret: [process.env.OPENTRAIL_SECRET, process.env.OPENTRAIL_SECRET_OLD],
 ```
 
 ## Kafka and RabbitMQ
@@ -61,7 +54,7 @@ Anyone who sees a header could copy it onto another message. Two options keep a 
   const headers = await audit.contextHeaders({ audience: "billing-worker" });
 
   // The billing worker
-  export const audit = opentrail({ database, contextSecret, contextAudience: "billing-worker" });
+  export const audit = opentrail({ database, contextAudience: "billing-worker" });
   ```
 
 - **`bind`** ties the header to one message, such as a job id. The worker passes the same value to `withHeaders`:

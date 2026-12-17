@@ -40,14 +40,16 @@ Commands:
   health       Show each sink's delivery lag, waiting events and failed tries.
                Exits with 1 when a sink is failing or behind, for cron jobs and
                health probes. Needs --config.
+  secret       Print a new secret for the secret option, as the
+               OPENTRAIL_SECRET environment variable.
   keygen       Print a new Ed25519 key pair for checkpoints, as environment
                variables: the private key for checkpoints.privateKey, the
                public key for checkpoints.publicKey.
   erase <id>   Forget one person: delete their key, so the personal data in
                their events can't be read again. Asks first. Needs --config,
                and the personalData option in it.
-  rewrap-keys  Wrap every person's key with the first personalData secret, so
-               the older secrets can be dropped. Needs --config, and the
+  rewrap-keys  Wrap every person's key with the first secret, so the older
+               secrets can be dropped. Needs --config, and the
                personalData option in it.
 
 Options:
@@ -129,6 +131,8 @@ export async function run(argv: string[], io: Io): Promise<number> {
       return exportEvents(values, io);
     case "health":
       return health(values, io);
+    case "secret":
+      return secret(io);
     case "keygen":
       return keygen(io);
     case "erase":
@@ -405,9 +409,7 @@ async function requireInstance(
   try {
     const audit = await loadInstance(resolve(io.cwd, values.config));
     if (needs === "personalData" && !audit.options.personalData) {
-      io.err(
-        `${command} needs personalData turned on: opentrail({ personalData: { secret: process.env.OPENTRAIL_PERSONAL_DATA_SECRET } }).\n`,
-      );
+      io.err(`${command} needs personalData turned on: opentrail({ personalData: {} }), with OPENTRAIL_SECRET set.\n`);
       return undefined;
     }
     if (needs === "retention" && !audit.options.retention) {
@@ -415,9 +417,7 @@ async function requireInstance(
       return undefined;
     }
     if (needs === "checkpoints" && !audit.options.checkpoints) {
-      io.err(
-        `${command} needs checkpoints turned on: opentrail({ checkpoints: { secret: process.env.OPENTRAIL_CHECKPOINT_SECRET } }).\n`,
-      );
+      io.err(`${command} needs checkpoints turned on: opentrail({ checkpoints: {} }), with OPENTRAIL_SECRET set.\n`);
       return undefined;
     }
     return audit;
@@ -629,6 +629,14 @@ async function health(values: Values, io: Io): Promise<number> {
   }
 }
 
+function secret(io: Io): number {
+  io.out(`OPENTRAIL_SECRET=${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")}\n`);
+  io.err(
+    "opentrail() reads OPENTRAIL_SECRET from the environment: keep it out of the database and out of git. Every service that shares context headers or personal data needs the same one.\n",
+  );
+  return 0;
+}
+
 async function keygen(io: Io): Promise<number> {
   const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
   const base64 = async (format: "pkcs8" | "spki", key: CryptoKey) =>
@@ -684,7 +692,7 @@ async function rewrapKeys(values: Values, io: Io): Promise<number> {
   try {
     const { checked, rewrapped } = await audit.rewrapKeys();
     io.out(
-      `Rewrapped ${rewrapped} of ${checked} keys. Every key opens with the first secret now, so the others can be removed from personalData.secret.\n`,
+      `Rewrapped ${rewrapped} of ${checked} keys. Every key opens with the first secret now, so the others can be removed from the secret option.\n`,
     );
     return 0;
   } catch (error) {

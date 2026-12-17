@@ -13,17 +13,17 @@ With `personalData` on, Opentrail encrypts each person's details with a key of t
 ```ts title="lib/audit.ts"
 export const audit = opentrail({
   database: drizzleAdapter(db),
-  personalData: { secret: process.env.OPENTRAIL_PERSONAL_DATA_SECRET },
+  personalData: {},
 });
 ```
 
-The secret must be at least 32 characters. It encrypts the people's keys, not the events.
+It needs [the secret](/docs/security#the-secret), which encrypts the people's keys, not the events.
 
-To rotate it, put the new secret first in a list: the first one encrypts new keys, and all of them are tried when reading. Then wrap the stored keys with the new secret, and drop the old one from the list:
+To rotate the secret, put the new one first in the list: the first one encrypts new keys, and all of them are tried when reading. Then wrap the stored keys with the new secret:
 
 <Run command="opentrail rewrap-keys --config lib/audit.ts" />
 
-`audit.rewrapKeys()` does the same from code. It returns how many keys it checked and how many it rewrapped, and running it again changes nothing.
+`audit.rewrapKeys()` does the same from code. It returns how many keys it checked and how many it rewrapped, and running it again changes nothing. Personal data no longer needs the old secret then; see [The secret](/docs/security#the-secret) for what else might.
 
 Personal data adds an `audit_subject_key` table. Create it with the CLI, then run your migration as usual:
 
@@ -31,7 +31,6 @@ Personal data adds an `audit_subject_key` table. Create it with the CLI, then ru
 
 | `personalData` option | Default              | Meaning                                                                                       |
 | --------------------- | -------------------- | --------------------------------------------------------------------------------------------- |
-| `secret`              |                      | The secret, or a list of secrets, that encrypts each person's key. Required                   |
 | `subjects`            | users only           | `(event) => ({ actor, target })`: whose details each part of an event holds                   |
 | `tableName`           | `"audit_subject_key"` | The key table                                                                                 |
 | `cacheTtl`            | `"60s"`              | How long a process keeps a key in memory. `0` turns the cache off                             |
@@ -50,7 +49,6 @@ A part with no person, such as an API key acting on an invoice, is stored as it 
 
 ```ts
 personalData: {
-  secret: process.env.OPENTRAIL_PERSONAL_DATA_SECRET,
   subjects: (event) => ({
     actor: event.actor?.type === "user" ? event.actor.id : undefined,
     target: event.target?.type === "customer" ? `customer:${event.target.id}` : undefined,

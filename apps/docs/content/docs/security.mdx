@@ -35,7 +35,34 @@ Redaction always runs, after every plugin, on `changes` and `metadata` at any de
 
 Redaction works on key names. A secret stored under an ordinary name (a `notes` field holding a password) is not hidden. Use `ignore` in `withAudit` or `opentrailExtension` for columns that should never be recorded, and add your own keys to `redact.keys`.
 
-For values that should be hidden but still show that they changed, use `{ key, mode: "hash" }` with `redact.hashKey` set. Keep the key in an environment variable, not in the database.
+For values that should be hidden but still show that they changed, use `{ key, mode: "hash" }`. With [the secret](#the-secret) set, the hash is keyed, so nobody can guess a short value by hashing candidates.
+
+## The secret
+
+One secret serves every feature that needs a key: `secret` in `opentrail()`, or `OPENTRAIL_SECRET` from the environment when the option isn't set. It is at least 32 characters; `opentrail secret` prints a new one. Keep it out of the database and out of git.
+
+| Feature | What the secret does |
+| ------- | -------------------- |
+| [Checkpoints](/docs/tamper-evident) | Signs each checkpoint with HMAC-SHA256, unless you sign with an Ed25519 key pair |
+| [Personal data](/docs/personal-data) | Encrypts each person's key |
+| [Queue context headers](/docs/queues) | Encrypts the header that carries the actor to a worker |
+| [Hashed values](/docs/concepts#redaction) | Keys the hash of `mode: "hash"` fields. Without a secret, the hash is plain SHA-256 |
+
+No feature uses the secret itself: each derives its own key from it with HKDF, so a key one feature gives away tells nothing about another's. A feature that needs the secret refuses to start without one.
+
+To rotate it, pass a list. The first secret makes new signatures, keys and headers, and every listed one is tried when reading:
+
+```ts
+secret: [process.env.OPENTRAIL_SECRET, process.env.OPENTRAIL_SECRET_OLD],
+```
+
+Drop the old one only when nothing needs it anymore:
+
+- context headers in messages still in a queue need it until they are consumed or expire (`contextMaxAge`, one day by default);
+- personal data keys need it until you run [`opentrail rewrap-keys`](/docs/personal-data#turn-it-on);
+- checkpoints signed with it need it to verify, for as long as you keep them.
+
+That last one is a reason to sign checkpoints with an [Ed25519 key pair](/docs/tamper-evident#sign-with-a-key-pair): the private key is separate from the secret, and auditors verify with the public key alone. If the secret leaks, a checkpoint signed with it proves nothing the leaker couldn't have forged.
 
 ## Personal data
 

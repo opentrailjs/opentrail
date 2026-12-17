@@ -2,6 +2,7 @@ import type { CheckpointConfig } from "./checkpoint-config";
 import { OpentrailError } from "./errors";
 import { idTimestamp, minIdAt } from "./id";
 import { fromBase64Url, toBase64Url } from "./propagation";
+import { hmacKey } from "./secret";
 import type { OpentrailAdapter, StoredEvent } from "./types";
 
 export {
@@ -48,7 +49,7 @@ export interface Checkpoint {
   previousHash: string | null;
   /** SHA-256 over this checkpoint's fields, the previous hash included, base64url. */
   hash: string;
-  /** HMAC-SHA256 of `hash` with the checkpoint secret, base64url. */
+  /** HMAC-SHA256 of `hash` with the checkpoint key from the secret, base64url, or an Ed25519 signature. */
   signature: string;
   createdAt: Date;
 }
@@ -522,7 +523,7 @@ export interface KeptEvent {
 
 /**
  * Written by `prune()` before it removes events from a checkpoint's range: which
- * events are kept, signed with the checkpoint secret. `verify()` then accepts
+ * events are kept, signed like a checkpoint. `verify()` then accepts
  * the missing events, and only those.
  */
 interface RetentionRecord {
@@ -707,11 +708,7 @@ export function createCheckpoints(deps: Deps) {
 
   let keys: Promise<CryptoKey[]> | undefined;
   const getKeys = () => {
-    keys ??= Promise.all(
-      secrets.map((s) =>
-        crypto.subtle.importKey("raw", encoder.encode(s), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]),
-      ),
-    );
+    keys ??= Promise.all(secrets.map((s) => hmacKey(s, "checkpoints", ["sign", "verify"])));
     return keys;
   };
 
@@ -903,7 +900,7 @@ export function createCheckpoints(deps: Deps) {
     }
     if (!(await signedByUs(cp.hash, cp.signature))) {
       return bad(
-        `Checkpoint ${cp.seq} wasn't signed with any of the checkpoint keys. Check checkpoints.secret and publicKey; otherwise it was forged.`,
+        `Checkpoint ${cp.seq} wasn't signed with any of the checkpoint keys. Check the secret and checkpoints.publicKey; otherwise it was forged.`,
       );
     }
     const digests = splitDigests(parsed.digestData);

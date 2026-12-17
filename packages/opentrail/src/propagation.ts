@@ -4,9 +4,6 @@ import type { Actor, ActorType, ContextHeaderStatus, RequestContext } from "./ty
 /** The header that carries the encrypted context through a queue message or a call between services. */
 export const CONTEXT_HEADER = "opentrail-context";
 
-/** Shortest secret accepted, in characters. 32 random characters is about 190 bits. */
-export const MIN_SECRET_LENGTH = 32;
-
 /** Default `contextMaxAge`: a day, for a job that waits in a queue for a while. */
 export const DEFAULT_CONTEXT_MAX_AGE = "1d";
 
@@ -124,25 +121,6 @@ export function parseTraceparent(value: string | null | undefined): string | und
   const m = value?.trim().match(/^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/);
   if (!m || m[1] === "ff" || /^0+$/.test(m[2] ?? "") || /^0+$/.test(m[3] ?? "")) return undefined;
   return m[2];
-}
-
-/** Checks a secret option such as `contextSecret` and returns the secrets, newest first. */
-export function normalizeSecrets(
-  secret: string | readonly string[] | undefined,
-  name = "contextSecret",
-): string[] | undefined {
-  if (secret === undefined) return undefined;
-  const list = typeof secret === "string" ? [secret] : [...secret];
-  if (list.length === 0) throw new OpentrailError("CONFIG", `${name} is an empty list.`);
-  for (const s of list) {
-    if (typeof s !== "string" || s.length < MIN_SECRET_LENGTH) {
-      throw new OpentrailError(
-        "CONFIG",
-        `${name} must be at least ${MIN_SECRET_LENGTH} characters. Make one with \`openssl rand -base64 32\`.`,
-      );
-    }
-  }
-  return list;
 }
 
 /**
