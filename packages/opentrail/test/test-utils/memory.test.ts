@@ -1,7 +1,7 @@
 import { type AdapterRow, createAdapter, memoryAdapter, SEARCH_FIELDS } from "../../src/index";
 import { runAdapterTests } from "../../src/test-utils/index";
 
-runAdapterTests(() => memoryAdapter(), { name: "memory" });
+runAdapterTests(() => memoryAdapter(), { name: "memory", plugin: () => memoryAdapter() });
 
 /**
  * A database with no JSON or date types, like SQLite: createAdapter stores
@@ -54,6 +54,7 @@ const textOnly = () =>
 
 runAdapterTests(textOnly, {
   name: "text-only (SQLite-style) via createAdapter",
+  plugin: textOnly,
   reset: () => {
     textRows = [];
   },

@@ -224,8 +224,14 @@ An adapter only stores and reads events. `createAdapter` handles table names, JS
 
 ```ts
 import { runAdapterTests } from "opentrail/test-utils";
-runAdapterTests(() => myAdapter(db), { reset: () => db.exec("delete from audit_event") });
+runAdapterTests(() => myAdapter(db), {
+  reset: () => db.exec("delete from audit_event"),
+  plugin: () => myAdapter(db, { tableName: "at_event" }),
+  transaction: (fn) => db.transaction(fn),
+});
 ```
+
+It covers same-millisecond ids, concurrent writes, transactions and plugin tables too. See [Adapters](apps/docs/content/docs/adapters.mdx).
 
 ## Docs
 

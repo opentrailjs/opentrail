@@ -1,12 +1,69 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { generateId, type OpentrailAdapter, type StoredEvent } from "../index";
+import {
+  definePlugin,
+  generateId,
+  type OpentrailAdapter,
+  type OpentrailSchema,
+  opentrailSchema,
+  type StoredEvent,
+} from "../index";
 
 export interface AdapterTestOptions {
   /** Name shown in the test output. Defaults to the adapter id. */
   name?: string;
   /** Runs before each test. Empty the table here so tests don't see each other's events. */
   reset?: () => void | Promise<void>;
+  /**
+   * Makes the adapter for the plugin checks: one whose event table has
+   * `adapterTestPlugin`'s columns, next to its `adapter_test_row` table. Create
+   * them as you would for any plugin. Required when the adapter has
+   * `configure`, as every adapter made with `createAdapter` does.
+   */
+  plugin?: () => OpentrailAdapter | Promise<OpentrailAdapter>;
+  /**
+   * Runs `fn` in a database transaction, and rolls it back when `fn` throws.
+   * The suite then checks that the adapter writes inside the caller's
+   * transaction, as `log(event, { tx })` asks. Leave it out only when the
+   * database has no transactions the adapter can join.
+   */
+  transaction?: (fn: (tx: unknown) => Promise<void>) => Promise<void>;
 }
+
+/**
+ * A plugin with a column of each type on the event table and a table of its
+ * own, for the suite's plugin checks. Create its columns and its table where
+ * the adapter in `plugin` keeps its tables: with `opentrail generate` or
+ * `migrate` and this plugin in the config, or by hand.
+ */
+export const adapterTestPlugin = definePlugin({
+  id: "adapter-test",
+  schema: {
+    region: { type: "string", index: true },
+    score: { type: "number" },
+    flagged: { type: "boolean" },
+    reviewedAt: { type: "date" },
+    review: { type: "json" },
+  },
+  tables: {
+    adapter_test_row: {
+      primaryKey: "key",
+      fields: {
+        key: { type: "string", required: true },
+        label: { type: "string" },
+        count: { type: "number" },
+        active: { type: "boolean" },
+        at: { type: "date" },
+        data: { type: "json" },
+        token: { type: "string" },
+      },
+    },
+  },
+});
+
+/** What `opentrail()` passes to `configure` for `adapterTestPlugin`. */
+export const adapterTestSchema: OpentrailSchema = opentrailSchema({ plugins: [adapterTestPlugin] });
+
+const ROW_TABLE = "adapter_test_row";
 
 type AdapterSource = OpentrailAdapter | (() => OpentrailAdapter | Promise<OpentrailAdapter>);
 
@@ -14,12 +71,16 @@ let clock = 0;
 
 /** Builds a valid stored event for tests. Each call is at least one millisecond later than the last. */
 export function makeEvent(overrides: Partial<StoredEvent> = {}): StoredEvent {
-  clock = Math.max(clock + 1, Date.now() + 1);
-  const { id, ms } = generateId(clock);
-  clock = ms;
+  let { id, occurredAt } = overrides;
+  // Given both, as makeEventsInOneMillisecond does, it makes no id of its own.
+  if (id === undefined || occurredAt === undefined) {
+    clock = Math.max(clock + 1, Date.now() + 1);
+    const made = generateId(clock);
+    clock = made.ms;
+    id ??= made.id;
+    occurredAt ??= new Date(made.ms);
+  }
   return {
-    id,
-    occurredAt: new Date(ms),
     action: "invoice.updated",
     outcome: "success",
     actorType: "user",
@@ -37,7 +98,24 @@ export function makeEvent(overrides: Partial<StoredEvent> = {}): StoredEvent {
     metadata: null,
     schemaVersion: 1,
     ...overrides,
+    id,
+    occurredAt,
   };
+}
+
+/**
+ * Events that share one millisecond, as a busy server writes them. Their ids
+ * still sort in the order they were made.
+ */
+export function makeEventsInOneMillisecond(count: number, overrides: Partial<StoredEvent> = {}): StoredEvent[] {
+  clock = Math.max(clock + 1, Date.now() + 1);
+  const at = clock;
+  const events = Array.from({ length: count }, () => {
+    const { id, ms } = generateId(at);
+    clock = Math.max(clock, ms);
+    return makeEvent({ ...overrides, id, occurredAt: new Date(ms) });
+  });
+  return events;
 }
 
 async function drain(adapter: OpentrailAdapter, q: Parameters<OpentrailAdapter["query"]>[0]): Promise<StoredEvent[]> {
@@ -389,5 +467,264 @@ export function runAdapterTests(source: AdapterSource, options: AdapterTestOptio
       expect(found?.occurredAt).toBeInstanceOf(Date);
       expect(found?.occurredAt.getTime()).toBe(event.occurredAt.getTime());
     });
+
+    it("orders events of one millisecond by id, in pages, filters and readAfter", async () => {
+      const events = makeEventsInOneMillisecond(7);
+      const at = events[0]?.occurredAt as Date;
+      expect(new Set(events.map((e) => e.occurredAt.getTime()))).toEqual(new Set([at.getTime()]));
+      await adapter.insert([
+        events[3],
+        events[0],
+        events[6],
+        events[1],
+        events[5],
+        events[2],
+        events[4],
+      ] as StoredEvent[]);
+      const ids = (found: StoredEvent[]) => found.map((e) => e.id);
+      const newest = ids(events).reverse();
+      expect(ids((await adapter.query({ limit: 10 })).events)).toEqual(newest);
+      expect(ids(await drain(adapter, { limit: 2 }))).toEqual(newest);
+      expect(ids(await drain(adapter, { limit: 3, actorId: "user_1", from: at }))).toEqual(newest);
+      expect((await adapter.query({ limit: 10, to: at })).events).toEqual([]);
+      expect(ids((await adapter.query({ limit: 10, to: new Date(at.getTime() + 1) })).events)).toEqual(newest);
+      if (adapter.readAfter) {
+        expect(ids(await adapter.readAfter({ limit: 10 }))).toEqual(ids(events));
+        expect(ids(await adapter.readAfter({ after: events[2]?.id, limit: 3 }))).toEqual(ids(events.slice(3, 6)));
+      }
+    });
+
+    it("stores every event when many inserts run at once", async () => {
+      const batches = Array.from({ length: 8 }, () => [makeEvent(), makeEvent(), makeEvent()]);
+      await Promise.all(batches.map((batch) => adapter.insert(batch)));
+      const all = await drain(adapter, { limit: 100 });
+      expect(all.map((e) => e.id).sort()).toEqual(
+        batches
+          .flat()
+          .map((e) => e.id)
+          .sort(),
+      );
+    });
+
+    it("stores one event when many inserts bring the same idempotency key at once", async (ctx) => {
+      if (!adapter.getByIdempotencyKeys) return ctx.skip();
+      const tries = Array.from({ length: 8 }, () => makeEvent({ idempotencyKey: "race:invoice.charged" }));
+      await Promise.all(tries.map((event) => adapter.insert([event])));
+      const { events } = await adapter.query({ limit: 10 });
+      expect(events).toHaveLength(1);
+      expect(tries.map((e) => e.id)).toContain(events[0]?.id);
+      expect((await adapter.getByIdempotencyKeys(["race:invoice.charged"])).map((e) => e.id)).toEqual([events[0]?.id]);
+    });
+
+    it("writes inside the caller's transaction, and rolls back with it", async (ctx) => {
+      const transaction = options.transaction;
+      if (!transaction) return ctx.skip();
+      const kept = makeEvent();
+      const dropped = makeEvent();
+      await transaction(async (tx) => {
+        await adapter.insert([kept], { tx });
+      });
+      const rollback = new Error("roll back");
+      await expect(
+        transaction(async (tx) => {
+          await adapter.insert([dropped], { tx });
+          throw rollback;
+        }),
+      ).rejects.toBe(rollback);
+      expect(await adapter.get(kept.id)).toEqual(kept);
+      expect(await adapter.get(dropped.id)).toBeNull();
+    });
+
+    it("finds an idempotency key written earlier in the same transaction", async (ctx) => {
+      const transaction = options.transaction;
+      if (!transaction || !adapter.getByIdempotencyKeys) return ctx.skip();
+      const first = makeEvent({ idempotencyKey: "tx:invoice.charged" });
+      const again = makeEvent({ idempotencyKey: "tx:invoice.charged" });
+      await transaction(async (tx) => {
+        await adapter.insert([first], { tx });
+        expect((await adapter.getByIdempotencyKeys?.(["tx:invoice.charged"], { tx }))?.map((e) => e.id)).toEqual([
+          first.id,
+        ]);
+        await adapter.insert([again], { tx });
+      });
+      expect((await adapter.query({ limit: 10 })).events.map((e) => e.id)).toEqual([first.id]);
+    });
+
+    it("has an adapter for the plugin checks", () => {
+      if (adapter.configure && !options.plugin) {
+        throw new Error(
+          "This adapter takes plugins (it has configure): pass `plugin`, a function that makes it on tables with adapterTestPlugin's columns and table.",
+        );
+      }
+    });
   });
+
+  describe.skipIf(!options.plugin)(
+    `Opentrail adapter plugins: ${options.name ?? (typeof source === "function" ? "adapter" : source.id)}`,
+    () => {
+      let p: OpentrailAdapter;
+      // Rows of earlier runs may still be in the table: each run's keys share a prefix of their own.
+      const run = `r${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+      let n = 0;
+      const key = (name = `k${n++}`) => `${run}-${name}`;
+      const row = (k: string, values: Record<string, unknown> = {}) => ({
+        key: k,
+        label: null,
+        count: null,
+        active: null,
+        at: null,
+        data: null,
+        token: null,
+        ...values,
+      });
+
+      beforeEach(async () => {
+        if (!options.plugin) return;
+        p = await options.plugin();
+        p.configure?.(adapterTestSchema);
+      });
+
+      it("stores plugin columns of every type and reads them back", async () => {
+        const organizationId = `org_${run}`;
+        const fields = {
+          region: "eu-west",
+          score: 4.5,
+          flagged: true,
+          reviewedAt: new Date("2026-12-17T10:00:00.123Z"),
+          review: { notes: ["Looks right"], n: 1, nested: { ok: true, none: null } },
+        };
+        const full = makeEvent({ organizationId, fields, idempotencyKey: key() });
+        const empty = makeEvent({ organizationId });
+        const off = makeEvent({ organizationId, fields: { flagged: false, score: 0, region: "" } });
+        await p.insert([full, empty, off]);
+        expect((await p.get(full.id))?.fields).toEqual(fields);
+        const nulls = { region: null, score: null, flagged: null, reviewedAt: null, review: null };
+        expect((await p.get(empty.id))?.fields).toEqual(nulls);
+        expect((await p.get(off.id))?.fields).toEqual({ ...nulls, flagged: false, score: 0, region: "" });
+        const { events } = await p.query({ limit: 10, organizationId });
+        expect(events.map((e) => e.fields)).toEqual([
+          { ...nulls, flagged: false, score: 0, region: "" },
+          nulls,
+          fields,
+        ]);
+        if (p.getByIdempotencyKeys) {
+          expect((await p.getByIdempotencyKeys([full.idempotencyKey as string]))[0]?.fields).toEqual(fields);
+        }
+      });
+
+      it("reads, replaces and keeps plugin rows", async (ctx) => {
+        if (!p.getRow || !p.upsertRow) return ctx.skip();
+        const k = key();
+        const at = new Date("2026-12-17T10:00:00.123Z");
+        const first = row(k, { label: "First Label", count: 2.5, active: true, at, data: { a: [1, "x"], b: null } });
+        await p.upsertRow(ROW_TABLE, first);
+        expect(await p.getRow(ROW_TABLE, k)).toEqual(first);
+        const second = row(k, { label: "second", count: 0, active: false });
+        await p.upsertRow(ROW_TABLE, second);
+        expect(await p.getRow(ROW_TABLE, k)).toEqual(second);
+        expect(await p.getRow(ROW_TABLE, key("missing"))).toBeNull();
+        if (p.insertRow) {
+          // A row already stored is kept as it is.
+          await p.insertRow(ROW_TABLE, row(k, { label: "third" }));
+          expect(await p.getRow(ROW_TABLE, k)).toEqual(second);
+          const other = row(key(), { label: "new", data: ["list"] });
+          await p.insertRow(ROW_TABLE, other);
+          expect(await p.getRow(ROW_TABLE, other.key)).toEqual(other);
+        }
+      });
+
+      it("reads plugin rows in key order, from a key, both ways", async (ctx) => {
+        if (!p.readRows || !p.upsertRow) return ctx.skip();
+        // Keys of their own, so the other tests' rows fall outside every range read here.
+        const at = (name: string) => key(`order-${name}`);
+        for (const name of ["c", "a", "e", "b", "d"]) await p.upsertRow(ROW_TABLE, row(at(name), { label: name }));
+        const names = (rows: Record<string, unknown>[]) =>
+          rows.filter((r) => String(r.key).startsWith(at(""))).map((r) => r.label);
+        expect(names(await p.readRows(ROW_TABLE, { after: at(""), limit: 3 }))).toEqual(["a", "b", "c"]);
+        expect(names(await p.readRows(ROW_TABLE, { after: at("c"), limit: 2 }))).toEqual(["d", "e"]);
+        expect(names(await p.readRows(ROW_TABLE, { after: at("z"), limit: 2, order: "desc" }))).toEqual(["e", "d"]);
+        expect(names((await p.readRows(ROW_TABLE, { after: at("d"), limit: 3, order: "desc" })).slice(0, 3))).toEqual([
+          "c",
+          "b",
+          "a",
+        ]);
+        expect((await p.readRows(ROW_TABLE, { after: at("c"), limit: 1 }))[0]).toEqual(row(at("d"), { label: "d" }));
+      });
+
+      it("changes and deletes a row only while a field holds a value", async (ctx) => {
+        if (!p.updateRow || !p.deleteRow || !p.upsertRow || !p.getRow) return ctx.skip();
+        const k = key();
+        const at = new Date("2026-12-17T10:00:00.123Z");
+        await p.upsertRow(ROW_TABLE, row(k, { count: 1 }));
+        const where = (equals: string | null) => ({ where: { field: "token", equals } });
+        // An empty field matches null, and only null.
+        expect(await p.updateRow(ROW_TABLE, k, { token: "one" }, where("one"))).toBe(false);
+        expect(await p.updateRow(ROW_TABLE, k, { token: "one", at }, where(null))).toBe(true);
+        expect(await p.updateRow(ROW_TABLE, k, { token: "two" }, where(null))).toBe(false);
+        expect(await p.updateRow(ROW_TABLE, k, { token: "two", data: { n: 1 } }, where("one"))).toBe(true);
+        expect(await p.updateRow(ROW_TABLE, key("missing"), { token: "x" }, where("two"))).toBe(false);
+        expect(await p.getRow(ROW_TABLE, k)).toEqual(row(k, { count: 1, token: "two", at, data: { n: 1 } }));
+        // Writing values the row already has still counts, and a value can be cleared.
+        expect(await p.updateRow(ROW_TABLE, k, { token: "two", at: null }, where("two"))).toBe(true);
+        expect(await p.getRow(ROW_TABLE, k)).toMatchObject({ token: "two", at: null });
+        expect(await p.deleteRow(ROW_TABLE, k, where("one"))).toBe(false);
+        expect(await p.deleteRow(ROW_TABLE, k, where(null))).toBe(false);
+        expect(await p.deleteRow(ROW_TABLE, k, where("two"))).toBe(true);
+        expect(await p.getRow(ROW_TABLE, k)).toBeNull();
+        expect(await p.deleteRow(ROW_TABLE, k, where("two"))).toBe(false);
+      });
+
+      it("lets one of many callers claim a row, or delete it, at the same moment", async (ctx) => {
+        if (!p.updateRow || !p.deleteRow || !p.upsertRow || !p.getRow) return ctx.skip();
+        const k = key();
+        await p.upsertRow(ROW_TABLE, row(k));
+        const tokens = Array.from({ length: 8 }, (_, i) => `token-${i}`);
+        const claimed = await Promise.all(
+          tokens.map((token) => p.updateRow?.(ROW_TABLE, k, { token }, { where: { field: "token", equals: null } })),
+        );
+        expect(claimed.filter(Boolean)).toHaveLength(1);
+        const winner = tokens[claimed.indexOf(true)];
+        expect((await p.getRow(ROW_TABLE, k))?.token).toBe(winner);
+        const deleted = await Promise.all(
+          tokens.map(() => p.deleteRow?.(ROW_TABLE, k, { where: { field: "token", equals: winner as string } })),
+        );
+        expect(deleted.filter(Boolean)).toHaveLength(1);
+        expect(await p.getRow(ROW_TABLE, k)).toBeNull();
+      });
+
+      it("inserts and replaces one row from many callers at once, without an error", async (ctx) => {
+        if (!p.upsertRow || !p.getRow) return ctx.skip();
+        const labels = Array.from({ length: 8 }, (_, i) => `label-${i}`);
+        const replaced = key();
+        await Promise.all(labels.map((label) => p.upsertRow?.(ROW_TABLE, row(replaced, { label }))));
+        expect(labels).toContain((await p.getRow(ROW_TABLE, replaced))?.label);
+        if (p.insertRow) {
+          const inserted = key();
+          await Promise.all(labels.map((label) => p.insertRow?.(ROW_TABLE, row(inserted, { label }))));
+          expect(labels).toContain((await p.getRow(ROW_TABLE, inserted))?.label);
+        }
+      });
+
+      it("writes plugin rows inside the caller's transaction, and rolls back with it", async (ctx) => {
+        const transaction = options.transaction;
+        if (!transaction || !p.insertRow || !p.getRow) return ctx.skip();
+        const kept = row(key(), { label: "kept" });
+        const dropped = row(key(), { label: "dropped" });
+        await transaction(async (tx) => {
+          await p.insertRow?.(ROW_TABLE, kept, { tx });
+          expect(await p.getRow?.(ROW_TABLE, kept.key, { tx })).toEqual(kept);
+        });
+        const rollback = new Error("roll back");
+        await expect(
+          transaction(async (tx) => {
+            await p.insertRow?.(ROW_TABLE, dropped, { tx });
+            expect(await p.getRow?.(ROW_TABLE, dropped.key, { tx })).toEqual(dropped);
+            throw rollback;
+          }),
+        ).rejects.toBe(rollback);
+        expect(await p.getRow(ROW_TABLE, kept.key)).toEqual(kept);
+        expect(await p.getRow(ROW_TABLE, dropped.key)).toBeNull();
+      });
+    },
+  );
 }

@@ -83,6 +83,9 @@ const TABLES = [
   ...PROOF_TABLES,
   ...KEPT_TABLES,
   ...RENAMED_TABLES,
+  // The shared adapter suite's plugin checks.
+  "at_event",
+  "adapter_test_row",
 ];
 
 export interface TestDatabase {

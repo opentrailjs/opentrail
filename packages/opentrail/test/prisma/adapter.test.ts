@@ -1,8 +1,14 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { opentrail } from "../../src/index";
 import { prismaAdapter } from "../../src/prisma/index";
-import { makeEvent, runAdapterTests } from "../../src/test-utils/index";
+import { adapterTestSchema, makeEvent, runAdapterTests } from "../../src/test-utils/index";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
+import { ADAPTER_TEST_SCHEMA } from "./setup/prepare-schema";
+
+it("generates the suite's plugin tables from adapterTestSchema", () => {
+  // prepare.ts can't import the suite, so it keeps its own copy: the two must match.
+  expect(ADAPTER_TEST_SCHEMA).toEqual(adapterTestSchema);
+});
 
 const open: TestDatabase[] = [];
 afterAll(async () => {
@@ -22,6 +28,11 @@ for (const target of testDatabases) {
   runAdapterTests(async () => prismaAdapter((await ready()).prisma), {
     name: `prisma on ${target.name}`,
     reset: async () => (await ready()).truncate(),
+    // The at_event model has adapterTestPlugin's columns, next to its adapter_test_row model.
+    plugin: async () => prismaAdapter((await ready()).prisma, { tableName: "at_event" }),
+    transaction: async (fn) => {
+      await (await ready()).prisma.$transaction(async (tx: unknown) => fn(tx));
+    },
   });
 
   describe(`prismaAdapter on ${target.name}`, () => {

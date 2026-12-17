@@ -23,6 +23,8 @@ interface Target {
   name: string;
   provider: DrizzleProvider;
   enabled: boolean;
+  /** A driver whose transactions run a callback synchronously: Opentrail can't join them. */
+  sync?: true;
   connect(): Promise<{ db: Any; exec: (statement: string) => Promise<unknown>; close: () => Promise<void> }>;
 }
 
@@ -32,6 +34,7 @@ const MYSQL_URL = process.env.OPENTRAIL_MYSQL_URL;
 const targets: Target[] = [
   {
     name: "SQLite (better-sqlite3)",
+    sync: true,
     provider: "sqlite",
     enabled: true,
     async connect() {

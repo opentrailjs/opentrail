@@ -471,3 +471,54 @@ export const RENAMED_SCHEMA: OpentrailSchema = {
     },
   },
 };
+
+/** `adapterTestSchema` from the shared adapter suite. test/prisma/adapter.test.ts checks the two match. */
+export const ADAPTER_TEST_SCHEMA: OpentrailSchema = {
+  fields: {
+    region: {
+      type: "string",
+      index: true,
+    },
+    score: {
+      type: "number",
+    },
+    flagged: {
+      type: "boolean",
+    },
+    reviewedAt: {
+      type: "date",
+    },
+    review: {
+      type: "json",
+    },
+  },
+  tables: {
+    adapter_test_row: {
+      primaryKey: "key",
+      fields: {
+        key: {
+          type: "string",
+          required: true,
+        },
+        label: {
+          type: "string",
+        },
+        count: {
+          type: "number",
+        },
+        active: {
+          type: "boolean",
+        },
+        at: {
+          type: "date",
+        },
+        data: {
+          type: "json",
+        },
+        token: {
+          type: "string",
+        },
+      },
+    },
+  },
+};

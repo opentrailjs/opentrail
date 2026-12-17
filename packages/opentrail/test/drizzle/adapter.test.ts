@@ -1,8 +1,9 @@
 import { afterAll, describe, expect, it } from "vitest";
+import { pluginTable } from "../../src/drizzle/fields";
 import { drizzleAdapter } from "../../src/drizzle/index";
 import { auditTable } from "../../src/drizzle/schema";
 import { DEFAULT_REDACT_KEYS, opentrail } from "../../src/index";
-import { makeEvent, runAdapterTests } from "../../src/test-utils/index";
+import { adapterTestSchema, makeEvent, runAdapterTests } from "../../src/test-utils/index";
 import { RENAMED_OWN_FIELDS } from "../core/column-checks";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
 
@@ -23,9 +24,37 @@ for (const target of testDatabases) {
     return tdb;
   };
 
+  const transaction = target.sync
+    ? undefined
+    : async (fn: (tx: unknown) => Promise<void>) => {
+        await (await ready()).db.transaction(async (tx: unknown) => fn(tx));
+      };
+  /**
+   * The suite's plugin checks run on an event table with adapterTestPlugin's
+   * columns, next to its table, both made the first time.
+   */
+  const pluginTables = (tableName: string, fields?: Record<string, string>) => {
+    let created = false;
+    return async () => {
+      const d = await ready();
+      if (!created) {
+        await d.createTables({
+          event: auditTable(target.provider, tableName, adapterTestSchema.fields, fields),
+          ...Object.fromEntries(
+            Object.entries(adapterTestSchema.tables).map(([t, def]) => [t, pluginTable(target.provider, t, def)]),
+          ),
+        });
+        created = true;
+      }
+      return drizzleAdapter(d.db, { tableName, ...(fields ? { fields } : {}) });
+    };
+  };
+
   runAdapterTests(async () => drizzleAdapter((await ready()).db), {
     name: `drizzle on ${target.name}`,
     reset: async () => (await ready()).truncate([table, auditTable(target.provider, "team_audit")]),
+    plugin: pluginTables("at_event"),
+    ...(transaction ? { transaction } : {}),
   });
 
   // The whole suite again, on a table whose every column is renamed.
@@ -43,6 +72,8 @@ for (const target of testDatabases) {
         }
         await d.truncate([renamedTable]);
       },
+      plugin: pluginTables("dr_at_event", { ...RENAMED_OWN_FIELDS, region: "e_area", reviewedAt: "e_reviewed" }),
+      ...(transaction ? { transaction } : {}),
     },
   );
 

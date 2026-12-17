@@ -2,7 +2,7 @@ import { sql } from "kysely";
 import { afterAll, describe, expect, it } from "vitest";
 import { DEFAULT_REDACT_KEYS, definePlugin, type OpentrailOptions, opentrail } from "../../src/index";
 import { kyselyAdapter } from "../../src/kysely/index";
-import { makeEvent, runAdapterTests } from "../../src/test-utils/index";
+import { adapterTestSchema, makeEvent, runAdapterTests } from "../../src/test-utils/index";
 import type { AuditEvent } from "../../src/types";
 import { RENAMED_OWN_FIELDS } from "../core/column-checks";
 import { type KyselyTestDatabase, kyselyDatabases, openKysely } from "./setup/databases";
@@ -84,12 +84,38 @@ for (const target of kyselyDatabases) {
   const quote = (name: string) =>
     target.provider === "mysql" ? `\`${name}\`` : target.provider === "mssql" ? `[${name}]` : `"${name}"`;
 
+  const transaction = async (fn: (tx: unknown) => Promise<void>) => {
+    const { db } = await connect();
+    await db.transaction().execute(fn);
+  };
+  /**
+   * The suite's plugin checks run on an event table with adapterTestPlugin's
+   * columns, next to its table, both made by `migrate` the first time.
+   */
+  const pluginTables = (tableName: string, fields?: Record<string, string>) => {
+    let ready = false;
+    return async () => {
+      const { db, drop } = await connect();
+      const make = () => kyselyAdapter(db, { tableName, ...(fields ? { fields } : {}) });
+      if (!ready) {
+        await drop([tableName, "adapter_test_row"]);
+        const adapter = make();
+        adapter.configure?.(adapterTestSchema);
+        await (await adapter.schema?.migrate?.())?.run();
+        ready = true;
+      }
+      return make();
+    };
+  };
+
   runAdapterTests(async () => kyselyAdapter((await connect()).db), {
     name: `kysely on ${target.name}`,
     reset: async () => {
       const { db } = await connect();
       for (const t of ["audit_event", "team_audit"]) await db.deleteFrom(t).execute();
     },
+    plugin: pluginTables("at_event"),
+    transaction,
   });
 
   // The whole suite again, on a table whose every column is renamed.
@@ -107,6 +133,8 @@ for (const target of kyselyDatabases) {
       }
       await db.deleteFrom("kr_plain").execute();
     },
+    plugin: pluginTables("kr_at_event", { ...RENAMED_OWN_FIELDS, region: "e_area", reviewedAt: "e_reviewed" }),
+    transaction,
   });
 
   describe(`kyselyAdapter on ${target.name}`, () => {
