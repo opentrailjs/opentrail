@@ -226,7 +226,7 @@ await producer.connect();
 opentrail({ database, plugins: [kafkaSink({ producer, topic: "audit-events" })] });
 ```
 
-The message key is the organization id, or the event id when there is none, so events of one organization stay in order on one partition. Pass `key: (event) => ...` to choose your own.
+The message key is the organization id, or the event id when there is none, so events of one organization go to one partition, in the order the sink sends them: oldest first, but an event that commits late comes after newer ones (see [At least once](#at-least-once)). Pass `key: (event) => ...` to choose your own.
 
 A batch the producer hasn't taken within `timeout` (default `"30s"`) is sent again later, so consumers may get it twice: skip event ids you have seen. A message too large or invalid for the broker is [refused for good](#your-own-sink).
 
