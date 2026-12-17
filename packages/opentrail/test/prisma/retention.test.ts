@@ -44,21 +44,33 @@ for (const target of testDatabases) {
     for (const statement of guardSql.split("--> statement-breakpoint")) await tdb.migrate(statement);
     const prisma = tdb.prisma;
     const database = prismaAdapter(prisma, { tableName: TABLE });
-    const audit = opentrail({
-      database,
-      secret: SECRET,
-      checkpoints: { tableName: "kept_checkpoint", delay: 0, maxEvents: 3 },
-      retention: { keep: "365d", tableName: "kept_retention", holdTableName: "kept_hold" },
-      personalData: { tableName: "kept_subject_key", cacheTtl: 0 },
-    });
+    /** An instance on these tables, as one server has. */
+    const server = () =>
+      opentrail({
+        database: prismaAdapter(prisma, { tableName: TABLE }),
+        secret: SECRET,
+        checkpoints: { tableName: "kept_checkpoint", delay: 0, maxEvents: 3 },
+        retention: { keep: "365d", tableName: "kept_retention", holdTableName: "kept_hold" },
+        personalData: { tableName: "kept_subject_key", cacheTtl: 0 },
+      });
+    const audit = server();
     const old = oldEvents(6, 400);
     await database.insert(old);
     const fresh = await audit.log({ action: "invoice.created", organizationId: "org_1" });
     await sleep(5);
-    return { prisma, audit, old, fresh };
+    return { prisma, audit, old, fresh, server };
   };
 
   describe(`retention with Prisma on ${target.name}`, () => {
+    it("erases a person from several servers at the same moment", async () => {
+      // Nothing was logged for this person, so no server finds a key row: each one writes it.
+      const { server } = await setup();
+      const servers = Array.from({ length: 4 }, server);
+      const results = await Promise.all(servers.map((s) => s.erase("user_never_seen")));
+      expect(results.map((r) => r.subjectId)).toEqual(Array(4).fill("user_never_seen"));
+      for (const s of servers) expect(await s.erase("user_never_seen")).toMatchObject({ alreadyErased: true });
+    });
+
     it("prunes under the guard, keeps held events, and verify still passes", async () => {
       const { prisma, audit, old, fresh } = await setup();
       expect((await audit.checkpoint()).created.map((c) => c.count)).toEqual([3, 3, 1]);

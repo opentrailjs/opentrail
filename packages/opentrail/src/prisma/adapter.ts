@@ -339,7 +339,17 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
         else if (data[field] === undefined) delete data[field];
       }
       const { [def.primaryKey]: _key, ...update } = data;
-      await d.upsert({ where: { [def.primaryKey]: row[def.primaryKey] }, create: data, update });
+      // Where the database has no upsert Prisma can use, MySQL among them, Prisma reads, then creates
+      // or updates. Two callers at once can both find no row, and the second create then fails on
+      // the key. The row is there now, so trying again updates it.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await d.upsert({ where: { [def.primaryKey]: row[def.primaryKey] }, create: data, update });
+          return;
+        } catch (error) {
+          if (!isUniqueViolation(error) || attempt === 3) throw error;
+        }
+      }
     },
     async updateRow(table, key, values, { where }) {
       const { d, def } = pluginTable(table);
