@@ -1,4 +1,5 @@
 import { Prisma } from "@prisma/client/extension";
+import { diff, filterShape, normalize, type Row } from "../capture-values";
 import { type Changes, type LogInput, type Opentrail, OpentrailError } from "../index";
 import { tableNameRedactor } from "../redact-table";
 import { type AnyPrisma, delegateName, modelName, readProvider, readSchema } from "./client";
@@ -12,7 +13,6 @@ import {
   readRelationFields,
   readRelations,
 } from "./schema";
-import { diff, filterShape, normalize, type Row } from "./values";
 
 export interface CaptureModelOptions {
   /**

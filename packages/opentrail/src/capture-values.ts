@@ -1,4 +1,5 @@
-import type { Changes } from "../index";
+// How Drizzle's and Prisma's capture write a row's values: one copy, so they can't drift apart.
+import type { Changes } from "./index";
 
 export type Row = Record<string, unknown>;
 
@@ -8,7 +9,11 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(s);
 }
 
-/** Makes a value JSON-safe and comparable: dates, BigInt, bytes and Prisma's Decimal included. */
+/**
+ * Makes a value JSON-safe and comparable: dates, BigInt and bytes, and value
+ * objects such as Prisma's Decimal, a Decimal.js amount or a Luxon date, as
+ * their `toJSON` writes them.
+ */
 export function normalize(value: unknown): unknown {
   if (value === undefined || value === null) return null;
   if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
@@ -26,7 +31,7 @@ export function normalize(value: unknown): unknown {
   return value;
 }
 
-function stableString(value: unknown): string {
+export function stableString(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableString).join(",")}]`;
   if (value !== null && typeof value === "object") {
     const keys = Object.keys(value as Row).sort();

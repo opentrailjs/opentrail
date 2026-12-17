@@ -18,6 +18,7 @@ import {
 import { getTableConfig as mysqlTableConfig } from "drizzle-orm/mysql-core";
 import { getTableConfig as pgTableConfig } from "drizzle-orm/pg-core";
 import { getTableConfig as sqliteTableConfig } from "drizzle-orm/sqlite-core";
+import { diff, normalize, stableString } from "../capture-values";
 import { type Changes, type LogInput, type Opentrail, OpentrailError } from "../index";
 import { tableNameRedactor } from "../redact-table";
 import { type AnyDrizzle, detectProvider } from "./dialect";
@@ -389,49 +390,6 @@ function warnWithoutSchema(shared: Shared, info: TableInfo): void {
 
 // ---------- values and diffs ----------
 
-function toBase64(bytes: Uint8Array): string {
-  let s = "";
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s);
-}
-
-/** Makes a value JSON-safe and comparable. */
-function normalize(value: unknown): unknown {
-  if (value === undefined || value === null) return null;
-  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
-  if (typeof value === "bigint") return value.toString();
-  if (value instanceof Uint8Array) return `base64:${toBase64(value)}`;
-  if (Array.isArray(value)) return value.map(normalize);
-  if (typeof value === "object") {
-    const out: Row = {};
-    for (const [k, v] of Object.entries(value as Row)) out[k] = normalize(v);
-    return out;
-  }
-  return value;
-}
-
-function stableString(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableString).join(",")}]`;
-  if (value !== null && typeof value === "object") {
-    const keys = Object.keys(value as Row).sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${stableString((value as Row)[k])}`).join(",")}}`;
-  }
-  return JSON.stringify(value) ?? "null";
-}
-
-function diff(info: TableInfo, before: Row | null, after: Row | null): Changes {
-  const changes: Changes = {};
-  const keys = new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})]);
-  for (const key of keys) {
-    if (info.ignore.has(key)) continue;
-    const b = normalize(before?.[key]);
-    const a = normalize(after?.[key]);
-    if (stableString(a) === stableString(b)) continue;
-    changes[key] = { before: b, after: a };
-  }
-  return changes;
-}
-
 function pkValues(info: TableInfo, row: Row): unknown[] {
   return info.pk.map((p) => row[p.key]);
 }
@@ -751,11 +709,11 @@ function* writeCascade(shared: Shared, scope: Scope, from: string, cascade: Casc
       const now = after.get(pkString(pkValues(info, row)));
       if (!now) {
         // Gone: deleted by a foreign key, or a change to the key it points at changed its own key too.
-        if (verb === "deleted") events.push(tag(rowEvent(info, "deleted", row, diff(info, row, null))));
+        if (verb === "deleted") events.push(tag(rowEvent(info, "deleted", row, diff(info.ignore, row, null))));
         else lost++;
         continue;
       }
-      const changes = diff(info, row, now);
+      const changes = diff(info.ignore, row, now);
       if (Object.keys(changes).length > 0) events.push(tag(rowEvent(info, "updated", now, changes)));
     }
     if (lost > 0) {
@@ -827,7 +785,7 @@ function* captureChange(
     );
     for (const row of before) {
       if (still.has(pkString(pkValues(info, row)))) continue;
-      events.push(rowEvent(info, "deleted", row, diff(info, row, null)));
+      events.push(rowEvent(info, "deleted", row, diff(info.ignore, row, null)));
     }
   } else {
     const after = yield* rowsByPk(
@@ -843,7 +801,7 @@ function* captureChange(
         missing++;
         continue;
       }
-      const changes = diff(info, row, next);
+      const changes = diff(info.ignore, row, next);
       if (Object.keys(changes).length > 0) events.push(rowEvent(info, "updated", next, changes));
     }
     if (missing > 0) {
@@ -1092,11 +1050,11 @@ function* captureInsert(shared: Shared, scope: Scope, info: TableInfo, builder: 
       seen.add(storedId);
       const b = before.get(storedId);
       if (b) {
-        const changes = diff(info, b, a);
+        const changes = diff(info.ignore, b, a);
         if (Object.keys(changes).length > 0) events.push(rowEvent(info, "updated", a, changes));
       } else if (!keys || fresh.has(id)) {
         created++;
-        events.push(rowEvent(info, "created", a, diff(info, null, a)));
+        events.push(rowEvent(info, "created", a, diff(info.ignore, null, a)));
       } else unknown++;
     }
     // Rows that were neither created nor found before conflicted on something Opentrail can't see,
@@ -1133,7 +1091,7 @@ function* captureInsert(shared: Shared, scope: Scope, info: TableInfo, builder: 
   let missing = 0;
   for (const key of found) {
     const row = after.get(pkString(key));
-    if (row) events.push(rowEvent(info, "created", row, diff(info, null, row)));
+    if (row) events.push(rowEvent(info, "created", row, diff(info.ignore, null, row)));
     else missing++;
   }
   if (missing > 0) {

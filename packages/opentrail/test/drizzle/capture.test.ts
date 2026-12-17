@@ -939,4 +939,47 @@ describe("withAudit options", () => {
     raw.run(sql`create table keyless (body text)`);
     expect(await db.select().from(keyless)).toEqual([]);
   });
+
+  it("records a value object as its toJSON writes it, as Prisma's Decimal is", async () => {
+    const target = testDatabases.find((t) => t.provider === "sqlite");
+    if (!target) throw new Error("No SQLite database to test with.");
+    const { customType, integer, sqliteTable } = await import("drizzle-orm/sqlite-core");
+    // Like a Decimal.js amount or a Luxon date: its value isn't in its own properties.
+    class Money {
+      readonly #cents: number;
+      constructor(cents: number) {
+        this.#cents = cents;
+      }
+      get cents(): number {
+        return this.#cents;
+      }
+      toJSON(): string {
+        return (this.#cents / 100).toFixed(2);
+      }
+    }
+    const money = customType<{ data: Money; driverData: number }>({
+      dataType: () => "integer",
+      toDriver: (m) => m.cents,
+      fromDriver: (cents) => new Money(cents),
+    });
+    const payments = sqliteTable("payments", { id: integer("id").primaryKey(), amount: money("amount").notNull() });
+    const tdb = await openDatabase(target);
+    try {
+      await tdb.createTables({ payments, events: auditTable("sqlite") });
+      const audit = opentrail({ database: drizzleAdapter(tdb.db), logger: { warn: vi.fn() } });
+      const db = withAudit(tdb.db, audit, { tables: { payments: true } });
+      await db.insert(payments).values({ id: 1, amount: new Money(1250) });
+      await db
+        .update(payments)
+        .set({ amount: new Money(1300) })
+        .where(eq(payments.id, 1));
+      const { events } = await audit.query({ limit: 10 });
+      expect(events.reverse().map((e) => [e.action, e.changes])).toEqual([
+        ["payment.created", { id: { before: null, after: 1 }, amount: { before: null, after: "12.50" } }],
+        ["payment.updated", { amount: { before: "12.50", after: "13.00" } }],
+      ]);
+    } finally {
+      await tdb.close();
+    }
+  });
 });
