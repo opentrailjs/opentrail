@@ -4,6 +4,7 @@ import { DEFAULT_REDACT_KEYS, definePlugin, type OpentrailOptions, opentrail } f
 import { kyselyAdapter } from "../../src/kysely/index";
 import { makeEvent, runAdapterTests } from "../../src/test-utils/index";
 import type { AuditEvent } from "../../src/types";
+import { RENAMED_OWN_FIELDS } from "../core/column-checks";
 import { type KyselyTestDatabase, kyselyDatabases, openKysely } from "./setup/databases";
 
 const open: KyselyTestDatabase[] = [];
@@ -88,6 +89,23 @@ for (const target of kyselyDatabases) {
     reset: async () => {
       const { db } = await connect();
       for (const t of ["audit_event", "team_audit"]) await db.deleteFrom(t).execute();
+    },
+  });
+
+  // The whole suite again, on a table whose every column is renamed.
+  const renamed = async () =>
+    kyselyAdapter((await connect()).db, { tableName: "kr_plain", fields: RENAMED_OWN_FIELDS });
+  let renamedReady = false;
+  runAdapterTests(renamed, {
+    name: `kysely with renamed columns on ${target.name}`,
+    reset: async () => {
+      const { db, drop } = await connect();
+      if (!renamedReady) {
+        await drop(["kr_plain"]);
+        await (await (await renamed()).schema?.migrate?.())?.run();
+        renamedReady = true;
+      }
+      await db.deleteFrom("kr_plain").execute();
     },
   });
 

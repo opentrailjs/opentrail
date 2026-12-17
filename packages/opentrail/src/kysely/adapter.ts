@@ -3,18 +3,20 @@ import { checkMaxParameters } from "../adapter";
 import {
   type AdapterOptions,
   type AdapterRow,
-  columnName,
+  columnOf,
   createAdapter,
   type FieldDef,
   idTimestamp,
   type OpentrailAdapter,
   OpentrailError,
   type OpentrailSchema,
+  eventColumns as resolveEventColumns,
   SEARCH_FIELDS,
   searchPattern,
+  type TableDef,
 } from "../index";
 import { migrationPlan } from "./migrate";
-import { checkTableName, EVENT_COLUMN_NAMES, generateKyselySchema, type KyselyProvider } from "./sql";
+import { checkTableName, generateKyselySchema, type KyselyProvider } from "./sql";
 
 /**
  * Kysely's database and transaction types depend on the app's own table
@@ -58,8 +60,13 @@ export function detectKyselyProvider(db: AnyKysely, given?: KyselyProvider): Kys
   return found;
 }
 
-/** Event fields in the order of their columns. */
-const EVENT_FIELDS = EVENT_COLUMN_NAMES.map((c) => c.replace(/_([a-z])/g, (_, l: string) => l.toUpperCase()));
+/** The event table's own fields that aren't text. */
+const OWN_TYPES: Readonly<Record<string, FieldDef["type"]>> = {
+  occurredAt: "date",
+  changes: "json",
+  context: "json",
+  metadata: "json",
+};
 
 /** Most bound values in one statement, by database. Cloudflare D1 allows 100: pass `maxParameters: 100` there. */
 const MAX_PARAMETERS: Record<KyselyProvider, number> = { pg: 65535, mysql: 65535, sqlite: 999, mssql: 2100 };
@@ -120,15 +127,23 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
   const maxParameters = checkMaxParameters(options.maxParameters, MAX_PARAMETERS[provider]);
   let schema: OpentrailSchema = { fields: {}, tables: {} };
 
-  /** Field name -> column, for the event table with its plugin columns. */
+  /**
+   * Field -> column for the event table with its plugin columns, after
+   * `fields`. Worked out on first use, and again after `configure`, so a
+   * rename of a plugin's field is checked once the plugins are known.
+   */
+  let columnsOf: Map<string, string> | undefined;
+  const col = (field: string): string => {
+    columnsOf ??= resolveEventColumns(schema.fields, options.fields);
+    return columnsOf.get(field) as string;
+  };
   const eventColumns = () => {
-    const map: [string, string, FieldDef["type"] | undefined][] = EVENT_FIELDS.map((f, i) => [
-      f,
-      EVENT_COLUMN_NAMES[i] as string,
-      f === "occurredAt" ? "date" : f === "changes" || f === "context" || f === "metadata" ? "json" : undefined,
+    columnsOf ??= resolveEventColumns(schema.fields, options.fields);
+    return [...columnsOf].map(([field, column]): [string, string, FieldDef["type"] | undefined] => [
+      field,
+      column,
+      OWN_TYPES[field] ?? schema.fields[field]?.type,
     ]);
-    for (const [name, def] of Object.entries(schema.fields)) map.push([name, columnName(name), def.type]);
-    return map;
   };
   const tableColumns = (table: string) => {
     const def = schema.tables[table];
@@ -136,10 +151,12 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
     return {
       def,
       columns: Object.entries(def.fields).map(
-        ([name, fd]) => [name, columnName(name), fd.type] as [string, string, FieldDef["type"]],
+        ([name, fd]) => [name, columnOf(name, fd), fd.type] as [string, string, FieldDef["type"]],
       ),
     };
   };
+  /** A plugin table's column for a field. */
+  const tableCol = (def: TableDef, field: string) => columnOf(field, def.fields[field]);
 
   /** Postgres and MySQL drivers hand JSON back parsed; SQLite and SQL Server store it as text. */
   const jsonType = provider === "pg" || provider === "mysql";
@@ -215,10 +232,11 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
     const keyed = rows.some((r) => r.idempotencyKey !== null && r.idempotencyKey !== undefined);
     if (provider === "mssql" && keyed) {
       // SQL Server has no ON CONFLICT: insert each event with a key on its own, unless its key is stored.
-      const plain = values.filter((v) => v.idempotency_key === null);
+      const key = col("idempotencyKey");
+      const plain = values.filter((v) => v[key] === null);
       for (const v of values) {
-        if (v.idempotency_key === null) continue;
-        await insertUnlessStored(executor, tableName, v, "idempotency_key");
+        if (v[key] === null) continue;
+        await insertUnlessStored(executor, tableName, v, key);
       }
       if (plain.length > 0) await insertChunks(executor, plain, cols.length, false);
       return;
@@ -239,9 +257,9 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
         q =
           provider === "mysql"
             ? // A no-op update: MySQL keeps the stored row. Only the id and the idempotency key are unique.
-              q.onDuplicateKeyUpdate({ id: sql.ref("id") })
+              q.onDuplicateKeyUpdate({ [col("id")]: sql.ref(col("id")) })
             : // DO NOTHING doesn't abort a Postgres transaction the way a unique violation would.
-              q.onConflict((oc: AnyKysely) => oc.column("idempotency_key").doNothing());
+              q.onConflict((oc: AnyKysely) => oc.column(col("idempotencyKey")).doNothing());
       }
       await q.execute();
     }
@@ -250,6 +268,7 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
   return createAdapter({
     id: "kysely",
     tableName,
+    ...(options.fields ? { fields: options.fields } : {}),
     maxParameters,
     supportsJSON: jsonType,
     readsJSONAsText: true,
@@ -263,65 +282,64 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
       return insertEvents(db, rows);
     },
     async getByIdempotencyKeys(keys, { tx }) {
-      return readEvents(selectEvents(tx ?? db).where("idempotency_key", "in", keys));
+      return readEvents(selectEvents(tx ?? db).where(col("idempotencyKey"), "in", keys));
     },
     async query(q) {
       let qb = selectEvents(db);
       const at = (d: Date) => toDb(d, "date");
-      if (q.targetType !== undefined) qb = qb.where("target_type", "=", q.targetType);
-      if (q.targetId !== undefined) qb = qb.where("target_id", "=", q.targetId);
-      if (q.actorType !== undefined) qb = qb.where("actor_type", "=", q.actorType);
-      if (q.actorId !== undefined) qb = qb.where("actor_id", "=", q.actorId);
-      if (q.actions !== undefined) qb = qb.where("action", "in", q.actions);
-      if (q.organizationId !== undefined) qb = qb.where("organization_id", "=", q.organizationId);
-      if (q.traceId !== undefined) qb = qb.where("trace_id", "=", q.traceId);
-      if (q.outcome !== undefined) qb = qb.where("outcome", "=", q.outcome);
+      if (q.targetType !== undefined) qb = qb.where(col("targetType"), "=", q.targetType);
+      if (q.targetId !== undefined) qb = qb.where(col("targetId"), "=", q.targetId);
+      if (q.actorType !== undefined) qb = qb.where(col("actorType"), "=", q.actorType);
+      if (q.actorId !== undefined) qb = qb.where(col("actorId"), "=", q.actorId);
+      if (q.actions !== undefined) qb = qb.where(col("action"), "in", q.actions);
+      if (q.organizationId !== undefined) qb = qb.where(col("organizationId"), "=", q.organizationId);
+      if (q.traceId !== undefined) qb = qb.where(col("traceId"), "=", q.traceId);
+      if (q.outcome !== undefined) qb = qb.where(col("outcome"), "=", q.outcome);
       if (q.search !== undefined) {
         const pattern = searchPattern(q.search);
         qb = qb.where((eb: AnyKysely) =>
-          eb.or(
-            SEARCH_FIELDS.map((f) => sql<boolean>`lower(${sql.ref(columnName(f))}) like lower(${pattern}) escape '!'`),
-          ),
+          eb.or(SEARCH_FIELDS.map((f) => sql<boolean>`lower(${sql.ref(col(f))}) like lower(${pattern}) escape '!'`)),
         );
       }
-      if (q.from !== undefined) qb = qb.where("occurred_at", ">=", at(q.from));
-      if (q.to !== undefined) qb = qb.where("occurred_at", "<", at(q.to));
+      if (q.from !== undefined) qb = qb.where(col("occurredAt"), ">=", at(q.from));
+      if (q.to !== undefined) qb = qb.where(col("occurredAt"), "<", at(q.to));
       if (q.cursor !== undefined) {
         // The id holds the event time, so this lets the database use the time indexes.
-        qb = qb.where("occurred_at", "<=", at(new Date(idTimestamp(q.cursor)))).where("id", "<", q.cursor);
+        qb = qb.where(col("occurredAt"), "<=", at(new Date(idTimestamp(q.cursor)))).where(col("id"), "<", q.cursor);
       }
-      return readEvents(limited(qb.orderBy("occurred_at", "desc").orderBy("id", "desc"), q.limit));
+      return readEvents(limited(qb.orderBy(col("occurredAt"), "desc").orderBy(col("id"), "desc"), q.limit));
     },
     async get(id) {
-      const rows = await readEvents(limited(selectEvents(db).where("id", "=", id), 1));
+      const rows = await readEvents(limited(selectEvents(db).where(col("id"), "=", id), 1));
       return rows[0] ?? null;
     },
     async deleteEvents(ids) {
-      const result = await db.deleteFrom(tableName).where("id", "in", ids).executeTakeFirst();
+      const result = await db.deleteFrom(tableName).where(col("id"), "in", ids).executeTakeFirst();
       return Number(result?.numDeletedRows ?? ids.length);
     },
     configure(next) {
       schema = next;
+      columnsOf = undefined;
     },
     async readAfter({ after, limit }) {
       let qb = selectEvents(db);
       if (after !== undefined) {
         // The time bound lets the database start from the time indexes as well as the primary key.
-        qb = qb.where("occurred_at", ">=", toDb(new Date(idTimestamp(after)), "date")).where("id", ">", after);
+        qb = qb.where(col("occurredAt"), ">=", toDb(new Date(idTimestamp(after)), "date")).where(col("id"), ">", after);
       }
-      return readEvents(limited(qb.orderBy("id", "asc"), limit));
+      return readEvents(limited(qb.orderBy(col("id"), "asc"), limit));
     },
     async getRow(name, key, { tx }) {
       const { def, columns } = tableColumns(name);
       const rows = await limited(
-        (tx ?? db).selectFrom(name).select(selection(columns)).where(columnName(def.primaryKey), "=", key),
+        (tx ?? db).selectFrom(name).select(selection(columns)).where(tableCol(def, def.primaryKey), "=", key),
         1,
       ).execute();
       return rows[0] ? fromDb(rows[0], columns) : null;
     },
     async readRows(name, { after, limit, order }) {
       const { def, columns } = tableColumns(name);
-      const key = columnName(def.primaryKey);
+      const key = tableCol(def, def.primaryKey);
       const newestFirst = order === "desc";
       let qb = db.selectFrom(name).select(selection(columns));
       if (after !== undefined) qb = qb.where(key, newestFirst ? "<" : ">", after);
@@ -331,7 +349,7 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
     async insertRow(name, row, { tx }) {
       const { def, columns } = tableColumns(name);
       const values = toColumns(row, columns);
-      const key = columnName(def.primaryKey);
+      const key = tableCol(def, def.primaryKey);
       if (provider === "mssql") {
         await insertUnlessStored(tx ?? db, name, values, key);
         return;
@@ -347,7 +365,7 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
     async upsertRow(name, row) {
       const { def, columns } = tableColumns(name);
       const values = toColumns(row, columns);
-      const key = columnName(def.primaryKey);
+      const key = tableCol(def, def.primaryKey);
       const { [key]: keyValue, ...rest } = values;
       if (provider === "mssql") {
         // No ON CONFLICT: update, and insert when there was nothing to update.
@@ -376,8 +394,8 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
       const result = await db
         .updateTable(name)
         .set(set)
-        .where(columnName(def.primaryKey), "=", key)
-        .where(columnName(where.field), where.equals === null ? "is" : "=", where.equals)
+        .where(tableCol(def, def.primaryKey), "=", key)
+        .where(tableCol(def, where.field), where.equals === null ? "is" : "=", where.equals)
         .executeTakeFirst();
       return Number(result?.numUpdatedRows ?? 0) > 0;
     },
@@ -385,17 +403,22 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
       const { def } = tableColumns(name);
       const result = await db
         .deleteFrom(name)
-        .where(columnName(def.primaryKey), "=", key)
-        .where(columnName(where.field), where.equals === null ? "is" : "=", where.equals)
+        .where(tableCol(def, def.primaryKey), "=", key)
+        .where(tableCol(def, where.field), where.equals === null ? "is" : "=", where.equals)
         .executeTakeFirst();
       return Number(result?.numDeletedRows ?? 0) > 0;
     },
     schema: {
       generate: ({ tableName: name }) =>
-        generateKyselySchema({ provider, tableName: name, schema: schema as Partial<OpentrailSchema> }),
+        generateKyselySchema({
+          provider,
+          tableName: name,
+          schema: schema as Partial<OpentrailSchema>,
+          ...(options.fields ? { fields: options.fields } : {}),
+        }),
       provider,
       migrate: async () => {
-        return migrationPlan(db, { provider, tableName, schema, sql });
+        return migrationPlan(db, { provider, tableName, schema, sql, fields: options.fields });
       },
     },
   });

@@ -24,11 +24,20 @@ import {
   uniqueIndex as sqliteUniqueIndex,
 } from "drizzle-orm/sqlite-core";
 import { identifier } from "../identifier";
-import type { ActorType, FieldDef, JsonObject, Outcome } from "../index";
+import { type ActorType, type ColumnNames, eventColumns, type FieldDef, type JsonObject, type Outcome } from "../index";
 import { fieldColumns, fieldIndexes, mysqlKey } from "./fields";
 
 /** The databases Opentrail's Drizzle adapter supports. */
 export type DrizzleProvider = "pg" | "mysql" | "sqlite";
+
+/**
+ * The event table's column for each field, after `columns`, the renames the
+ * adapter's `fields` takes: `pgAuditTable("audit_event", {}, { occurredAt: "created_at" })`.
+ */
+function columnsFor(fields: Record<string, FieldDef>, columns: ColumnNames): (field: string) => string {
+  const map = eventColumns(fields, columns);
+  return (field) => map.get(field) as string;
+}
 
 /** Index names, shared by the tables below and by the generated schema. */
 export function indexNames(tableName: string) {
@@ -43,33 +52,38 @@ export function indexNames(tableName: string) {
 }
 
 /** The Opentrail event table for Postgres. */
-export function pgAuditTable(tableName = "audit_event", fields: Record<string, FieldDef> = {}) {
+export function pgAuditTable(
+  tableName = "audit_event",
+  fields: Record<string, FieldDef> = {},
+  columns: ColumnNames = {},
+) {
   const idx = indexNames(tableName);
+  const c = columnsFor(fields, columns);
   return pgTable(
     tableName,
     {
-      id: pgText("id").primaryKey(),
-      occurredAt: timestamp("occurred_at", { withTimezone: true, precision: 3, mode: "date" }).notNull(),
-      action: pgText("action").notNull(),
-      outcome: pgText("outcome").$type<Outcome>().notNull(),
-      actorType: pgText("actor_type").$type<ActorType>().notNull(),
-      actorId: pgText("actor_id").notNull(),
-      actorName: pgText("actor_name"),
-      onBehalfOf: pgText("on_behalf_of"),
-      targetType: pgText("target_type"),
-      targetId: pgText("target_id"),
-      targetName: pgText("target_name"),
-      organizationId: pgText("organization_id"),
-      traceId: pgText("trace_id"),
-      idempotencyKey: pgText("idempotency_key"),
-      changes: jsonb("changes").$type<JsonObject>(),
-      context: jsonb("context").$type<JsonObject>(),
-      metadata: jsonb("metadata").$type<JsonObject>(),
-      schemaVersion: pgInteger("schema_version").notNull().default(1),
-      ...(fieldColumns("pg", fields) as Record<never, never>),
+      id: pgText(c("id")).primaryKey(),
+      occurredAt: timestamp(c("occurredAt"), { withTimezone: true, precision: 3, mode: "date" }).notNull(),
+      action: pgText(c("action")).notNull(),
+      outcome: pgText(c("outcome")).$type<Outcome>().notNull(),
+      actorType: pgText(c("actorType")).$type<ActorType>().notNull(),
+      actorId: pgText(c("actorId")).notNull(),
+      actorName: pgText(c("actorName")),
+      onBehalfOf: pgText(c("onBehalfOf")),
+      targetType: pgText(c("targetType")),
+      targetId: pgText(c("targetId")),
+      targetName: pgText(c("targetName")),
+      organizationId: pgText(c("organizationId")),
+      traceId: pgText(c("traceId")),
+      idempotencyKey: pgText(c("idempotencyKey")),
+      changes: jsonb(c("changes")).$type<JsonObject>(),
+      context: jsonb(c("context")).$type<JsonObject>(),
+      metadata: jsonb(c("metadata")).$type<JsonObject>(),
+      schemaVersion: pgInteger(c("schemaVersion")).notNull().default(1),
+      ...(fieldColumns("pg", fields, c) as Record<never, never>),
     },
     (t) => [
-      ...fieldIndexes("pg", tableName, fields, t),
+      ...fieldIndexes("pg", tableName, fields, t, c),
       pgIndex(idx.organization).on(t.organizationId, t.occurredAt.desc()),
       pgIndex(idx.target).on(t.targetType, t.targetId, t.occurredAt.desc()),
       pgIndex(idx.actor).on(t.actorId, t.occurredAt.desc()),
@@ -81,33 +95,38 @@ export function pgAuditTable(tableName = "audit_event", fields: Record<string, F
 }
 
 /** The Opentrail event table for MySQL. Dates are stored in UTC with milliseconds. */
-export function mysqlAuditTable(tableName = "audit_event", fields: Record<string, FieldDef> = {}) {
+export function mysqlAuditTable(
+  tableName = "audit_event",
+  fields: Record<string, FieldDef> = {},
+  columns: ColumnNames = {},
+) {
   const idx = indexNames(tableName);
+  const c = columnsFor(fields, columns);
   return mysqlTable(
     tableName,
     {
-      id: mysqlKey("id", { length: 36 }).primaryKey(),
-      occurredAt: datetime("occurred_at", { mode: "date", fsp: 3 }).notNull(),
-      action: mysqlKey("action", { length: 255 }).notNull(),
-      outcome: mysqlKey("outcome", { length: 16 }).$type<Outcome>().notNull(),
-      actorType: mysqlKey("actor_type", { length: 16 }).$type<ActorType>().notNull(),
-      actorId: mysqlKey("actor_id", { length: 255 }).notNull(),
-      actorName: mysqlText("actor_name"),
-      onBehalfOf: mysqlKey("on_behalf_of", { length: 255 }),
-      targetType: mysqlKey("target_type", { length: 255 }),
-      targetId: mysqlKey("target_id", { length: 255 }),
-      targetName: mysqlText("target_name"),
-      organizationId: mysqlKey("organization_id", { length: 255 }),
-      traceId: mysqlKey("trace_id", { length: 255 }),
-      idempotencyKey: mysqlKey("idempotency_key", { length: 255 }),
-      changes: json("changes").$type<JsonObject>(),
-      context: json("context").$type<JsonObject>(),
-      metadata: json("metadata").$type<JsonObject>(),
-      schemaVersion: mysqlInt("schema_version").notNull().default(1),
-      ...(fieldColumns("mysql", fields) as Record<never, never>),
+      id: mysqlKey(c("id"), { length: 36 }).primaryKey(),
+      occurredAt: datetime(c("occurredAt"), { mode: "date", fsp: 3 }).notNull(),
+      action: mysqlKey(c("action"), { length: 255 }).notNull(),
+      outcome: mysqlKey(c("outcome"), { length: 16 }).$type<Outcome>().notNull(),
+      actorType: mysqlKey(c("actorType"), { length: 16 }).$type<ActorType>().notNull(),
+      actorId: mysqlKey(c("actorId"), { length: 255 }).notNull(),
+      actorName: mysqlText(c("actorName")),
+      onBehalfOf: mysqlKey(c("onBehalfOf"), { length: 255 }),
+      targetType: mysqlKey(c("targetType"), { length: 255 }),
+      targetId: mysqlKey(c("targetId"), { length: 255 }),
+      targetName: mysqlText(c("targetName")),
+      organizationId: mysqlKey(c("organizationId"), { length: 255 }),
+      traceId: mysqlKey(c("traceId"), { length: 255 }),
+      idempotencyKey: mysqlKey(c("idempotencyKey"), { length: 255 }),
+      changes: json(c("changes")).$type<JsonObject>(),
+      context: json(c("context")).$type<JsonObject>(),
+      metadata: json(c("metadata")).$type<JsonObject>(),
+      schemaVersion: mysqlInt(c("schemaVersion")).notNull().default(1),
+      ...(fieldColumns("mysql", fields, c) as Record<never, never>),
     },
     (t) => [
-      ...fieldIndexes("mysql", tableName, fields, t),
+      ...fieldIndexes("mysql", tableName, fields, t, c),
       mysqlIndex(idx.organization).on(t.organizationId, t.occurredAt),
       mysqlIndex(idx.target).on(t.targetType, t.targetId, t.occurredAt),
       mysqlIndex(idx.actor).on(t.actorId, t.occurredAt),
@@ -119,33 +138,38 @@ export function mysqlAuditTable(tableName = "audit_event", fields: Record<string
 }
 
 /** The Opentrail event table for SQLite (including Turso and Cloudflare D1). JSON is stored as text. */
-export function sqliteAuditTable(tableName = "audit_event", fields: Record<string, FieldDef> = {}) {
+export function sqliteAuditTable(
+  tableName = "audit_event",
+  fields: Record<string, FieldDef> = {},
+  columns: ColumnNames = {},
+) {
   const idx = indexNames(tableName);
+  const c = columnsFor(fields, columns);
   return sqliteTable(
     tableName,
     {
-      id: sqliteText("id").primaryKey(),
-      occurredAt: sqliteInteger("occurred_at", { mode: "timestamp_ms" }).notNull(),
-      action: sqliteText("action").notNull(),
-      outcome: sqliteText("outcome").$type<Outcome>().notNull(),
-      actorType: sqliteText("actor_type").$type<ActorType>().notNull(),
-      actorId: sqliteText("actor_id").notNull(),
-      actorName: sqliteText("actor_name"),
-      onBehalfOf: sqliteText("on_behalf_of"),
-      targetType: sqliteText("target_type"),
-      targetId: sqliteText("target_id"),
-      targetName: sqliteText("target_name"),
-      organizationId: sqliteText("organization_id"),
-      traceId: sqliteText("trace_id"),
-      idempotencyKey: sqliteText("idempotency_key"),
-      changes: sqliteText("changes", { mode: "json" }).$type<JsonObject>(),
-      context: sqliteText("context", { mode: "json" }).$type<JsonObject>(),
-      metadata: sqliteText("metadata", { mode: "json" }).$type<JsonObject>(),
-      schemaVersion: sqliteInteger("schema_version").notNull().default(1),
-      ...(fieldColumns("sqlite", fields) as Record<never, never>),
+      id: sqliteText(c("id")).primaryKey(),
+      occurredAt: sqliteInteger(c("occurredAt"), { mode: "timestamp_ms" }).notNull(),
+      action: sqliteText(c("action")).notNull(),
+      outcome: sqliteText(c("outcome")).$type<Outcome>().notNull(),
+      actorType: sqliteText(c("actorType")).$type<ActorType>().notNull(),
+      actorId: sqliteText(c("actorId")).notNull(),
+      actorName: sqliteText(c("actorName")),
+      onBehalfOf: sqliteText(c("onBehalfOf")),
+      targetType: sqliteText(c("targetType")),
+      targetId: sqliteText(c("targetId")),
+      targetName: sqliteText(c("targetName")),
+      organizationId: sqliteText(c("organizationId")),
+      traceId: sqliteText(c("traceId")),
+      idempotencyKey: sqliteText(c("idempotencyKey")),
+      changes: sqliteText(c("changes"), { mode: "json" }).$type<JsonObject>(),
+      context: sqliteText(c("context"), { mode: "json" }).$type<JsonObject>(),
+      metadata: sqliteText(c("metadata"), { mode: "json" }).$type<JsonObject>(),
+      schemaVersion: sqliteInteger(c("schemaVersion")).notNull().default(1),
+      ...(fieldColumns("sqlite", fields, c) as Record<never, never>),
     },
     (t) => [
-      ...fieldIndexes("sqlite", tableName, fields, t),
+      ...fieldIndexes("sqlite", tableName, fields, t, c),
       sqliteIndex(idx.organization).on(t.organizationId, t.occurredAt),
       sqliteIndex(idx.target).on(t.targetType, t.targetId, t.occurredAt),
       sqliteIndex(idx.actor).on(t.actorId, t.occurredAt),
@@ -165,13 +189,14 @@ export function auditTable(
   provider: DrizzleProvider,
   tableName = "audit_event",
   fields: Record<string, FieldDef> = {},
+  columns: ColumnNames = {},
 ) {
   switch (provider) {
     case "pg":
-      return pgAuditTable(tableName, fields);
+      return pgAuditTable(tableName, fields, columns);
     case "mysql":
-      return mysqlAuditTable(tableName, fields);
+      return mysqlAuditTable(tableName, fields, columns);
     case "sqlite":
-      return sqliteAuditTable(tableName, fields);
+      return sqliteAuditTable(tableName, fields, columns);
   }
 }

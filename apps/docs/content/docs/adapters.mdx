@@ -18,6 +18,38 @@ const audit = opentrail({ database: memoryAdapter(), actions });
 
 In a test, read what it stored from its `events`, oldest first. Each is a `MemoryRow`: the row as a database would hold it, so plugin columns sit at the top (`row.region`), not under `fields`. Use `audit.query()` or `audit.get()` to read events as your app sees them.
 
+## Table and column names
+
+Every table and column can have the name your app uses, as Better Auth's `modelName` and `fields`. `tableName` names a table, and `fields` renames its columns by field name. A field you don't rename keeps its snake_case name: `occurredAt` is `occurred_at`.
+
+```ts title="lib/audit.ts"
+export const audit = opentrail({
+  database: drizzleAdapter(db, {
+    tableName: "audit_events",
+    fields: { occurredAt: "created_at", actorId: "user_id" },
+  }),
+  delivery: { tableName: "audit_marks", fields: { sinkId: "sink" } },
+  checkpoints: { fields: { createdAt: "made_at" } },
+});
+```
+
+| Table              | Its name                       | Its columns                                 |
+| ------------------ | ------------------------------ | ------------------------------------------- |
+| Events             | The adapter's `tableName`      | The adapter's `fields`, plugin fields too   |
+| Delivery marks     | `delivery.tableName`           | `delivery.fields`                           |
+| Dead letters       | `delivery.deadLetterTableName` | `delivery.deadLetterFields`                 |
+| Checkpoints        | `checkpoints.tableName`        | `checkpoints.fields`                        |
+| Retention records  | `retention.tableName`          | `retention.fields`                          |
+| Legal holds        | `retention.holdTableName`      | `retention.holdFields`                      |
+| Personal data keys | `personalData.tableName`       | `personalData.fields`                       |
+| Rate limit counts  | `rateLimit.tableName`          | `rateLimit.fields`                          |
+
+A plugin names a column of its own with `columnName` on the field, as Better Auth's `fieldName`. See [Columns and tables](/docs/plugins#columns-and-tables). `fields` keys are typed, and `opentrail()` refuses at startup a rename of a field the table doesn't have, a column name that isn't letters, digits and underscores or is longer than 63 characters, and two fields on one column. Names are compared ignoring case, as MySQL and SQL Server do.
+
+`opentrail generate`, `migrate` and `guard` read the names from [your config](/docs/cli#your-config), so the tables and triggers they write match. A Drizzle schema you write yourself passes the event table's renames as the third argument: `pgAuditTable("audit_events", {}, { occurredAt: "created_at" })`, and the same for MySQL and SQLite. With Prisma, the model's `@map` lines name the columns, and `generate` writes them from `fields`.
+
+To rename a column in a table that already has data, rename it in a migration of your own, then set `fields`. `migrate` only adds what is missing, so it would add the new name next to the old one.
+
 ## Writing an adapter
 
 An adapter has three methods: `insert`, `query` and `get`. `insert` skips an event whose `idempotencyKey` is already stored, or repeated in the same batch, without an error, and a fourth method, `getByIdempotencyKeys(keys)`, returns the stored events for those keys so `log()` can hand back the first one. Leave it out and `log()` refuses events with a key. `createAdapter` handles table names, JSON and dates for databases without those types, and cursor paging, so most adapters are short.
@@ -36,7 +68,7 @@ runAdapterTests(() => myAdapter(db), { reset: () => db.exec("delete from audit_e
 
 ## Plugin columns, delivery and checkpoints
 
-Plugins can add columns to the event table and tables of their own. `createAdapter` passes them to `configure(schema)` once, and stores the plugin columns of each event next to the others. An index of a column with `index: true` is named `<table>_<column>_idx`. Opentrail's own adapters and generators pass each such name through `identifier(name)` from `opentrail`: a name of up to 63 characters stays as it is, and a longer one is cut to 54 characters with `_` and a hash of the whole name after it, so it fits Postgres and MySQL and two long names stay apart. Do the same for the indexes and triggers your adapter makes. For [sinks](/docs/delivery), an adapter also needs three more methods:
+Plugins can add columns to the event table and tables of their own. `createAdapter` passes them to `configure(schema)` once, and stores the plugin columns of each event next to the others. An index of a column with `index: true` is named `<table>_<column>_idx`. Opentrail's own adapters and generators pass each such name through `identifier(name)` from `opentrail`: a name of up to 63 characters stays as it is, and a longer one is cut to 54 characters with `_` and a hash of the whole name after it, so it fits Postgres and MySQL and two long names stay apart. Do the same for the indexes and triggers your adapter makes. An adapter that takes `fields` passes them to `createAdapter({ fields })` and reads the event table's columns with `eventColumns(schema.fields, fields)`, a map from field to column; a plugin table's column is `columnOf(field, def)`, which reads the field's `columnName`. For [sinks](/docs/delivery), an adapter also needs three more methods:
 
 | Method                     | What it does                                                   |
 | -------------------------- | -------------------------------------------------------------- |

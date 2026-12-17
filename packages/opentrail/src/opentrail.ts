@@ -66,7 +66,13 @@ import { requestContext, truncateIp } from "./request";
 import type { Holds, PruneOptions, PruneReport } from "./retention";
 import { isRetentionAction, type RetentionOptions, resolveRetentionOptions } from "./retention-config";
 import { checkEndpoints } from "./routes";
-import { checkFieldValues, DEFAULT_DEAD_LETTER_TABLE, DEFAULT_DELIVERY_TABLE, opentrailSchema } from "./schema";
+import {
+  checkFieldValues,
+  DEFAULT_DEAD_LETTER_TABLE,
+  DEFAULT_DELIVERY_TABLE,
+  eventColumns,
+  opentrailSchema,
+} from "./schema";
 import { MAX_SEARCH_LENGTH } from "./search";
 import { missingSecret, refuseReplacedSecrets, resolveSecret } from "./secret";
 import { fromStoredEvent, toStoredEvent } from "./stored";
@@ -649,6 +655,8 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     hasPlugin: (id) => plugins.some((p) => p.id === id),
   };
   const schema = opentrailSchema(options);
+  // The adapter's renamed columns against the plugins' fields: a typo fails here, not at the first write.
+  eventColumns(schema.fields, adapter.fields);
   adapter.configure?.(schema);
   checkRateLimitAdapter(options.rateLimit, adapter);
 

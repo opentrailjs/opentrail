@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type GenerateProvider, prismaMysqlKeyCollation } from "../../../src/prisma/generate.ts";
+import { RENAMED_FIELDS } from "./prepare-schema.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: the tests run the same code against three generated clients.
 type Any = any;
@@ -42,6 +43,18 @@ export const MODELS = [
 const PROOF_TABLES = ["proof_event", "proof_checkpoint"];
 /** The retention tests' tables, recreated the same way. */
 export const KEPT_TABLES = ["kept_event", "kept_checkpoint", "kept_retention", "kept_hold", "kept_subject_key"];
+/** The renamed-column tests' tables, recreated the same way. */
+export const RENAMED_TABLES = [
+  "pr_event",
+  "pr_delivery",
+  "pr_dead_letter",
+  "pr_checkpoint",
+  "pr_retention",
+  "pr_hold",
+  "pr_subject_key",
+  "pr_rate_limit",
+  "pr_note",
+];
 const TABLES = [
   "ledger_entries",
   "badges",
@@ -69,6 +82,7 @@ const TABLES = [
   "outbox_rate_limit",
   ...PROOF_TABLES,
   ...KEPT_TABLES,
+  ...RENAMED_TABLES,
 ];
 
 export interface TestDatabase {
@@ -201,8 +215,10 @@ function statements(provider: GenerateProvider): string[] {
   if (provider !== "mysql") return out;
   return out.flatMap((s) => {
     const table = /^CREATE TABLE `(\w+)`/.exec(s)?.[1];
-    if (!table || !s.includes("`idempotency_key`")) return [s];
-    return [s, prismaMysqlKeyCollation(table).replace(/;$/, "")];
+    // The renamed event table's key columns have their own names.
+    const fields = table === "pr_event" ? RENAMED_FIELDS : undefined;
+    if (!table || !(fields || s.includes("`idempotency_key`"))) return [s];
+    return [s, prismaMysqlKeyCollation(table, fields).replace(/;$/, "")];
   });
 }
 

@@ -6,7 +6,8 @@ import { pluginTable } from "../../src/drizzle/fields";
 import { generateDrizzleSchema } from "../../src/drizzle/generate";
 import { auditTable, type DrizzleProvider } from "../../src/drizzle/schema";
 import { definePlugin } from "../../src/plugin";
-import { opentrailSchema } from "../../src/schema";
+import { camelName, opentrailSchema } from "../../src/schema";
+import { RENAMED_EVENT_FIELDS, renamedOptions } from "../core/column-checks";
 
 /** Every field type, a required one and an index, plus a sink so the delivery table is added. */
 const schema = opentrailSchema({
@@ -83,6 +84,39 @@ describe("generateDrizzleSchema", () => {
           auditDelivery: pluginTable(provider, "audit_delivery", schema.tables.audit_delivery as never),
         }),
       );
+    });
+  }
+
+  for (const provider of ["pg", "mysql", "sqlite"] as const) {
+    it(`matches the adapter's ${provider} tables with every column renamed`, async () => {
+      mkdirSync(dir, { recursive: true });
+      const { options } = renamedOptions("gr");
+      const renamed = opentrailSchema(options);
+      const file = join(dir, `${provider}-renamed.ts`);
+      writeFileSync(
+        file,
+        generateDrizzleSchema({
+          provider,
+          tableName: "gr_event",
+          exportName: "grEvent",
+          schema: renamed,
+          fields: RENAMED_EVENT_FIELDS,
+        }),
+      );
+      const generated = await import(file);
+      const ours: Record<string, unknown> = {
+        grEvent: auditTable(provider, "gr_event", renamed.fields, RENAMED_EVENT_FIELDS),
+      };
+      for (const [table, def] of Object.entries(renamed.tables))
+        ours[camelName(table)] = pluginTable(provider, table, def);
+      expect(Object.keys(generated).sort()).toEqual(Object.keys(ours).sort());
+      expect(await snapshot(provider, generated)).toEqual(await snapshot(provider, ours));
+      // The names are the renamed ones, not just the same on both sides.
+      const columns = (await snapshot(provider, { grEvent: generated.grEvent })) as Record<
+        string,
+        { columns: Record<string, unknown> }
+      >;
+      expect(Object.keys(Object.values(columns)[0]?.columns ?? {})).toContain("e_occurred_at");
     });
   }
 

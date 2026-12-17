@@ -260,19 +260,22 @@ async function generate(values: Values, io: Io): Promise<number> {
   if (!provider) return 1;
   const tableName = eventTable(values, database?.tableName, io);
   if (!tableName) return 1;
+  // The adapter's renamed event columns, from its `fields`.
+  const fields = database?.fields ? { fields: database.fields } : {};
   let source: string;
   try {
     source =
       adapter === "kysely"
-        ? generateKyselySchema({ provider, tableName, schema })
+        ? generateKyselySchema({ provider, tableName, schema, ...fields })
         : adapter === "prisma"
           ? generatePrismaModel({
               provider: provider as "pg" | "mysql" | "sqlite",
               tableName,
               modelName: values.model ?? own?.schema?.model,
               schema,
+              ...fields,
             })
-          : generateDrizzleSchema({ provider: provider as "pg" | "mysql" | "sqlite", tableName, schema });
+          : generateDrizzleSchema({ provider: provider as "pg" | "mysql" | "sqlite", tableName, schema, ...fields });
   } catch (error) {
     io.err(errorText(error));
     return 1;
@@ -293,7 +296,7 @@ async function generate(values: Values, io: Io): Promise<number> {
     // Prisma can't set a collation, and MySQL's default one ignores case.
     io.out(
       "On MySQL, create the migration with `npx prisma migrate dev --create-only` and add this at the end of its migration.sql, " +
-        `so organization ids and idempotency keys compare with case:\n\n${prismaMysqlKeyCollation(tableName)}\n\n` +
+        `so organization ids and idempotency keys compare with case:\n\n${prismaMysqlKeyCollation(tableName, database?.fields)}\n\n` +
         "Then run `npx prisma migrate dev`.\n",
     );
   }
@@ -379,6 +382,7 @@ async function guard(values: Values, io: Io): Promise<number> {
       provider,
       tableName,
       schema: options ? opentrailSchema(options) : undefined,
+      ...(options?.database?.fields ? { fields: options.database.fields } : {}),
       checkpointTable: options?.checkpoints ? (options.checkpoints.tableName ?? DEFAULT_CHECKPOINT_TABLE) : undefined,
       retentionTable:
         options?.retention && options.checkpoints

@@ -9,7 +9,9 @@ import {
   type StoredEvent,
 } from "../../src/index";
 import { kyselyAdapter } from "../../src/kysely/index";
+import { opentrailSchema } from "../../src/schema";
 import type { AuditEvent } from "../../src/types";
+import { RENAMED_CHECKS, RENAMED_EVENT_FIELDS, renamedOptions, renamedTables } from "../core/column-checks";
 import { checkDeadLetters, skippingSink } from "../core/dead-letter-checks";
 import { checkJsonNull, checkJsonValues, notesPlugin } from "../core/json-checks";
 import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
@@ -116,6 +118,71 @@ for (const target of kyselyDatabases) {
   };
   const q = (name: string) =>
     target.provider === "mysql" ? `\`${name}\`` : target.provider === "mssql" ? `[${name}]` : `"${name}"`;
+
+  describe(`renamed columns with Kysely on ${target.name}`, () => {
+    // SQL Server's guard adds a table with a foreign key to each guarded one: those go first.
+    const krTables = [
+      ...["event", "checkpoint", "retention"].map((t) => `kr_${t}_no_truncate`),
+      ...renamedTables("kr"),
+    ];
+    for (const [name, check] of Object.entries(RENAMED_CHECKS)) {
+      it(name, async () => {
+        const { db, drop } = await connect();
+        await drop(krTables);
+        const { options, sink } = renamedOptions("kr");
+        const audit = opentrail({
+          ...options,
+          database: kyselyAdapter(db, { tableName: "kr_event", fields: RENAMED_EVENT_FIELDS }),
+        });
+        await (await audit.options.database.schema?.migrate?.())?.run();
+        const columns = async (table: string) =>
+          ((await db.introspection.getTables()) as { name: string; columns: { name: string }[] }[])
+            .find((t) => t.name === table)
+            ?.columns.map((c) => c.name) ?? [];
+        await check({ audit, sink, prefix: "kr", columns });
+      });
+    }
+
+    it("guards the renamed tables, and lets prune remove old events", async () => {
+      const { db, drop } = await connect();
+      await drop(krTables);
+      const { options } = renamedOptions("kr");
+      const audit = opentrail({
+        ...options,
+        database: kyselyAdapter(db, { tableName: "kr_event", fields: RENAMED_EVENT_FIELDS }),
+      });
+      await (await audit.options.database.schema?.migrate?.())?.run();
+      await audit.options.database.insert(oldEvents(3, 400, { fields: { region: "eu-west" } }));
+      await runGuard(
+        appendOnlyGuard({
+          provider: target.provider,
+          tableName: "kr_event",
+          schema: opentrailSchema(options),
+          fields: RENAMED_EVENT_FIELDS,
+          checkpointTable: "kr_checkpoint",
+          retentionTable: "kr_retention",
+          keep: "365d",
+        }),
+      );
+      const first = await audit.log({ action: "invoice.paid", idempotencyKey: "pay-1" });
+      expect((await audit.log({ action: "invoice.paid", idempotencyKey: "pay-1" }))?.id).toBe(first?.id);
+      await sleep(5);
+      await audit.checkpoint();
+      await audit.deliver();
+      await expect(db.updateTable("kr_event").set({ e_action: "invoice.deleted" }).execute()).rejects.toThrow(
+        /append-only/,
+      );
+      await expect(
+        db
+          .deleteFrom("kr_event")
+          .where("e_id", "=", first?.id as string)
+          .execute(),
+      ).rejects.toThrow(/append-only/);
+      await expect(db.deleteFrom("kr_checkpoint").execute()).rejects.toThrow(/append-only/);
+      expect(await audit.prune()).toMatchObject({ ok: true, removed: 3 });
+      expect(await audit.verify()).toMatchObject({ ok: true, removed: 3 });
+    });
+  });
 
   describe(`plugin tables with Kysely on ${target.name}`, () => {
     it("stores every kind of plugin column and reads it back", async () => {

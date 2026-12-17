@@ -33,6 +33,7 @@ Personal data adds an `audit_subject_key` table. Create it with the CLI, then ru
 | --------------------- | -------------------- | --------------------------------------------------------------------------------------------- |
 | `subjects`            | users only           | `(event) => ({ actor, target })`: whose details each part of an event holds                   |
 | `tableName`           | `"audit_subject_key"` | The key table                                                                                 |
+| `fields`              |                       | Renamed columns of the key table, such as `{ key: "wrapped_key" }`. See [Table and column names](/docs/adapters#table-and-column-names) |
 | `cacheTtl`            | `"60s"`              | How long a process keeps a key in memory. `0` turns the cache off                             |
 | `encryptCopies`       | `false`              | Send events to sinks and the S3 archive still encrypted, instead of readable                  |
 

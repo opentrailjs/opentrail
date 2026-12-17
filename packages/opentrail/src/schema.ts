@@ -1,9 +1,16 @@
-import { checkpointTable, DEFAULT_CHECKPOINT_TABLE } from "./checkpoint-config";
+import { type CheckpointField, checkpointTable, DEFAULT_CHECKPOINT_TABLE } from "./checkpoint-config";
 import { OpentrailError } from "./errors";
-import { TABLE_NAME_PATTERN } from "./identifier";
-import { DEFAULT_KEY_TABLE, subjectKeyTable } from "./personal-data-config";
+import { MAX_IDENTIFIER, TABLE_NAME_PATTERN } from "./identifier";
+import { DEFAULT_KEY_TABLE, type SubjectKeyField, subjectKeyTable } from "./personal-data-config";
 import type { OpentrailPlugin } from "./plugin";
-import { DEFAULT_HOLD_TABLE, DEFAULT_RETENTION_TABLE, holdTable, retentionTable } from "./retention-config";
+import {
+  DEFAULT_HOLD_TABLE,
+  DEFAULT_RETENTION_TABLE,
+  type HoldField,
+  holdTable,
+  type RetentionField,
+  retentionTable,
+} from "./retention-config";
 import type { FieldDef, FieldValue, OpentrailSchema, TableDef } from "./types";
 
 /** The delivery mark table's name when `delivery.tableName` isn't set. */
@@ -41,23 +48,131 @@ export function columnName(field: string): string {
   return field.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
 }
 
+/** The event table's own columns, by field name, in the order adapters create them. */
+export const EVENT_COLUMN_FIELDS = [
+  "id",
+  "occurredAt",
+  "action",
+  "outcome",
+  "actorType",
+  "actorId",
+  "actorName",
+  "onBehalfOf",
+  "targetType",
+  "targetId",
+  "targetName",
+  "organizationId",
+  "traceId",
+  "idempotencyKey",
+  "changes",
+  "context",
+  "metadata",
+  "schemaVersion",
+] as const;
+
+/** A field of the event table's own. */
+export type EventColumnField = (typeof EVENT_COLUMN_FIELDS)[number];
+
+/** Renamed columns by field name, as Better Auth's `fields`: `{ occurredAt: "created_at" }`. */
+export type ColumnNames<F extends string = string> = { readonly [K in F]?: string };
+
+/** A field's column: its `columnName`, else its name in snake_case. */
+export function columnOf(name: string, def?: Pick<FieldDef, "columnName">): string {
+  return def?.columnName ?? columnName(name);
+}
+
+function checkColumnName(owner: string, field: string, column: unknown): void {
+  if (typeof column !== "string" || !TABLE_NAME_PATTERN.test(column)) {
+    throw new OpentrailError(
+      "CONFIG",
+      `${owner}: field "${field}" has an invalid column name "${String(column)}". Use letters, digits and underscores, not starting with a digit.`,
+    );
+  }
+  if (column.length > MAX_IDENTIFIER) {
+    throw new OpentrailError(
+      "CONFIG",
+      `${owner}: field "${field}" has a column name of ${column.length} characters. Use at most ${MAX_IDENTIFIER}, as Postgres keeps.`,
+    );
+  }
+}
+
+/** Checks renames: each names a field the table has, and a valid column. */
+function checkRenames(owner: string, renames: ColumnNames, has: (field: string) => boolean, table: string): void {
+  for (const [field, column] of Object.entries(renames)) {
+    if (!has(field)) throw new OpentrailError("CONFIG", `${owner}: "${field}" is not a field of ${table}.`);
+    checkColumnName(owner, field, column);
+  }
+}
+
+/** Field -> column, refusing two fields on one column. MySQL and SQL Server compare column names ignoring case. */
+function columnMap(owner: string, columns: [string, string][]): Map<string, string> {
+  const map = new Map<string, string>();
+  const taken = new Map<string, string>();
+  for (const [field, column] of columns) {
+    const other = taken.get(column.toLowerCase());
+    if (other !== undefined) {
+      throw new OpentrailError("CONFIG", `${owner}: "${other}" and "${field}" both use the column "${column}".`);
+    }
+    taken.set(column.toLowerCase(), field);
+    map.set(field, column);
+  }
+  return map;
+}
+
+const own = (renames: ColumnNames, field: string) =>
+  Object.hasOwn(renames, field) ? (renames as Record<string, string>)[field] : undefined;
+
+/**
+ * The event table's column for each field, its own and the plugins', after
+ * the adapter's `fields`. A plugin field's `columnName` comes next, then the
+ * snake_case name. Refuses a rename of a field the table doesn't have, a
+ * column name that isn't valid, and two fields on one column.
+ */
+export function eventColumns(
+  pluginFields: Readonly<Record<string, FieldDef>> = {},
+  renames: ColumnNames = {},
+): Map<string, string> {
+  checkRenames(
+    "The adapter's fields",
+    renames,
+    (field) => (EVENT_COLUMN_FIELDS as readonly string[]).includes(field) || Object.hasOwn(pluginFields, field),
+    "the event table",
+  );
+  return columnMap("The event table", [
+    ...EVENT_COLUMN_FIELDS.map((field): [string, string] => [field, own(renames, field) ?? columnName(field)]),
+    ...Object.entries(pluginFields).map(([field, def]): [string, string] => [
+      field,
+      own(renames, field) ?? columnOf(field, def),
+    ]),
+  ]);
+}
+
+/** The table with its `fields` renames as each field's `columnName`. */
+function renamed(owner: string, def: TableDef, renames: ColumnNames | undefined): TableDef {
+  if (!renames || !def?.fields) return def;
+  checkRenames(owner, renames, (field) => Object.hasOwn(def.fields, field), "the table");
+  return {
+    ...def,
+    fields: Object.fromEntries(
+      Object.entries(def.fields).map(([field, fd]) => {
+        const column = own(renames, field);
+        return [field, column === undefined ? fd : { ...fd, columnName: column }];
+      }),
+    ),
+  };
+}
+
 /** `audit_delivery` -> `auditDelivery`, the variable name for a table. */
 export function camelName(table: string): string {
   const name = table.replace(/_+([A-Za-z0-9])/g, (_, c: string) => c.toUpperCase()).replace(/_/g, "");
   return name.charAt(0).toLowerCase() + name.slice(1);
 }
 
-/**
- * The delivery mark table: one row per sink, holding how far it has sent.
- * `recent` keeps the ids sent within the re-read window, so an event that
- * commits a little late is still sent, once. `failedBatch` keeps the ids of a
- * batch that failed, so it is sent again just as it was.
- */
 /** The table the rate limit keeps its counts in, with `rateLimit: { storage: "database" }`. */
 export const DEFAULT_RATE_LIMIT_TABLE = "audit_rate_limit";
 
 /** One count of the rate limit: a client's requests to one route in the current window. */
-export function rateLimitTable(): TableDef {
+export function rateLimitTable() {
   return {
     primaryKey: "key",
     fields: {
@@ -70,10 +185,16 @@ export function rateLimitTable(): TableDef {
       /** New on every write, so two servers counting at once don't lose a request. */
       token: { type: "string" },
     },
-  };
+  } satisfies TableDef;
 }
 
-export function deliveryTable(): TableDef {
+/**
+ * The delivery mark table: one row per sink, holding how far it has sent.
+ * `recent` keeps the ids sent within the re-read window, so an event that
+ * commits a little late is still sent, once. `failedBatch` keeps the ids of a
+ * batch that failed, so it is sent again just as it was.
+ */
+export function deliveryTable() {
   return {
     primaryKey: "sinkId",
     fields: {
@@ -93,7 +214,7 @@ export function deliveryTable(): TableDef {
       /** Until when that process has the sink. Empty when no process has it. */
       leaseUntil: { type: "date" },
     },
-  };
+  } satisfies TableDef;
 }
 
 /**
@@ -101,7 +222,7 @@ export function deliveryTable(): TableDef {
  * its receiver refused it for good, with `onRejected: "skip"`. It holds the
  * event id, not the event, so erasing a person's data reaches it too.
  */
-export function deadLetterTable(): TableDef {
+export function deadLetterTable() {
   return {
     primaryKey: "id",
     fields: {
@@ -115,8 +236,15 @@ export function deadLetterTable(): TableDef {
       /** When `redeliver()` last sent the event. */
       resentAt: { type: "date" },
     },
-  };
+  } satisfies TableDef;
 }
+
+/** The delivery mark table's fields, for `delivery.fields`. */
+export type DeliveryField = keyof ReturnType<typeof deliveryTable>["fields"];
+/** The dead letter table's fields, for `delivery.deadLetterFields`. */
+export type DeadLetterField = keyof ReturnType<typeof deadLetterTable>["fields"];
+/** The rate limit table's fields, for `rateLimit.fields`. */
+export type RateLimitField = keyof ReturnType<typeof rateLimitTable>["fields"];
 
 function checkField(owner: string, name: string, def: FieldDef): void {
   if (!FIELD_NAME_PATTERN.test(name)) {
@@ -128,20 +256,36 @@ function checkField(owner: string, name: string, def: FieldDef): void {
   if (!def || !FIELD_TYPES.includes(def.type)) {
     throw new OpentrailError("CONFIG", `${owner}: field "${name}" needs a type: ${FIELD_TYPES.join(", ")}.`);
   }
+  if (def.columnName !== undefined) checkColumnName(owner, name, def.columnName);
 }
 
 export interface SchemaOptions {
   plugins?: readonly OpentrailPlugin[];
   /** The delivery mark table, and the dead letter table when a sink has `onRejected: "skip"`. */
-  delivery?: { tableName?: string; deadLetterTableName?: string };
+  delivery?: {
+    tableName?: string;
+    fields?: ColumnNames<DeliveryField>;
+    deadLetterTableName?: string;
+    deadLetterFields?: ColumnNames<DeadLetterField>;
+  };
   /** Adds the checkpoint table. */
-  checkpoints?: { tableName?: string };
+  checkpoints?: { tableName?: string; fields?: ColumnNames<CheckpointField> };
   /** Adds the legal hold table, and with checkpoints on, the retention record table. */
-  retention?: { tableName?: string; holdTableName?: string };
+  retention?: {
+    tableName?: string;
+    fields?: ColumnNames<RetentionField>;
+    holdTableName?: string;
+    holdFields?: ColumnNames<HoldField>;
+  };
   /** Adds the table of personal data keys. */
-  personalData?: { tableName?: string };
+  personalData?: { tableName?: string; fields?: ColumnNames<SubjectKeyField> };
   /** Adds the rate limit's table with `storage: "database"`, unless `customStorage` is set. */
-  rateLimit?: { storage?: "memory" | "database"; tableName?: string; customStorage?: unknown };
+  rateLimit?: {
+    storage?: "memory" | "database";
+    tableName?: string;
+    fields?: ColumnNames<RateLimitField>;
+    customStorage?: unknown;
+  };
 }
 
 /**
@@ -157,7 +301,7 @@ export function opentrailSchema(options: SchemaOptions): OpentrailSchema {
   const fields: Record<string, FieldDef> = {};
   const tables: Record<string, TableDef> = {};
   const owners = new Map<string, string>();
-  const addTable = (owner: string, name: string, def: TableDef) => {
+  const addTable = (owner: string, name: string, given: TableDef, renames?: ColumnNames) => {
     if (!TABLE_NAME_PATTERN.test(name)) {
       throw new OpentrailError(
         "CONFIG",
@@ -166,10 +310,16 @@ export function opentrailSchema(options: SchemaOptions): OpentrailSchema {
     }
     const other = owners.get(name);
     if (other) throw new OpentrailError("CONFIG", `${owner} and ${other} both add a table named "${name}".`);
-    if (!def?.fields || !Object.hasOwn(def.fields, def.primaryKey)) {
+    if (!given?.fields || !Object.hasOwn(given.fields, given.primaryKey)) {
       throw new OpentrailError("CONFIG", `${owner}: table "${name}" needs a primaryKey that is one of its fields.`);
     }
-    for (const [field, fd] of Object.entries(def.fields)) checkField(`${owner}, table "${name}"`, field, fd);
+    const where = `${owner}, table "${name}"`;
+    const def = renamed(where, given, renames);
+    for (const [field, fd] of Object.entries(def.fields)) checkField(where, field, fd);
+    columnMap(
+      where,
+      Object.entries(def.fields).map(([field, fd]): [string, string] => [field, columnOf(field, fd)]),
+    );
     owners.set(name, owner);
     tables[name] = def;
   };
@@ -206,24 +356,29 @@ export function opentrailSchema(options: SchemaOptions): OpentrailSchema {
       if (p.sink.onRejected === "skip") skipping++;
     }
   }
-  if (sinks > 0) addTable("Delivery", options.delivery?.tableName ?? DEFAULT_DELIVERY_TABLE, deliveryTable());
+  const { delivery, checkpoints, retention, personalData, rateLimit } = options;
+  if (sinks > 0) {
+    addTable("Delivery", delivery?.tableName ?? DEFAULT_DELIVERY_TABLE, deliveryTable(), delivery?.fields);
+  }
   if (skipping > 0) {
-    addTable("Delivery", options.delivery?.deadLetterTableName ?? DEFAULT_DEAD_LETTER_TABLE, deadLetterTable());
+    const name = delivery?.deadLetterTableName ?? DEFAULT_DEAD_LETTER_TABLE;
+    addTable("Delivery", name, deadLetterTable(), delivery?.deadLetterFields);
   }
-  if (options.checkpoints) {
-    addTable("Checkpoints", options.checkpoints.tableName ?? DEFAULT_CHECKPOINT_TABLE, checkpointTable());
+  if (checkpoints) {
+    const name = checkpoints.tableName ?? DEFAULT_CHECKPOINT_TABLE;
+    addTable("Checkpoints", name, checkpointTable(), checkpoints.fields);
   }
-  if (options.retention) {
-    addTable("Retention", options.retention.holdTableName ?? DEFAULT_HOLD_TABLE, holdTable());
-    if (options.checkpoints) {
-      addTable("Retention", options.retention.tableName ?? DEFAULT_RETENTION_TABLE, retentionTable());
+  if (retention) {
+    addTable("Retention", retention.holdTableName ?? DEFAULT_HOLD_TABLE, holdTable(), retention.holdFields);
+    if (checkpoints) {
+      addTable("Retention", retention.tableName ?? DEFAULT_RETENTION_TABLE, retentionTable(), retention.fields);
     }
   }
-  if (options.personalData) {
-    addTable("Personal data", options.personalData.tableName ?? DEFAULT_KEY_TABLE, subjectKeyTable());
+  if (personalData) {
+    addTable("Personal data", personalData.tableName ?? DEFAULT_KEY_TABLE, subjectKeyTable(), personalData.fields);
   }
-  if (options.rateLimit?.storage === "database" && !options.rateLimit.customStorage) {
-    addTable("Rate limit", options.rateLimit.tableName ?? DEFAULT_RATE_LIMIT_TABLE, rateLimitTable());
+  if (rateLimit?.storage === "database" && !rateLimit.customStorage) {
+    addTable("Rate limit", rateLimit.tableName ?? DEFAULT_RATE_LIMIT_TABLE, rateLimitTable(), rateLimit.fields);
   }
   return { fields, tables };
 }

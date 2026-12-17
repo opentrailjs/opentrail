@@ -4,9 +4,11 @@
  * encrypts, decrypts and erases is in personal-data.ts and loads the first
  * time an event needs it.
  */
+
 import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
 import type { Duration } from "./plugin";
+import type { ColumnNames } from "./schema";
 import { missingSecret } from "./secret";
 import type { AuditEvent, TableDef } from "./types";
 
@@ -45,6 +47,8 @@ export interface PersonalDataOptions {
   subjects?: (event: AuditEvent) => EventSubjects;
   /** The table that holds one encrypted key per person. Default `audit_subject_key`. */
   tableName?: string;
+  /** Renamed columns of that table, by field name. */
+  fields?: ColumnNames<SubjectKeyField>;
   /**
    * How long a key stays in memory after it is read. Another process that
    * erases the person is seen after this long at most. Default `"60s"`; `0` turns it off.
@@ -60,7 +64,7 @@ export interface PersonalDataOptions {
 }
 
 /** One row per person: their data key, encrypted with the secret, until they are erased. */
-export function subjectKeyTable(): TableDef {
+export function subjectKeyTable() {
   return {
     primaryKey: "id",
     fields: {
@@ -71,8 +75,11 @@ export function subjectKeyTable(): TableDef {
       createdAt: { type: "date", required: true },
       erasedAt: { type: "date" },
     },
-  };
+  } satisfies TableDef;
 }
+
+/** The personal data key table's fields, for `personalData.fields`. */
+export type SubjectKeyField = keyof ReturnType<typeof subjectKeyTable>["fields"];
 
 /** The default `subjects`: users are people; systems, API keys and agents aren't. */
 export function defaultSubjects(event: AuditEvent): EventSubjects {

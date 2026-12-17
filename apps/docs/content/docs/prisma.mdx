@@ -42,7 +42,7 @@ import { prismaAdapter } from "opentrail/prisma";
 export const audit = opentrail({ database: prismaAdapter(prisma), actions });
 ```
 
-`prismaAdapter(prisma, { tableName: "team_audit" })` or `{ model: "TeamAudit" }` uses another model.
+`prismaAdapter(prisma, { tableName: "team_audit" })` or `{ model: "TeamAudit" }` uses another model. `fields` renames its columns: `opentrail generate` writes each as an `@map`, and the model's `@map` lines are what Prisma reads at runtime. See [Table and column names](/docs/adapters#table-and-column-names).
 
 The database is read from the Prisma client. If Opentrail can't tell, it says so at startup: pass `provider: "pg"` (or `"mysql"`, `"sqlite"`). `maxParameters` sets the most values one statement may bind, so large writes are split under it; the default fits each database.
 

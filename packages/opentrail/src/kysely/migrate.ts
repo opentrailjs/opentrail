@@ -1,3 +1,4 @@
+import type { ColumnNames } from "../schema";
 import type { OpentrailSchema } from "../types";
 import { type KyselyProvider, kyselySchemaPlan } from "./sql";
 
@@ -67,13 +68,20 @@ async function existingIndexes(
  */
 export async function migrationPlan(
   db: AnyKysely,
-  options: { provider: KyselyProvider; tableName: string; schema: OpentrailSchema; sql: AnyKysely },
+  options: {
+    provider: KyselyProvider;
+    tableName: string;
+    schema: OpentrailSchema;
+    sql: AnyKysely;
+    fields?: ColumnNames | undefined;
+  },
 ): Promise<MigrationPlan> {
   const existing = await existingTables(db);
   const { statements, notes } = kyselySchemaPlan({
     provider: options.provider,
     tableName: options.tableName,
     schema: options.schema,
+    ...(options.fields ? { fields: options.fields } : {}),
     existing,
     existingIndexes: await existingIndexes(db, options.provider, options.sql),
   });

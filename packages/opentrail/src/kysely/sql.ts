@@ -10,7 +10,14 @@
 
 import { OpentrailError } from "../errors";
 import { identifier, TABLE_NAME_PATTERN } from "../identifier";
-import { camelName, columnName } from "../schema";
+import {
+  type ColumnNames,
+  camelName,
+  columnOf,
+  EVENT_COLUMN_FIELDS,
+  type EventColumnField,
+  eventColumns,
+} from "../schema";
 import type { FieldDef, OpentrailSchema, TableDef } from "../types";
 
 /** The databases the Kysely adapter supports. */
@@ -100,35 +107,32 @@ interface Column {
   default?: string;
 }
 
-/** The event table's own columns, in order. */
-const EVENT_COLUMNS: Column[] = [
-  { name: "id", kind: "id", primaryKey: true },
-  { name: "occurred_at", kind: "date", notNull: true },
-  { name: "action", kind: "key", notNull: true },
-  { name: "outcome", kind: "short", notNull: true },
-  { name: "actor_type", kind: "short", notNull: true },
-  { name: "actor_id", kind: "key", notNull: true },
-  { name: "actor_name", kind: "text" },
-  { name: "on_behalf_of", kind: "key" },
-  { name: "target_type", kind: "key" },
-  { name: "target_id", kind: "key" },
-  { name: "target_name", kind: "text" },
-  { name: "organization_id", kind: "key" },
-  { name: "trace_id", kind: "key" },
-  { name: "idempotency_key", kind: "key" },
-  { name: "changes", kind: "json" },
-  { name: "context", kind: "json" },
-  { name: "metadata", kind: "json" },
-  { name: "schema_version", kind: "int", notNull: true, default: "1" },
-];
-
-/** Event table column names, by field name, for the adapter. */
-export const EVENT_COLUMN_NAMES = EVENT_COLUMNS.map((c) => c.name);
+/** The event table's own columns, by field, in order. */
+const EVENT_COLUMNS: Record<EventColumnField, Omit<Column, "name">> = {
+  id: { kind: "id", primaryKey: true },
+  occurredAt: { kind: "date", notNull: true },
+  action: { kind: "key", notNull: true },
+  outcome: { kind: "short", notNull: true },
+  actorType: { kind: "short", notNull: true },
+  actorId: { kind: "key", notNull: true },
+  actorName: { kind: "text" },
+  onBehalfOf: { kind: "key" },
+  targetType: { kind: "key" },
+  targetId: { kind: "key" },
+  targetName: { kind: "text" },
+  organizationId: { kind: "key" },
+  traceId: { kind: "key" },
+  idempotencyKey: { kind: "key" },
+  changes: { kind: "json" },
+  context: { kind: "json" },
+  metadata: { kind: "json" },
+  schemaVersion: { kind: "int", notNull: true, default: "1" },
+};
 
 /** A plugin field as a column. Indexed and key strings get a short type, so every database can index them. */
-function fieldColumn(name: string, def: FieldDef, primaryKey = false): Column {
+function fieldColumn(name: string, def: FieldDef, primaryKey = false, column = columnOf(name, def)): Column {
   const kind: Kind = def.type === "string" && (primaryKey || def.index) ? "key" : def.type;
-  return { name: columnName(name), kind, notNull: primaryKey || def.required, primaryKey };
+  return { name: column, kind, notNull: primaryKey || def.required, primaryKey };
 }
 
 function columnSql(provider: KyselyProvider, c: Column, forAdd = false): string {
@@ -145,23 +149,34 @@ interface Index {
   unique?: boolean;
 }
 
-function eventIndexes(table: string, fields: Record<string, FieldDef>): Index[] {
-  const at = { name: "occurred_at", desc: true };
+function eventIndexes(table: string, fields: Record<string, FieldDef>, col: (field: string) => string): Index[] {
+  const at = { name: col("occurredAt"), desc: true };
   return [
-    { name: identifier(`${table}_organization_idx`), columns: [{ name: "organization_id" }, at] },
-    { name: identifier(`${table}_target_idx`), columns: [{ name: "target_type" }, { name: "target_id" }, at] },
-    { name: identifier(`${table}_actor_idx`), columns: [{ name: "actor_id" }, at] },
-    { name: identifier(`${table}_action_idx`), columns: [{ name: "action" }, at] },
-    { name: identifier(`${table}_trace_idx`), columns: [{ name: "trace_id" }, at] },
-    { name: identifier(`${table}_idempotency_key_idx`), columns: [{ name: "idempotency_key" }], unique: true },
-    ...fieldIndexes(table, fields),
+    { name: identifier(`${table}_organization_idx`), columns: [{ name: col("organizationId") }, at] },
+    {
+      name: identifier(`${table}_target_idx`),
+      columns: [{ name: col("targetType") }, { name: col("targetId") }, at],
+    },
+    { name: identifier(`${table}_actor_idx`), columns: [{ name: col("actorId") }, at] },
+    { name: identifier(`${table}_action_idx`), columns: [{ name: col("action") }, at] },
+    { name: identifier(`${table}_trace_idx`), columns: [{ name: col("traceId") }, at] },
+    {
+      name: identifier(`${table}_idempotency_key_idx`),
+      columns: [{ name: col("idempotencyKey") }],
+      unique: true,
+    },
+    ...fieldIndexes(table, fields, col),
   ];
 }
 
-function fieldIndexes(table: string, fields: Record<string, FieldDef>): Index[] {
+function fieldIndexes(
+  table: string,
+  fields: Record<string, FieldDef>,
+  col: (field: string) => string = (name) => columnOf(name, fields[name]),
+): Index[] {
   return Object.entries(fields)
     .filter(([, def]) => def.index)
-    .map(([name]) => ({ name: identifier(`${table}_${columnName(name)}_idx`), columns: [{ name: columnName(name) }] }));
+    .map(([name]) => ({ name: identifier(`${table}_${col(name)}_idx`), columns: [{ name: col(name) }] }));
 }
 
 function indexSql(provider: KyselyProvider, table: string, index: Index): string {
@@ -190,6 +205,8 @@ export interface KyselySchemaOptions {
   tableName?: string;
   /** Plugin columns and tables, from `opentrailSchema(options)`. */
   schema?: Partial<OpentrailSchema>;
+  /** Renamed columns of the event table, the adapter's `fields`. */
+  fields?: ColumnNames;
   /**
    * Tables already in the database, with their column names. A table in it is
    * only given its missing columns; one not in it is created.
@@ -217,13 +234,18 @@ interface TablePlan {
   indexes: Index[];
 }
 
-function tablePlans(tableName: string, schema: Partial<OpentrailSchema>): TablePlan[] {
+function tablePlans(tableName: string, schema: Partial<OpentrailSchema>, renames: ColumnNames = {}): TablePlan[] {
   const fields = schema.fields ?? {};
+  const columns = eventColumns(fields, renames);
+  const col = (field: string) => columns.get(field) as string;
   const plans: TablePlan[] = [
     {
       name: tableName,
-      columns: [...EVENT_COLUMNS, ...Object.entries(fields).map(([n, d]) => fieldColumn(n, d))],
-      indexes: eventIndexes(tableName, fields),
+      columns: [
+        ...EVENT_COLUMN_FIELDS.map((field) => ({ name: col(field), ...EVENT_COLUMNS[field] })),
+        ...Object.entries(fields).map(([n, d]) => fieldColumn(n, d, false, col(n))),
+      ],
+      indexes: eventIndexes(tableName, fields, col),
     },
   ];
   for (const [name, def] of Object.entries(schema.tables ?? {}) as [string, TableDef][]) {
@@ -257,7 +279,7 @@ export function kyselySchemaPlan(options: KyselySchemaOptions): KyselySchemaPlan
   }
   const statements: string[] = [];
   const notes: string[] = [];
-  for (const plan of tablePlans(tableName, options.schema ?? {})) {
+  for (const plan of tablePlans(tableName, options.schema ?? {}, options.fields)) {
     const have = findTable(options.existing, plan.name);
     if (!have) {
       statements.push(createTableSql(provider, plan.name, plan.columns));

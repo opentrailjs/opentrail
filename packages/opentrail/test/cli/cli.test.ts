@@ -226,6 +226,52 @@ describe("opentrail guard", () => {
     expect(mssql.stdout.join("")).toContain("sqlcmd");
   });
 
+  it("writes the generated schemas and the guard with the config's renamed columns", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    // An adapter with renamed event columns, and a checkpoint table with a renamed id.
+    const config = (adapter: string, provider = "pg") => `export const audit = { log() {}, options: {
+  database: { id: "${adapter}", tableName: "audit_events", fields: { occurredAt: "created_at", id: "event_id", region: "area" }, schema: { provider: "${provider}", generate() {} } },
+  plugins: [{ id: "r", schema: { region: { type: "string", index: true } } }],
+  secret: "x",
+  checkpoints: { tableName: "proof", fields: { id: "proof_id" } },
+  retention: { keep: "365d" },
+} };\n`;
+    writeFileSync(join(cwd, "audit.mjs"), config("drizzle"));
+    writeFileSync(join(cwd, "prisma.mjs"), config("prisma"));
+    writeFileSync(join(cwd, "kysely.mjs"), config("kysely"));
+    for (const provider of ["sqlite", "mysql", "mssql"])
+      writeFileSync(join(cwd, `${provider}.mjs`), config("kysely", provider));
+    const drizzle = io(cwd);
+    expect(await run(["generate", "--config", "audit.mjs", "-o", "-"], drizzle)).toBe(0);
+    const source = drizzle.stdout.join("");
+    expect(source).toContain('occurredAt: timestamp("created_at"');
+    expect(source).toContain('region: text("area")');
+    expect(source).toContain('index("audit_events_area_idx")');
+    expect(source).toContain('id: text("proof_id").primaryKey()');
+    const prisma = io(cwd);
+    expect(await run(["generate", "--config", "prisma.mjs", "-o", "-"], prisma)).toBe(0);
+    expect(prisma.stdout.join("")).toMatch(/occurredAt +DateTime +@map\("created_at"\)/);
+    const kysely = io(cwd);
+    expect(await run(["generate", "--config", "kysely.mjs", "-o", "-"], kysely)).toBe(0);
+    expect(kysely.stdout.join("")).toContain('"created_at" timestamp(3) with time zone NOT NULL');
+
+    const pg = io(cwd);
+    expect(await run(["guard", "--provider", "pg", "--config", "audit.mjs", "-o", "-"], pg)).toBe(0);
+    expect(pg.stdout.join("")).toContain(`OLD."created_at" < clock_timestamp()`);
+    const sqlite = io(cwd);
+    expect(await run(["guard", "--config", "sqlite.mjs", "-o", "-"], sqlite)).toBe(0);
+    expect(sqlite.stdout.join("")).toContain(`WHEN NOT (OLD."event_id" < printf(`);
+    expect(sqlite.stdout.join("")).toContain(`WHERE "proof_id" = NEW."proof_id"`);
+    const mysql = io(cwd);
+    expect(await run(["guard", "--config", "mysql.mjs", "-o", "-"], mysql)).toBe(0);
+    expect(mysql.stdout.join("")).toContain("OLD.`area` <=> NEW.`area`");
+    expect(mysql.stdout.join("")).toContain("IF NOT (OLD.`created_at` < UTC_TIMESTAMP(3)");
+    const mssql = io(cwd);
+    expect(await run(["guard", "--config", "mssql.mjs", "-o", "-"], mssql)).toBe(0);
+    expect(mssql.stdout.join("")).toContain("SELECT TOP 0 [proof_id] INTO [proof_no_truncate] FROM [proof];");
+    expect(mssql.stdout.join("")).toContain("WHERE NOT ([created_at] <");
+  });
+
   it("explains bad input", async () => {
     const t = io(tmpdir());
     expect(await run(["guard"], t)).toBe(1);

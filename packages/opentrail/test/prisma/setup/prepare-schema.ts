@@ -135,3 +135,339 @@ export const KEPT_SCHEMA: OpentrailSchema = {
     },
   },
 };
+
+/** The event table's own fields, as schema.ts lists them. */
+const OWN_FIELDS = [
+  "id",
+  "occurredAt",
+  "action",
+  "outcome",
+  "actorType",
+  "actorId",
+  "actorName",
+  "onBehalfOf",
+  "targetType",
+  "targetId",
+  "targetName",
+  "organizationId",
+  "traceId",
+  "idempotencyKey",
+  "changes",
+  "context",
+  "metadata",
+  "schemaVersion",
+];
+
+/**
+ * The adapter's `fields` for the renamed tests: RENAMED_EVENT_FIELDS in
+ * test/core/column-checks.ts. test/prisma/columns.test.ts checks the two match.
+ */
+export const RENAMED_FIELDS: Record<string, string> = {
+  ...Object.fromEntries(OWN_FIELDS.map((f) => [f, `e_${f.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)}`])),
+  region: "e_area",
+};
+
+/** What `opentrailSchema(renamedOptions("pr").options)` returns. test/prisma/columns.test.ts checks the two match. */
+export const RENAMED_SCHEMA: OpentrailSchema = {
+  fields: {
+    region: {
+      type: "string",
+      required: true,
+      index: true,
+    },
+    reviewedAt: {
+      type: "date",
+      columnName: "checked_on",
+    },
+  },
+  tables: {
+    pr_note: {
+      primaryKey: "noteId",
+      fields: {
+        noteId: {
+          type: "string",
+          columnName: "nid",
+        },
+        body: {
+          type: "string",
+          columnName: "txt",
+        },
+        at: {
+          type: "date",
+          index: true,
+        },
+      },
+    },
+    pr_delivery: {
+      primaryKey: "sinkId",
+      fields: {
+        sinkId: {
+          type: "string",
+          required: true,
+          columnName: "sink",
+        },
+        position: {
+          type: "string",
+          columnName: "sent_up_to",
+        },
+        recent: {
+          type: "json",
+          required: true,
+        },
+        failedBatch: {
+          type: "json",
+        },
+        attempts: {
+          type: "number",
+          required: true,
+        },
+        nextAttemptAt: {
+          type: "date",
+          columnName: "retry_at",
+        },
+        lastError: {
+          type: "string",
+        },
+        updatedAt: {
+          type: "date",
+          required: true,
+        },
+        leaseToken: {
+          type: "string",
+          columnName: "lease",
+        },
+        leaseUntil: {
+          type: "date",
+        },
+      },
+    },
+    pr_dead_letter: {
+      primaryKey: "id",
+      fields: {
+        id: {
+          type: "string",
+          required: true,
+          columnName: "letter_id",
+        },
+        sinkId: {
+          type: "string",
+          required: true,
+        },
+        eventId: {
+          type: "string",
+          required: true,
+          columnName: "event",
+        },
+        error: {
+          type: "string",
+          required: true,
+        },
+        skippedAt: {
+          type: "date",
+          required: true,
+          columnName: "skipped",
+        },
+        resentAt: {
+          type: "date",
+        },
+      },
+    },
+    pr_checkpoint: {
+      primaryKey: "id",
+      fields: {
+        id: {
+          type: "string",
+          required: true,
+          columnName: "checkpoint_id",
+        },
+        seq: {
+          type: "number",
+          required: true,
+        },
+        afterId: {
+          type: "string",
+          columnName: "after_event",
+        },
+        toId: {
+          type: "string",
+          required: true,
+          columnName: "last_event",
+        },
+        count: {
+          type: "number",
+          required: true,
+        },
+        root: {
+          type: "string",
+          required: true,
+        },
+        digests: {
+          type: "json",
+          required: true,
+        },
+        previousHash: {
+          type: "string",
+        },
+        hash: {
+          type: "string",
+          required: true,
+        },
+        signature: {
+          type: "string",
+          required: true,
+        },
+        version: {
+          type: "number",
+          required: true,
+        },
+        createdAt: {
+          type: "date",
+          required: true,
+          columnName: "made_at",
+        },
+      },
+    },
+    pr_hold: {
+      primaryKey: "id",
+      fields: {
+        id: {
+          type: "string",
+          required: true,
+          columnName: "hold_id",
+        },
+        reason: {
+          type: "string",
+          required: true,
+        },
+        organizationId: {
+          type: "string",
+        },
+        actorId: {
+          type: "string",
+        },
+        targetType: {
+          type: "string",
+        },
+        targetId: {
+          type: "string",
+          columnName: "target",
+        },
+        fromDate: {
+          type: "date",
+        },
+        toDate: {
+          type: "date",
+        },
+        createdAt: {
+          type: "date",
+          required: true,
+          columnName: "held_at",
+        },
+        createdBy: {
+          type: "string",
+        },
+        releasedAt: {
+          type: "date",
+        },
+        releasedBy: {
+          type: "string",
+        },
+        releaseReason: {
+          type: "string",
+        },
+      },
+    },
+    pr_retention: {
+      primaryKey: "id",
+      fields: {
+        id: {
+          type: "string",
+          required: true,
+          columnName: "record_id",
+        },
+        seq: {
+          type: "number",
+          required: true,
+        },
+        run: {
+          type: "number",
+          required: true,
+        },
+        checkpointHash: {
+          type: "string",
+          required: true,
+        },
+        kept: {
+          type: "json",
+          required: true,
+        },
+        removed: {
+          type: "number",
+          required: true,
+          columnName: "removed_count",
+        },
+        hash: {
+          type: "string",
+          required: true,
+        },
+        signature: {
+          type: "string",
+          required: true,
+        },
+        version: {
+          type: "number",
+          required: true,
+        },
+        createdAt: {
+          type: "date",
+          required: true,
+          columnName: "pruned_at",
+        },
+      },
+    },
+    pr_subject_key: {
+      primaryKey: "id",
+      fields: {
+        id: {
+          type: "string",
+          required: true,
+          columnName: "subject",
+        },
+        key: {
+          type: "string",
+          columnName: "wrapped_key",
+        },
+        createdAt: {
+          type: "date",
+          required: true,
+        },
+        erasedAt: {
+          type: "date",
+        },
+      },
+    },
+    pr_rate_limit: {
+      primaryKey: "key",
+      fields: {
+        key: {
+          type: "string",
+          required: true,
+          columnName: "client",
+        },
+        count: {
+          type: "number",
+          required: true,
+          columnName: "hits",
+        },
+        resetAt: {
+          type: "date",
+          required: true,
+          columnName: "resets",
+        },
+        token: {
+          type: "string",
+        },
+      },
+    },
+  },
+};

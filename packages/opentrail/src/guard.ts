@@ -11,8 +11,8 @@ import { OpentrailError } from "./errors";
 import { identifier, TABLE_NAME_PATTERN } from "./identifier";
 import type { Duration } from "./plugin";
 import { retentionTable } from "./retention-config";
-import { columnName } from "./schema";
-import type { OpentrailSchema } from "./types";
+import { type ColumnNames, columnOf, eventColumns } from "./schema";
+import type { OpentrailSchema, TableDef } from "./types";
 
 export interface AppendOnlyGuardOptions {
   /** `"mssql"` is SQL Server, for tables made by the Kysely adapter. */
@@ -25,7 +25,9 @@ export interface AppendOnlyGuardOptions {
    * repeated idempotency key is skipped there.
    */
   schema?: Partial<OpentrailSchema>;
-  /** The checkpoint table, guarded too when it is set. */
+  /** Renamed columns of the event table, the adapter's `fields`. */
+  fields?: ColumnNames;
+  /** The checkpoint table, guarded too when it is set. Its columns come from `schema.tables` when it is there. */
   checkpointTable?: string;
   /** The retention record table, guarded too when it is set. */
   retentionTable?: string;
@@ -36,28 +38,6 @@ export interface AppendOnlyGuardOptions {
    */
   keep?: Duration;
 }
-
-/** The event table's own columns. */
-const EVENT_COLUMNS = [
-  "id",
-  "occurred_at",
-  "action",
-  "outcome",
-  "actor_type",
-  "actor_id",
-  "actor_name",
-  "on_behalf_of",
-  "target_type",
-  "target_id",
-  "target_name",
-  "organization_id",
-  "trace_id",
-  "idempotency_key",
-  "changes",
-  "context",
-  "metadata",
-  "schema_version",
-];
 
 const BREAK = "--> statement-breakpoint";
 
@@ -89,10 +69,17 @@ function message(op: string, table: string, keep = false): string {
  * passed as the trigger's argument; `clock_timestamp()` is the time of the
  * DELETE itself, not the start of its transaction.
  */
-const PG_KEEP_FUNCTION = `CREATE OR REPLACE FUNCTION opentrail_append_only_keep() RETURNS trigger
+/** The keep function, for the event table's time column. One named for its column when that is renamed. */
+function pgKeepName(occurred: string): string {
+  return occurred === "occurred_at"
+    ? "opentrail_append_only_keep"
+    : identifier(`opentrail_append_only_keep_${occurred}`);
+}
+
+const pgKeepFunction = (occurred: string) => `CREATE OR REPLACE FUNCTION ${pgKeepName(occurred)}() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-  IF TG_OP = 'DELETE' AND OLD.occurred_at < clock_timestamp() - (TG_ARGV[0] || ' milliseconds')::interval THEN
+  IF TG_OP = 'DELETE' AND OLD."${occurred}" < clock_timestamp() - (TG_ARGV[0] || ' milliseconds')::interval THEN
     RETURN OLD;
   END IF;
   RAISE EXCEPTION 'Opentrail: % on % is blocked. The audit log is append-only, and only events older than the retention period can be removed.', TG_OP, TG_TABLE_NAME
@@ -100,7 +87,7 @@ BEGIN
 END;
 $$;`;
 
-function pg(tables: string[], keep: number | undefined): string {
+function pg(tables: string[], keep: number | undefined, occurred: string): string {
   const parts = [
     `CREATE OR REPLACE FUNCTION opentrail_append_only() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -110,10 +97,10 @@ BEGIN
 END;
 $$;`,
   ];
-  if (keep !== undefined) parts.push(PG_KEEP_FUNCTION);
+  if (keep !== undefined) parts.push(pgKeepFunction(occurred));
   for (const [i, t] of tables.entries()) {
     // The event table is first; with a keep, its function lets old events go.
-    const fn = i === 0 && keep !== undefined ? `opentrail_append_only_keep('${keep}')` : "opentrail_append_only()";
+    const fn = i === 0 && keep !== undefined ? `${pgKeepName(occurred)}('${keep}')` : "opentrail_append_only()";
     // ENABLE ALWAYS: the triggers fire even with session_replication_role = replica, which turns
     // ordinary triggers off for replication tools.
     parts.push(
@@ -136,7 +123,7 @@ function mysqlMessage(op: string, table: string, keep = false): string {
   return (full.length <= 128 ? full : message(op, table)).slice(0, 128);
 }
 
-function mysql(tables: { name: string; columns: string[] }[], keep: number | undefined): string {
+function mysql(tables: { name: string; columns: string[] }[], keep: number | undefined, occurred: string): string {
   const parts: string[] = [];
   for (const [i, { name: t, columns }] of tables.entries()) {
     // INSERT ... ON DUPLICATE KEY UPDATE fires the update trigger even when it
@@ -164,7 +151,7 @@ END;`,
         ? // occurred_at is stored in UTC. Microseconds keep millisecond keeps exact.
           `CREATE TRIGGER \`${identifier(`${t}_no_delete`)}\` BEFORE DELETE ON \`${t}\` FOR EACH ROW
 BEGIN
-  IF NOT (OLD.\`occurred_at\` < UTC_TIMESTAMP(3) - INTERVAL ${keep * 1000} MICROSECOND) THEN
+  IF NOT (OLD.\`${occurred}\` < UTC_TIMESTAMP(3) - INTERVAL ${keep * 1000} MICROSECOND) THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${mysqlMessage("DELETE", t, true)}';
   END IF;
 END;`
@@ -178,6 +165,7 @@ SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${mysqlMessage("DELETE", t)}';`,
 function sqlite(tables: { name: string; keys: string[] }[], keep: number | undefined): string {
   const parts: string[] = [];
   for (const [i, { name: t, keys }] of tables.entries()) {
+    const id = keys[0] as string;
     // Event ids are UUIDv7: the first 12 hex digits are the time in
     // milliseconds, so an id below the one for "now minus keep" is older than
     // keep. This works whether occurred_at is stored as a number or as text.
@@ -185,7 +173,7 @@ function sqlite(tables: { name: string; keys: string[] }[], keep: number | undef
     const deleteTrigger =
       i === 0 && keep !== undefined
         ? `CREATE TRIGGER "${identifier(`${t}_no_delete`)}" BEFORE DELETE ON "${t}"
-WHEN NOT (OLD.id < printf('%08x-%04x', ${ms} / 65536, ${ms} % 65536))
+WHEN NOT (OLD."${id}" < printf('%08x-%04x', ${ms} / 65536, ${ms} % 65536))
 BEGIN SELECT RAISE(ABORT, '${message("DELETE", t, true)}'); END;`
         : `CREATE TRIGGER "${identifier(`${t}_no_delete`)}" BEFORE DELETE ON "${t}"
 BEGIN SELECT RAISE(ABORT, '${message("DELETE", t)}'); END;`;
@@ -210,9 +198,9 @@ BEGIN SELECT RAISE(IGNORE); END;`,
 
 const MS_PER_DAY = 86_400_000;
 
-function mssql(tables: string[], keep: number | undefined): string {
+function mssql(tables: { name: string; id: string }[], keep: number | undefined, occurred: string): string {
   const parts: string[] = [];
-  for (const [i, t] of tables.entries()) {
+  for (const [i, { name: t, id }] of tables.entries()) {
     const lock = `${t}_no_truncate`;
     // An AFTER trigger sees the changed rows in inserted and deleted: an
     // UPDATE fills both, a DELETE only deleted. THROW in a trigger rolls back
@@ -223,7 +211,7 @@ function mssql(tables: string[], keep: number | undefined): string {
       const cutoff = `DATEADD(millisecond, -${keep % MS_PER_DAY}, DATEADD(day, -${Math.floor(keep / MS_PER_DAY)}, SYSUTCDATETIME()))`;
       body = `  IF EXISTS (SELECT 1 FROM inserted)
     THROW 51000, '${message("UPDATE", t)}', 1;
-  IF EXISTS (SELECT 1 FROM deleted WHERE NOT ([occurred_at] < ${cutoff}))
+  IF EXISTS (SELECT 1 FROM deleted WHERE NOT ([${occurred}] < ${cutoff}))
     THROW 51000, '${message("DELETE", t, true)}', 1;`;
     } else {
       body = `  IF EXISTS (SELECT 1 FROM inserted)
@@ -240,8 +228,8 @@ END;`,
       // SELECT INTO copies the id column's type and collation, which a foreign key needs to match.
       `IF OBJECT_ID(N'${lock}', N'U') IS NULL
 BEGIN
-  SELECT TOP 0 [id] INTO [${lock}] FROM [${t}];
-  ALTER TABLE [${lock}] ADD CONSTRAINT [${lock}_fk] FOREIGN KEY ([id]) REFERENCES [${t}] ([id]);
+  SELECT TOP 0 [${id}] INTO [${lock}] FROM [${t}];
+  ALTER TABLE [${lock}] ADD CONSTRAINT [${lock}_fk] FOREIGN KEY ([${id}]) REFERENCES [${t}] ([${id}]);
 END;`,
       `CREATE OR ALTER TRIGGER [${lock}_empty] ON [${lock}] AFTER INSERT, UPDATE AS
 BEGIN
@@ -281,15 +269,32 @@ export function appendOnlyGuard(options: AppendOnlyGuardOptions): string {
     keep = Math.floor(parseDuration(options.keep, "keep"));
     if (keep < 1) throw new OpentrailError("CONFIG", "keep must be more than zero.");
   }
+  // Each table's columns, renamed as the instance has them.
+  const events = eventColumns(options.schema?.fields ?? {}, options.fields);
+  const ev = (field: string) => events.get(field) as string;
+  const occurred = ev("occurredAt");
+  const defOf = (name: string, fallback: () => TableDef) => options.schema?.tables?.[name] ?? fallback();
+  const others = [
+    ...(options.checkpointTable
+      ? [{ name: options.checkpointTable, def: defOf(options.checkpointTable, checkpointTable) }]
+      : []),
+    ...(options.retentionTable
+      ? [{ name: options.retentionTable, def: defOf(options.retentionTable, retentionTable) }]
+      : []),
+  ];
+  const keyOf = (def: TableDef) => columnOf(def.primaryKey, def.fields[def.primaryKey]);
   let body: string;
   switch (options.provider) {
     case "pg":
-      body = pg(names, keep);
+      body = pg(names, keep, occurred);
       break;
     case "sqlite":
       // The event table's unique columns, then the other tables' primary keys.
       body = sqlite(
-        names.map((name, i) => ({ name, keys: i === 0 ? ["id", "idempotency_key"] : ["id"] })),
+        [
+          { name: tableName, keys: [ev("id"), ev("idempotencyKey")] },
+          ...others.map(({ name, def }) => ({ name, keys: [keyOf(def)] })),
+        ],
         keep,
       );
       break;
@@ -299,18 +304,21 @@ export function appendOnlyGuard(options: AppendOnlyGuardOptions): string {
         if (name.length > 110)
           throw new OpentrailError("CONFIG", `The table name "${name}" is too long for SQL Server.`);
       }
-      body = `${mssql(names, keep)}\nGO`;
+      body = `${mssql(
+        [{ name: tableName, id: ev("id") }, ...others.map(({ name, def }) => ({ name, id: keyOf(def) }))],
+        keep,
+        occurred,
+      )}\nGO`;
       break;
     case "mysql": {
-      const eventColumns = [...EVENT_COLUMNS, ...Object.keys(options.schema?.fields ?? {}).map(columnName)];
-      const tables = [{ name: tableName, columns: eventColumns }];
-      if (options.checkpointTable) {
-        tables.push({ name: options.checkpointTable, columns: Object.keys(checkpointTable().fields).map(columnName) });
-      }
-      if (options.retentionTable) {
-        tables.push({ name: options.retentionTable, columns: Object.keys(retentionTable().fields).map(columnName) });
-      }
-      body = mysql(tables, keep);
+      const tables = [
+        { name: tableName, columns: [...events.values()] },
+        ...others.map(({ name, def }) => ({
+          name,
+          columns: Object.entries(def.fields).map(([field, fd]) => columnOf(field, fd)),
+        })),
+      ];
+      body = mysql(tables, keep, occurred);
       break;
     }
     default:

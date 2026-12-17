@@ -3,9 +3,11 @@
  * checkpoints that loads with `opentrail()`. The rest is in checkpoint.ts and
  * loads the first time `checkpoint()` or `verify()` runs.
  */
+
 import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
 import type { Duration } from "./plugin";
+import type { ColumnNames } from "./schema";
 import { missingSecret } from "./secret";
 import type { TableDef } from "./types";
 
@@ -32,6 +34,8 @@ export interface CheckpointOptions {
   publicKey?: string | readonly string[];
   /** The checkpoint table. Default `audit_checkpoint`. */
   tableName?: string;
+  /** Renamed columns of the checkpoint table, by field name: `{ createdAt: "made_at" }`. */
+  fields?: ColumnNames<CheckpointField>;
   /** Most events in one checkpoint. Default 1000, at most 10000. */
   maxEvents?: number;
   /**
@@ -45,7 +49,7 @@ export interface CheckpointOptions {
 }
 
 /** The checkpoint table: one row per checkpoint, keyed by its zero-padded number. */
-export function checkpointTable(): TableDef {
+export function checkpointTable() {
   return {
     primaryKey: "id",
     fields: {
@@ -63,8 +67,11 @@ export function checkpointTable(): TableDef {
       version: { type: "number", required: true },
       createdAt: { type: "date", required: true },
     },
-  };
+  } satisfies TableDef;
 }
+
+/** The checkpoint table's fields, for `checkpoints.fields`. */
+export type CheckpointField = keyof ReturnType<typeof checkpointTable>["fields"];
 
 /** The checked settings. */
 export interface CheckpointConfig {

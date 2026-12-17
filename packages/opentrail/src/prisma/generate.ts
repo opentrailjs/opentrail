@@ -20,6 +20,8 @@ export interface GeneratePrismaModelOptions {
   modelName?: string;
   /** Plugin columns and tables, from `opentrailSchema(options)`. The CLI fills this from `--config`. */
   schema?: Partial<OpentrailSchema>;
+  /** Renamed columns of the event table, the adapter's `fields`. Each becomes an `@map`. */
+  fields?: Readonly<Record<string, string | undefined>>;
 }
 
 /** A Prisma model name: a letter, then letters, digits and _. */
@@ -53,16 +55,23 @@ const MYSQL_NOTE = `
  * columns keep MySQL's collation, so search still ignores case there;
  * Opentrail checks every read again in JavaScript, so their results stay exact.
  */
-export function prismaMysqlKeyCollation(tableName = "audit_event"): string {
+export function prismaMysqlKeyCollation(
+  tableName = "audit_event",
+  fields: GeneratePrismaModelOptions["fields"] = {},
+): string {
   if (!TABLE_NAME_PATTERN.test(tableName)) {
     throw new OpentrailError("CONFIG", `Invalid table name "${tableName}". Use letters, digits and underscores.`);
   }
+  // Only the three key columns: `fields` may also rename plugin fields, which this doesn't know.
+  const col = (field: string) => fields[field] ?? columnName(field);
   return [
     `ALTER TABLE \`${tableName}\``,
-    ...["organization_id", "trace_id", "idempotency_key"].map(
-      (c, i, all) =>
-        `  MODIFY \`${c}\` VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL${i === all.length - 1 ? ";" : ","}`,
-    ),
+    ...["organizationId", "traceId", "idempotencyKey"]
+      .map((field) => col(field))
+      .map(
+        (c, i, all) =>
+          `  MODIFY \`${c}\` VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL${i === all.length - 1 ? ";" : ","}`,
+      ),
   ].join("\n");
 }
 
@@ -111,6 +120,46 @@ function columnName(field: string): string {
   return field.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
 }
 
+/** A field's column: its `columnName`, else its name in snake_case. */
+function columnOf(field: string, def?: FieldDef): string {
+  return def?.columnName ?? columnName(field);
+}
+
+/**
+ * The event table's column for each field, after the adapter's `fields`, as
+ * `eventColumns` in schema.ts works it out. Written again here so this file
+ * loads with no build step; `opentrail()` checks the same renames when it starts.
+ */
+function eventColumnsOf(
+  pluginFields: Record<string, FieldDef>,
+  renames: GeneratePrismaModelOptions["fields"] = {},
+): (field: string) => string {
+  const map = new Map<string, string>();
+  for (const c of COLUMNS) map.set(c.field, c.column ?? c.field);
+  for (const [field, def] of Object.entries(pluginFields)) map.set(field, columnOf(field, def));
+  for (const [field, column] of Object.entries(renames)) {
+    if (!map.has(field))
+      throw new OpentrailError("CONFIG", `The adapter's fields: "${field}" is not a field of the event table.`);
+    if (column === undefined) continue;
+    if (!TABLE_NAME_PATTERN.test(column)) {
+      throw new OpentrailError(
+        "CONFIG",
+        `The adapter's fields: field "${field}" has an invalid column name "${column}".`,
+      );
+    }
+    map.set(field, column);
+  }
+  const taken = new Map<string, string>();
+  for (const [field, column] of map) {
+    const other = taken.get(column.toLowerCase());
+    if (other !== undefined) {
+      throw new OpentrailError("CONFIG", `The event table: "${other}" and "${field}" both use the column "${column}".`);
+    }
+    taken.set(column.toLowerCase(), field);
+  }
+  return (field) => map.get(field) as string;
+}
+
 const FIELD_TYPES: Record<FieldDef["type"], { type: string; db?: Partial<Record<GenerateProvider, string>> }> = {
   string: { type: "String", db: { mysql: NAME } },
   number: { type: "Float" },
@@ -119,11 +168,10 @@ const FIELD_TYPES: Record<FieldDef["type"], { type: string; db?: Partial<Record<
   json: { type: "Json" },
 };
 
-function fieldColumn(field: string, def: FieldDef, primaryKey = false): Column {
+function fieldColumn(field: string, def: FieldDef, primaryKey = false, column = columnOf(field, def)): Column {
   const { type, db: typeDb } = FIELD_TYPES[def.type];
   // MySQL can only index a short string; others may be long, such as a hold's reason.
   const db = def.type === "string" && !primaryKey && !def.index ? { mysql: "@db.Text" } : typeDb;
-  const column = columnName(field);
   return {
     field,
     type: primaryKey || def.required ? type : `${type}?`,
@@ -142,17 +190,36 @@ function lines(provider: GenerateProvider, columns: Column[]): string[] {
   });
 }
 
-function indexLines(table: string, fields: Record<string, FieldDef>): string[] {
+function indexLines(
+  table: string,
+  fields: Record<string, FieldDef>,
+  col: (field: string) => string = (field) => columnOf(field, fields[field]),
+): string[] {
   return Object.entries(fields)
     .filter(([, def]) => def.index)
-    .map(([field]) => `  @@index([${field}], map: "${identifier(`${table}_${columnName(field)}_idx`)}")`);
+    .map(([field]) => `  @@index([${field}], map: "${identifier(`${table}_${col(field)}_idx`)}")`);
 }
 
-function model(provider: GenerateProvider, table: string, name: string, fields: Record<string, FieldDef>): string {
-  const columns = [...COLUMNS, ...Object.entries(fields).map(([field, def]) => fieldColumn(field, def))];
+function model(
+  provider: GenerateProvider,
+  table: string,
+  name: string,
+  fields: Record<string, FieldDef>,
+  renames: GeneratePrismaModelOptions["fields"],
+): string {
+  const col = eventColumnsOf(fields, renames);
+  const mapped = (field: string) => (col(field) === field ? undefined : col(field));
+  const columns = [
+    ...COLUMNS.map((c) => {
+      const { column: _, ...rest } = c;
+      const column = mapped(c.field);
+      return column === undefined ? rest : { ...rest, column };
+    }),
+    ...Object.entries(fields).map(([field, def]) => fieldColumn(field, def, false, col(field))),
+  ];
   // Postgres can use a descending index for "newest first"; MySQL and SQLite read the ascending one backwards.
   const at = provider === "pg" ? "occurredAt(sort: Desc)" : "occurredAt";
-  const pluginIndexes = indexLines(table, fields);
+  const pluginIndexes = indexLines(table, fields, col);
   return `${HEADER}${provider === "mysql" ? MYSQL_NOTE : ""}
 model ${name} {
 ${lines(provider, columns).join("\n")}
@@ -209,7 +276,7 @@ export function generatePrismaModel(options: GeneratePrismaModelOptions): string
     }
   }
   return [
-    model(options.provider, tableName, modelName, options.schema?.fields ?? {}),
+    model(options.provider, tableName, modelName, options.schema?.fields ?? {}, options.fields),
     ...tables.map(([table, def]) => pluginModel(options.provider, table, def)),
   ].join("\n");
 }

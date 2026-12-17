@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type GenerateProvider, generatePrismaModel } from "../../../src/prisma/generate.ts";
-import { KEPT_SCHEMA, OUTBOX_SCHEMA, PROOF_SCHEMA } from "./prepare-schema.ts";
+import { KEPT_SCHEMA, OUTBOX_SCHEMA, PROOF_SCHEMA, RENAMED_FIELDS, RENAMED_SCHEMA } from "./prepare-schema.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..", "generated");
@@ -204,7 +204,8 @@ ${generatePrismaModel({ provider })}
 ${generatePrismaModel({ provider, tableName: "team_audit" })}
 ${generatePrismaModel({ provider, tableName: "outbox_event", schema: OUTBOX_SCHEMA })}
 ${generatePrismaModel({ provider, tableName: "proof_event", schema: PROOF_SCHEMA })}
-${generatePrismaModel({ provider, tableName: "kept_event", schema: KEPT_SCHEMA })}`;
+${generatePrismaModel({ provider, tableName: "kept_event", schema: KEPT_SCHEMA })}
+${generatePrismaModel({ provider, tableName: "pr_event", schema: RENAMED_SCHEMA, fields: RENAMED_FIELDS })}`;
 }
 
 function prisma(dir: string, args: string[]): string {

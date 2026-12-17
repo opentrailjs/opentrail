@@ -273,6 +273,6 @@ const report = await audit.redeliver({ sink: "warehouse", events: letters.map((l
 // { sent: 12, missing: [] }
 ```
 
-`redeliver` sends the events as delivery would, in the sink's batches, without moving its mark, and sets `resentAt` on their dead letters. When a batch fails, the report has its `error`, and the batches before it were sent. `missing` lists ids no longer in the event table. Take `nextCursor` to the next page with `deadLetters({ cursor })`, and `deliveryMetrics` counts skipped events in `opentrail.delivery.skipped`. Set `delivery: { deadLetterTableName }` to name the table yourself.
+`redeliver` sends the events as delivery would, in the sink's batches, without moving its mark, and sets `resentAt` on their dead letters. When a batch fails, the report has its `error`, and the batches before it were sent. `missing` lists ids no longer in the event table. Take `nextCursor` to the next page with `deadLetters({ cursor })`, and `deliveryMetrics` counts skipped events in `opentrail.delivery.skipped`. Set `delivery: { deadLetterTableName }` to name the table yourself, and `deadLetterFields` to rename its columns, as `delivery: { tableName, fields }` does for the marks. See [Table and column names](/docs/adapters#table-and-column-names).
 
 Every adapter that ships with Opentrail can deliver: memory, Drizzle, Prisma and Kysely. A custom adapter needs `readAfter`, `getRow` and `upsertRow`. See [Adapters](/docs/adapters).

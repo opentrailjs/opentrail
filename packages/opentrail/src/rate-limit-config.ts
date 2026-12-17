@@ -1,5 +1,6 @@
 import { OpentrailError } from "./errors";
 import type { ClientIp } from "./request";
+import type { ColumnNames, RateLimitField } from "./schema";
 import type { OpentrailAdapter } from "./types";
 
 /** How many requests a client may make to a route in a window. */
@@ -48,6 +49,8 @@ export interface RateLimitOptions {
   storage?: "memory" | "database";
   /** The table with `storage: "database"`. Default `"audit_rate_limit"`. */
   tableName?: string;
+  /** Renamed columns of that table, by field name, as Better Auth's `rateLimit.fields`. */
+  fields?: ColumnNames<RateLimitField>;
   /** Your own store, used instead of `storage`. */
   customStorage?: RateLimitStorage;
   /**

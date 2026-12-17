@@ -1,7 +1,9 @@
 // The part of retention that loads with opentrail(); the rest is in retention.ts.
+
 import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
 import type { Duration } from "./plugin";
+import type { ColumnNames } from "./schema";
 import type { AuditEvent, TableDef } from "./types";
 
 /** The actions retention logs. They pass `strictActions` without being declared. */
@@ -38,8 +40,12 @@ export interface RetentionOptions {
    * so `verify()` still checks the events that are left. Default `audit_retention`.
    */
   tableName?: string;
+  /** Renamed columns of the retention record table, by field name. */
+  fields?: ColumnNames<RetentionField>;
   /** The legal hold table. Default `audit_hold`. */
   holdTableName?: string;
+  /** Renamed columns of the legal hold table, by field name. */
+  holdFields?: ColumnNames<HoldField>;
   /** Most events one `prune()` call removes. Default 10000. */
   maxEvents?: number;
   /**
@@ -58,7 +64,7 @@ export interface RetentionOptions {
  * that, so `verify()` can tell events retention removed from events someone
  * deleted. `run` counts removals from one range; `removed` is the total.
  */
-export function retentionTable(): TableDef {
+export function retentionTable() {
   return {
     primaryKey: "id",
     fields: {
@@ -73,11 +79,14 @@ export function retentionTable(): TableDef {
       version: { type: "number", required: true },
       createdAt: { type: "date", required: true },
     },
-  };
+  } satisfies TableDef;
 }
 
+/** The retention record table's fields, for `retention.fields`. */
+export type RetentionField = keyof ReturnType<typeof retentionTable>["fields"];
+
 /** The legal hold table: one row per hold. A released hold stays, with `releasedAt` set. */
-export function holdTable(): TableDef {
+export function holdTable() {
   return {
     primaryKey: "id",
     fields: {
@@ -95,8 +104,11 @@ export function holdTable(): TableDef {
       releasedBy: { type: "string" },
       releaseReason: { type: "string" },
     },
-  };
+  } satisfies TableDef;
 }
+
+/** The legal hold table's fields, for `retention.holdFields`. */
+export type HoldField = keyof ReturnType<typeof holdTable>["fields"];
 
 /** The checked settings. */
 export interface RetentionConfig {

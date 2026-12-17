@@ -49,6 +49,7 @@ Or from a terminal or a cron job, with the CLI:
 | `privateKey`         |                    | An Ed25519 private key that signs new checkpoints instead of the secret. See [Sign with a key pair](#sign-with-a-key-pair) |
 | `publicKey`          |                    | Ed25519 public keys `verify` accepts, besides the private key's own. A list rotates |
 | `tableName`          | `audit_checkpoint` | The checkpoint table                                                    |
+| `fields`             |                    | Renamed columns of the checkpoint table, such as `{ createdAt: "made_at" }`. See [Table and column names](/docs/adapters#table-and-column-names) |
 | `maxEvents`          | `1000`             | Most events in one checkpoint, up to 10000                              |
 | `delay`              | `"5m"`             | Only events older than this are covered, so a transaction that commits late, or a server with a slow clock, isn't missed. Keep it above your longest transaction plus clock skew |
 

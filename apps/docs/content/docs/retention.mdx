@@ -34,7 +34,9 @@ Retention adds an `audit_hold` table, and with checkpoints on, an `audit_retenti
 | `maxEvents`        | `10000`           | Most events one `prune()` call removes                                    |
 | `waitForDelivery`  | `true`            | Keep old events a sink hasn't sent yet. See [Events a sink hasn't sent](#events-a-sink-hasnt-sent) |
 | `holdTableName`    | `audit_hold`      | The legal hold table                                                      |
+| `holdFields`       |                   | Renamed columns of the legal hold table. See [Table and column names](/docs/adapters#table-and-column-names) |
 | `tableName`        | `audit_retention` | With checkpoints, where each removal is recorded and signed               |
+| `fields`           |                   | Renamed columns of the retention record table                             |
 
 ## Remove old events
 

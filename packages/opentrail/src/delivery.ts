@@ -4,6 +4,7 @@ import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
 import { idTimestamp, maxIdAt, minIdAt } from "./id";
 import type { Duration, Logger, OpentrailPlugin, OpentrailSink } from "./plugin";
+import type { ColumnNames, DeadLetterField, DeliveryField } from "./schema";
 import { fromStoredEvent } from "./stored";
 import { SPAN_STATUS_ERROR, type SpanLike, type TracerLike } from "./tracing";
 import type { AuditEvent, OpentrailAdapter, StoredEvent } from "./types";
@@ -11,6 +12,8 @@ import type { AuditEvent, OpentrailAdapter, StoredEvent } from "./types";
 export interface DeliveryOptions {
   /** The delivery mark table. Default `audit_delivery`. */
   tableName?: string;
+  /** Renamed columns of the delivery mark table, by field name: `{ sinkId: "sink" }`. */
+  fields?: ColumnNames<DeliveryField>;
   /**
    * How far back each run looks again for events that committed late, for
    * example at the end of a long transaction. An event that commits later
@@ -26,6 +29,8 @@ export interface DeliveryOptions {
   lease?: Duration;
   /** The table of events a sink passed over, with `onRejected: "skip"`. Default `audit_dead_letter`. */
   deadLetterTableName?: string;
+  /** Renamed columns of the dead letter table, by field name. */
+  deadLetterFields?: ColumnNames<DeadLetterField>;
   /**
    * An OpenTelemetry tracer, such as `trace.getTracer("opentrail")`. Each
    * batch a sink sends then runs in an `opentrail.delivery.send` span, with

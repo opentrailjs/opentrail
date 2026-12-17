@@ -78,7 +78,7 @@ Counts are kept in memory, so each server counts on its own. To count every serv
 rateLimit: { storage: "database" },
 ```
 
-That adds an `audit_rate_limit` table (`tableName` changes its name); create it with `npx opentrail generate` or `migrate`, as the events table. Each request reads its count and writes it back only if no other server changed it in between, so none is lost or counted twice. Rows whose window has ended are deleted a few at a time as requests come in. A client that sends more than about 20 requests to one route at the same instant can get 429 before reaching `max`, as its requests keep finding the count changed.
+That adds an `audit_rate_limit` table (`tableName` changes its name, and `fields` its columns, as Better Auth's `rateLimit.fields`); create it with `npx opentrail generate` or `migrate`, as the events table. Each request reads its count and writes it back only if no other server changed it in between, so none is lost or counted twice. Rows whose window has ended are deleted a few at a time as requests come in. A client that sends more than about 20 requests to one route at the same instant can get 429 before reaching `max`, as its requests keep finding the count changed.
 
 Or pass a store of your own, such as Redis, which is quicker than a table:
 

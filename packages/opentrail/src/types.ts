@@ -1,3 +1,5 @@
+import type { ColumnNames } from "./schema";
+
 /** Who did it. */
 export type ActorType = "user" | "system" | "api_key" | "agent";
 
@@ -153,6 +155,12 @@ export interface OpentrailAdapter {
   /** The event table's name, when the adapter has one. The CLI's `generate` and `guard` default to it. */
   tableName?: string;
   /**
+   * The event table's renamed columns, by field name, from the adapter's
+   * `fields` option. `opentrail()` checks them against the plugins' fields,
+   * and the CLI's `guard` writes its triggers with them.
+   */
+  fields?: ColumnNames;
+  /**
    * Stores events. An event whose `idempotencyKey` is already stored, or comes
    * twice in `events`, is skipped without an error, inside a transaction too.
    */
@@ -258,6 +266,11 @@ export interface FieldDef {
   required?: boolean;
   /** Adds an index on this column. */
   index?: boolean;
+  /**
+   * The column's name, as Better Auth's `fieldName`. Defaults to the field's
+   * name in snake_case: `reviewedAt` is `reviewed_at`.
+   */
+  columnName?: string;
 }
 
 /**
@@ -265,7 +278,7 @@ export interface FieldDef {
  * adapters read and write it with `getRow` and `upsertRow`.
  */
 export interface TableDef {
-  /** Columns by field name. Field names are camelCase; columns get the snake_case name. */
+  /** Columns by field name. Field names are camelCase; columns get the snake_case name unless `columnName` is set. */
   fields: Record<string, FieldDef>;
   /** The field that identifies a row. It is stored as text. */
   primaryKey: string;

@@ -11,7 +11,12 @@ export type {
   VerifyProblem,
   VerifyReport,
 } from "./checkpoint";
-export { type CheckpointOptions, checkpointTable, DEFAULT_CHECKPOINT_TABLE } from "./checkpoint-config";
+export {
+  type CheckpointField,
+  type CheckpointOptions,
+  checkpointTable,
+  DEFAULT_CHECKPOINT_TABLE,
+} from "./checkpoint-config";
 export { mergeContext } from "./context";
 export { decodeCursor, encodeCursor } from "./cursor";
 export type {
@@ -71,6 +76,7 @@ export {
   ERASED,
   type EventSubjects,
   type PersonalDataOptions,
+  type SubjectKeyField,
   subjectKeyTable,
 } from "./personal-data-config";
 export {
@@ -107,20 +113,30 @@ export type { Holds, LegalHold, LegalHoldInput, PruneOptions, PruneReport } from
 export {
   DEFAULT_HOLD_TABLE,
   DEFAULT_RETENTION_TABLE,
+  type HoldField,
   holdTable,
   RETENTION_ACTIONS,
+  type RetentionField,
   type RetentionOptions,
   retentionTable,
 } from "./retention-config";
 export {
+  type ColumnNames,
   camelName,
   columnName,
+  columnOf,
   DEFAULT_DEAD_LETTER_TABLE,
   DEFAULT_DELIVERY_TABLE,
   DEFAULT_RATE_LIMIT_TABLE,
+  type DeadLetterField,
+  type DeliveryField,
   deadLetterTable,
   deliveryTable,
+  EVENT_COLUMN_FIELDS,
+  type EventColumnField,
+  eventColumns,
   opentrailSchema,
+  type RateLimitField,
   rateLimitTable,
 } from "./schema";
 export { MAX_SEARCH_LENGTH, SEARCH_FIELDS, searchPattern } from "./search";

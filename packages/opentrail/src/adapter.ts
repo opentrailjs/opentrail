@@ -1,4 +1,5 @@
 import { OpentrailError } from "./errors";
+import type { ColumnNames, EventColumnField } from "./schema";
 import type {
   FieldDef,
   FieldValue,
@@ -27,6 +28,12 @@ export interface AdapterOptions {
   /** Table name. Default `audit_event`. */
   tableName?: string;
   /**
+   * Renamed columns of the event table, by field name, as Better Auth's
+   * `fields`: `{ occurredAt: "created_at" }`. A plugin's fields can be
+   * renamed here too. The others keep their snake_case names.
+   */
+  fields?: ColumnNames<EventColumnField | (string & {})>;
+  /**
    * Most bound values the database takes in one statement. Large inserts and
    * id lists are split to stay under it. The default depends on the database:
    * 65535 for Postgres and MySQL, 999 for SQLite and 2100 for SQL Server. Set
@@ -39,6 +46,8 @@ export interface CreateAdapterConfig {
   id: string;
   /** Table name. Default `audit_event`. */
   tableName?: string;
+  /** Renamed columns of the event table, from the adapter's `fields` option. Read them with `eventColumns`. */
+  fields?: AdapterOptions["fields"];
   /** Most bound values in one statement. `deleteEvents` and `getByIdempotencyKeys` get at most this many ids at a time. */
   maxParameters?: number;
   /** Set to `false` when the database has no JSON type (SQLite). JSON is then stored as text. */
@@ -212,6 +221,7 @@ export function createAdapter(config: CreateAdapterConfig): OpentrailAdapter {
   const adapter: OpentrailAdapter = {
     id: config.id,
     tableName,
+    ...(config.fields ? { fields: config.fields } : {}),
     async insert(events, opts) {
       if (events.length === 0) return;
       await config.insert(events.map(toRow), { tx: opts?.tx, tableName });

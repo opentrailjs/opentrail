@@ -149,7 +149,7 @@ type Counts = typeof audit.$Infer.Counts;
 
 ## Columns and tables
 
-A plugin's `schema` adds columns to the event table. Field names are camelCase, and columns get the snake_case name. Values go in `event.fields`, from a `before` hook or from `log()`, and they are checked against their type:
+A plugin's `schema` adds columns to the event table. Field names are camelCase, and columns get the snake_case name unless the field sets `columnName`, as Better Auth's `fieldName`: `{ type: "date", columnName: "checked_on" }`. The same goes for the fields of a plugin's `tables`. An app can rename the plugin's event columns too, with the adapter's `fields`; see [Table and column names](/docs/adapters#table-and-column-names). Values go in `event.fields`, from a `before` hook or from `log()`, and they are checked against their type:
 
 ```ts
 const region = definePlugin({

@@ -19,7 +19,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { integer, real, index as sqliteIndex, sqliteTable, text as sqliteText } from "drizzle-orm/sqlite-core";
 import { identifier } from "../identifier";
-import { columnName, type FieldDef, type TableDef } from "../index";
+import { columnOf, type FieldDef, type TableDef } from "../index";
 import type { DrizzleProvider } from "./schema";
 
 // biome-ignore lint/suspicious/noExplicitAny: column builders differ per dialect.
@@ -36,8 +36,13 @@ export const mysqlKey = customType<{ data: string; driverData: string; config: {
 });
 
 /** A Drizzle column for a plugin field, with the same types the generated schema uses. */
-export function fieldColumn(provider: DrizzleProvider, name: string, def: FieldDef, primaryKey = false): AnyColumn {
-  const col = columnName(name);
+export function fieldColumn(
+  provider: DrizzleProvider,
+  name: string,
+  def: FieldDef,
+  primaryKey = false,
+  col = columnOf(name, def),
+): AnyColumn {
   let c: AnyColumn;
   if (provider === "pg") {
     c =
@@ -80,8 +85,15 @@ export function fieldColumn(provider: DrizzleProvider, name: string, def: FieldD
   return def.required ? c.notNull() : c;
 }
 
-export function fieldColumns(provider: DrizzleProvider, fields: Record<string, FieldDef>): Record<string, AnyColumn> {
-  return Object.fromEntries(Object.entries(fields).map(([name, def]) => [name, fieldColumn(provider, name, def)]));
+/** Columns for plugin fields. `col` gives each its column, such as the event table's after the adapter's `fields`. */
+export function fieldColumns(
+  provider: DrizzleProvider,
+  fields: Record<string, FieldDef>,
+  col: (name: string) => string = (name) => columnOf(name, fields[name]),
+): Record<string, AnyColumn> {
+  return Object.fromEntries(
+    Object.entries(fields).map(([name, def]) => [name, fieldColumn(provider, name, def, false, col(name))]),
+  );
 }
 
 /** Indexes for the fields marked `index`, named `<table>_<column>_idx` (see `identifier`). */
@@ -90,11 +102,12 @@ export function fieldIndexes(
   table: string,
   fields: Record<string, FieldDef>,
   t: Record<string, AnyColumn>,
+  col: (name: string) => string = (name) => columnOf(name, fields[name]),
 ): AnyColumn[] {
   const index = provider === "pg" ? pgIndex : provider === "mysql" ? mysqlIndex : sqliteIndex;
   return Object.entries(fields)
     .filter(([, def]) => def.index)
-    .map(([name]) => index(identifier(`${table}_${columnName(name)}_idx`)).on(t[name]));
+    .map(([name]) => index(identifier(`${table}_${col(name)}_idx`)).on(t[name]));
 }
 
 /** A Drizzle table for a plugin table. */

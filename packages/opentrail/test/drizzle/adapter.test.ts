@@ -3,6 +3,7 @@ import { drizzleAdapter } from "../../src/drizzle/index";
 import { auditTable } from "../../src/drizzle/schema";
 import { DEFAULT_REDACT_KEYS, opentrail } from "../../src/index";
 import { makeEvent, runAdapterTests } from "../../src/test-utils/index";
+import { RENAMED_OWN_FIELDS } from "../core/column-checks";
 import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
 
 const open: TestDatabase[] = [];
@@ -26,6 +27,24 @@ for (const target of testDatabases) {
     name: `drizzle on ${target.name}`,
     reset: async () => (await ready()).truncate([table, auditTable(target.provider, "team_audit")]),
   });
+
+  // The whole suite again, on a table whose every column is renamed.
+  const renamedTable = auditTable(target.provider, "dr_plain", {}, RENAMED_OWN_FIELDS);
+  let renamedReady = false;
+  runAdapterTests(
+    async () => drizzleAdapter((await ready()).db, { tableName: "dr_plain", fields: RENAMED_OWN_FIELDS }),
+    {
+      name: `drizzle with renamed columns on ${target.name}`,
+      reset: async () => {
+        const d = await ready();
+        if (!renamedReady) {
+          await d.createTables({ renamedTable });
+          renamedReady = true;
+        }
+        await d.truncate([renamedTable]);
+      },
+    },
+  );
 
   describe(`drizzleAdapter on ${target.name}`, () => {
     it("writes inside the caller's transaction and rolls back with it", async (t) => {

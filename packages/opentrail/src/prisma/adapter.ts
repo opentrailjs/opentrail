@@ -183,6 +183,9 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
   return createAdapter({
     id: "prisma",
     tableName: options.tableName ?? "audit_event",
+    // Prisma reads and writes through the model, whose @map names the columns: `fields` is for
+    // `opentrail generate`, which writes those @map lines, and for the guard.
+    ...(options.fields ? { fields: options.fields } : {}),
     ...(options.maxParameters !== undefined ? { maxParameters: options.maxParameters } : {}),
     async insert(rows, { tx }) {
       const data = rows.map((row) => {
@@ -357,7 +360,14 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       return Number(count) > 0;
     },
     schema: {
-      generate: ({ tableName }) => generatePrismaModel({ provider, tableName, modelName: model, schema }),
+      generate: ({ tableName }) =>
+        generatePrismaModel({
+          provider,
+          tableName,
+          modelName: model,
+          schema,
+          ...(options.fields ? { fields: options.fields } : {}),
+        }),
       model,
       provider,
     },

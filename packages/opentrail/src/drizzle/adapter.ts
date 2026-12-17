@@ -4,6 +4,7 @@ import { TABLE_NAME_PATTERN } from "../identifier";
 import {
   type AdapterOptions,
   createAdapter,
+  EVENT_COLUMN_FIELDS,
   type FieldDef,
   idTimestamp,
   type OpentrailAdapter,
@@ -60,7 +61,13 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
   const maxParameters = checkMaxParameters(options.maxParameters, MAX_PARAMETERS[provider]);
   // One shape for all three tables: they share column keys, only the column types differ.
   type Table = ReturnType<typeof auditTable> & Record<string, AnyDrizzle>;
-  let table = auditTable(provider, tableName) as Table;
+  // A rename of a plugin's field waits for `configure`, when the plugins are known.
+  const ownRenames = Object.fromEntries(
+    Object.entries(options.fields ?? {}).filter(([field]) =>
+      (EVENT_COLUMN_FIELDS as readonly string[]).includes(field),
+    ),
+  );
+  let table = auditTable(provider, tableName, {}, ownRenames) as Table;
   let schema: OpentrailSchema = { fields: {}, tables: {} };
   const pluginTables = new Map<string, AnyDrizzle>();
   const pluginTableFor = (name: string) => {
@@ -95,6 +102,7 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
     id: "drizzle",
     readsJSONAsText: provider !== "sqlite",
     tableName,
+    ...(options.fields ? { fields: options.fields } : {}),
     maxParameters,
     async insert(rows, { tx }) {
       const keyed = rows.some((r) => r.idempotencyKey !== null && r.idempotencyKey !== undefined);
@@ -166,7 +174,7 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
     },
     configure(next) {
       schema = next;
-      table = auditTable(provider, tableName, next.fields) as Table;
+      table = auditTable(provider, tableName, next.fields, options.fields) as Table;
       pluginTables.clear();
     },
     async readAfter({ after, limit }) {
@@ -253,7 +261,13 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
       return deleted > 0;
     },
     schema: {
-      generate: ({ tableName: name }) => generateDrizzleSchema({ provider, tableName: name, schema }),
+      generate: ({ tableName: name }) =>
+        generateDrizzleSchema({
+          provider,
+          tableName: name,
+          schema,
+          ...(options.fields ? { fields: options.fields } : {}),
+        }),
       provider,
     },
   });
