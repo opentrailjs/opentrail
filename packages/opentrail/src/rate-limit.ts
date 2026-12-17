@@ -1,4 +1,5 @@
 import { bridgedIp } from "./client-ip";
+import { BASE_ERROR_CODES } from "./error-codes";
 import type { Logger } from "./plugin";
 import type { PluginRateLimitRule, RateLimitOptions, RateLimitRule, RateLimitStorage } from "./rate-limit-config";
 import { ipBytes, readClientIp } from "./request";
@@ -217,7 +218,7 @@ export function createRateLimiter(
     if (allowed) return undefined;
     const seconds = String(Math.max(1, Math.ceil(retryAfter ?? rule.window)));
     return Response.json(
-      { error: { code: "TOO_MANY_REQUESTS", message: "Too many requests. Please try again later." } },
+      { error: { code: "TOO_MANY_REQUESTS", message: BASE_ERROR_CODES.TOO_MANY_REQUESTS.message } },
       { status: 429, headers: { "retry-after": seconds, "x-retry-after": seconds } },
     );
   };

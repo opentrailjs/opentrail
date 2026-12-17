@@ -6,6 +6,7 @@ import type {
   CheckpointRunOptions,
   VerifyReport,
 } from "./checkpoint";
+import { BASE_ERROR_CODES } from "./error-codes";
 
 type CheckpointPrune = Pick<ReturnType<typeof import("./checkpoint").createCheckpoints>, "prune">;
 
@@ -35,7 +36,14 @@ import { generateId, idTimestamp, isEventId } from "./id";
 import { checkTrustedOrigins, type TrustedOrigins } from "./origins-config";
 import type { EraseOptions, EraseResult, RewrapResult } from "./personal-data";
 import { ERASE_ACTION, type PersonalDataOptions, resolvePersonalDataOptions } from "./personal-data-config";
-import type { Duration, Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
+import type {
+  Duration,
+  InferPluginErrorCodes,
+  InferPluginTypes,
+  Logger,
+  OpentrailContext,
+  OpentrailPlugin,
+} from "./plugin";
 import {
   CONTEXT_HEADER,
   type ContextBinding,
@@ -466,8 +474,13 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
    */
   decrypt<A extends string>(events: AuditEvent<A>[]): Promise<AuditEvent<A>[]>;
   readonly options: O;
-  /** Types only: `typeof audit.$Infer.Event`. */
-  readonly $Infer: { Event: AuditEvent<ActionName<O>>; Action: ActionName<O> };
+  /** Types only: `typeof audit.$Infer.Event`, and the types every plugin's `$Infer` adds. */
+  readonly $Infer: { Event: AuditEvent<ActionName<O>>; Action: ActionName<O> } & InferPluginTypes<O>;
+  /**
+   * Every error code `audit.handler` answers with, as Better Auth's: its own
+   * and every plugin's, its own winning when a plugin uses the same name.
+   */
+  readonly $ERROR_CODES: InferPluginErrorCodes<O> & typeof BASE_ERROR_CODES;
 }
 
 const SYSTEM_ACTOR: Actor = { type: "system", id: "system" };
@@ -616,7 +629,14 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     return signer;
   }
 
-  const pluginCtx: OpentrailContext = { options, adapter, context: () => store.get(), logger };
+  const pluginCtx: OpentrailContext = {
+    options,
+    adapter,
+    context: () => store.get(),
+    logger,
+    getPlugin: (id: string) => plugins.find((p) => p.id === id) as never,
+    hasPlugin: (id) => plugins.some((p) => p.id === id),
+  };
   const schema = opentrailSchema(options);
   adapter.configure?.(schema);
   checkRateLimitAdapter(options.rateLimit, adapter);
@@ -1100,6 +1120,11 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     decrypt: async (events) => (await requirePersonalData("decrypt()")).decrypt(events),
     options,
     $Infer: {} as Opentrail<O>["$Infer"],
+    $ERROR_CODES: Object.assign(
+      {},
+      ...plugins.map((p) => p.$ERROR_CODES ?? {}),
+      BASE_ERROR_CODES,
+    ) as Opentrail<O>["$ERROR_CODES"],
   };
   return audit;
 }

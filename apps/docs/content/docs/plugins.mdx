@@ -40,6 +40,9 @@ opentrail({ database, plugins: [region("eu-west")] });
 | `rateLimit`    | [Rate limit](/docs/security#rate-limiting) rules for the plugin's paths. See [Requests and responses](#requests-and-responses) |
 | `onRequest`    | Runs on each request to `audit.handler`, and can answer it or change it. See [Requests and responses](#requests-and-responses) |
 | `onResponse`   | Runs on each answer of `audit.handler`, and can change it                       |
+| `$ERROR_CODES` | The plugin's error codes, from `defineErrorCodes`. See [Errors](#errors)         |
+| `options`      | The plugin's own settings, read with `ctx.getPlugin(id)`. See [Options and types](#options-and-types) |
+| `$Infer`       | Types the plugin adds to `audit.$Infer`                                         |
 
 Redaction runs after every `before` hook, so a plugin can't put a secret back into an event.
 
@@ -77,7 +80,70 @@ A request goes through, in order:
 
 A plugin's rate limit rule applies to the paths its `pathMatcher` takes. When several plugins have a rule for a path, the first plugin's wins. Plugin rules come over the built-in rule for `/export` and under the app's `rateLimit.customRules`, so the app always has the last word.
 
-An error thrown in `onRequest` or `onResponse` answers 500 and is logged.
+An error thrown in `onRequest` or `onResponse` answers 500 and is logged, unless it is an `APIError`.
+
+## Errors
+
+A plugin's routes, `onRequest` and `onResponse` answer with an error by throwing an `APIError`, as in Better Auth. Declare the plugin's codes with `defineErrorCodes`, in UPPER_SNAKE_CASE, and list them in `$ERROR_CODES`:
+
+```ts
+import { APIError, defineErrorCodes, definePlugin } from "opentrail";
+
+export const STATS_ERRORS = defineErrorCodes({
+  STATS_DISABLED: "Stats are off for this team.",
+});
+
+export const stats = definePlugin({
+  id: "stats",
+  $ERROR_CODES: STATS_ERRORS,
+  endpoints: {
+    counts: {
+      path: "/stats/counts",
+      handler: ({ scope }) => {
+        if (!statsEnabled(scope)) throw new APIError("FORBIDDEN", STATS_ERRORS.STATS_DISABLED);
+        return countEvents();
+      },
+    },
+  },
+});
+```
+
+The handler answers `403 { "error": { "code": "STATS_DISABLED", "message": "Stats are off for this team." } }`, the same shape as its own errors, and doesn't log it as a failure. `APIError` takes a status by name (`"BAD_REQUEST"`, `"UNAUTHORIZED"`, `"NOT_FOUND"`, `"CONFLICT"`, `"TOO_MANY_REQUESTS"`, `"SERVICE_UNAVAILABLE"` and the others) or as a number from 400 to 599, and `{ headers }` as a third argument.
+
+`audit.$ERROR_CODES` has every code the handler can answer with, typed: its own (see [the feed](/docs/feed#errors)) and every plugin's. When a plugin uses one of the handler's names, such as `FORBIDDEN`, the handler's wins, as in Better Auth.
+
+## Options and types
+
+A plugin keeps its own settings in `options`. Other plugins and your code find it with `getPlugin` on the context every hook gets, and `hasPlugin` tells whether it is there:
+
+```ts
+export const stats = (options: { window: number }) => definePlugin({ id: "stats", options /* ... */ });
+
+const exporter = definePlugin({
+  id: "exporter",
+  init(ctx) {
+    const window = ctx.getPlugin<ReturnType<typeof stats>>("stats")?.options.window;
+  },
+});
+```
+
+A plugin's package can type `getPlugin` for everyone, as Better Auth's plugin registry does:
+
+```ts
+declare module "opentrail" {
+  interface OpentrailPluginRegistry {
+    stats: ReturnType<typeof stats>;
+  }
+}
+```
+
+`$Infer` adds types to `audit.$Infer`, next to `Event` and `Action`. It is read for types only:
+
+```ts
+export const stats = definePlugin({ id: "stats", $Infer: { Counts: {} as { action: string; count: number } } });
+
+type Counts = typeof audit.$Infer.Counts;
+```
 
 ## Columns and tables
 

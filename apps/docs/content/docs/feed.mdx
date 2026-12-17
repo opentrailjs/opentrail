@@ -33,6 +33,23 @@ See [Frameworks](/docs/frameworks) for each one. To call the feed from a page on
 
 `/feed` takes `targetType` with `targetId`, `actorId`, `actorType`, `action` (repeat for several), `organizationId`, `traceId`, `outcome` (`success` or `failure`), `search` (up to 100 characters, see [Search](/docs/explorer#search)), `from`, `to`, `limit` (1 to 100) and `cursor`. `action` can be repeated up to 50 times. `from` and `to` must be ISO 8601: a date such as `2026-12-01`, or a date and time with `Z` or an offset, such as `2026-12-01T09:00:00Z`. `/export` takes the same filters. `basePath` defaults to `/api/audit`. Set it in `opentrail()` to mount the feed somewhere else.
 
+## Errors
+
+An error answers `{ "error": { "code": "...", "message": "..." } }`. The codes, also in `audit.$ERROR_CODES` with a plugin's own:
+
+| Code | Status | When |
+| --- | --- | --- |
+| `INVALID_QUERY` | 400 | A filter that isn't valid. The message says which |
+| `INVALID_CURSOR` | 400 | A cursor that this feed didn't give |
+| `FORBIDDEN` | 403 | `authorize` refused the request |
+| `INVALID_ORIGIN`, `MISSING_OR_NULL_ORIGIN` | 403 | A request with cookies from another site. See [Requests from other sites](/docs/security#requests-from-other-sites) |
+| `NOT_FOUND` | 404 | No such route, or no such event |
+| `METHOD_NOT_ALLOWED` | 405 | A route that doesn't take this method |
+| `TOO_MANY_REQUESTS` | 429 | The [rate limit](/docs/security#rate-limiting), with `Retry-After` |
+| `INTERNAL_ERROR` | 500 | Something failed while answering. The cause goes to your `logger` |
+
+Check `error.code`, not the message, which can say more than the one in `$ERROR_CODES`.
+
 ## Who can read what
 
 The handler answers 403 to every request until you pass `authorize`. Your function sees the request and the query, and returns what this person may read:

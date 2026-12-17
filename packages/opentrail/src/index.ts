@@ -29,6 +29,7 @@ export type {
 export { isRejected, type RejectedError, rejected } from "./delivery-errors";
 export type { DeliveryHealth, DeliveryHealthOptions, SinkHealth, SinkHealthStatus } from "./delivery-health";
 export { parseDuration } from "./duration";
+export { APIError, type APIErrorStatus, BASE_ERROR_CODES, defineErrorCodes, type RawError } from "./error-codes";
 export { OpentrailError, type OpentrailErrorCode } from "./errors";
 export type { ExportFormat } from "./export";
 export type {
@@ -75,11 +76,14 @@ export {
   type Duration,
   definePlugin,
   type EventFormat,
+  type InferPluginErrorCodes,
+  type InferPluginTypes,
   type Logger,
   type OnRequestResult,
   type OnResponseResult,
   type OpentrailContext,
   type OpentrailPlugin,
+  type OpentrailPluginRegistry,
   type OpentrailSink,
 } from "./plugin";
 export {

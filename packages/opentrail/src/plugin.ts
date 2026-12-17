@@ -1,3 +1,4 @@
+import type { RawError } from "./error-codes";
 import type { OpentrailEndpoint } from "./handler";
 import type { OpentrailOptions } from "./opentrail";
 import type { PluginRateLimitRule } from "./rate-limit-config";
@@ -10,7 +11,30 @@ export interface OpentrailContext {
   /** The current request context, if any. */
   context(): RequestContext | undefined;
   logger: Logger;
+  /**
+   * A plugin by id, as Better Auth's `getPlugin`. Typed from
+   * `OpentrailPluginRegistry` when the plugin's package adds itself there, or
+   * by the type you give: `ctx.getPlugin<ReturnType<typeof stats>>("stats")`.
+   */
+  getPlugin<K extends keyof OpentrailPluginRegistry>(id: K): OpentrailPluginRegistry[K] | undefined;
+  getPlugin<P extends OpentrailPlugin = OpentrailPlugin>(id: string): P | undefined;
+  /** Whether a plugin with this id is in `plugins`. */
+  hasPlugin(id: string): boolean;
 }
+
+/**
+ * Plugins by id, for `getPlugin`'s types. A plugin's package adds itself:
+ *
+ * ```ts
+ * declare module "opentrail" {
+ *   interface OpentrailPluginRegistry {
+ *     stats: ReturnType<typeof stats>;
+ *   }
+ * }
+ * ```
+ */
+// biome-ignore lint/suspicious/noEmptyInterface: plugin packages add to it by declaration merging.
+export interface OpentrailPluginRegistry {}
 
 export interface Logger {
   warn(message: string, ...args: unknown[]): void;
@@ -137,7 +161,17 @@ export interface OpentrailPlugin {
     response: Response,
     ctx: OpentrailContext,
   ): OnResponseResult | void | Promise<OnResponseResult> | Promise<void>;
-  /** Extra types for the client. */
+  /**
+   * The plugin's own options, as Better Auth's: other plugins and your code
+   * read them with `getPlugin(id).options`, typed.
+   */
+  options?: Record<string, unknown>;
+  /**
+   * The error codes the plugin's routes answer with, made with
+   * `defineErrorCodes`. `audit.$ERROR_CODES` has them, with the handler's own.
+   */
+  $ERROR_CODES?: Record<string, RawError>;
+  /** Types the plugin adds to `audit.$Infer`, such as `{ Counts: {} as Counts }`. Types only. */
   $Infer?: Record<string, unknown>;
 }
 
@@ -156,3 +190,18 @@ export interface OpentrailPlugin {
 export function definePlugin<const P extends OpentrailPlugin>(plugin: P): P {
   return plugin;
 }
+
+type UnionToIntersection<U> = (U extends unknown ? (x: U) => void : never) extends (x: infer I) => void ? I : never;
+
+/** The plugins in options, as a union. */
+type PluginOf<O> = O extends { plugins?: readonly (infer P)[] } ? P : never;
+
+/** Every plugin's `$ERROR_CODES`, together. */
+export type InferPluginErrorCodes<O> = UnionToIntersection<
+  PluginOf<O> extends infer P ? (P extends { $ERROR_CODES: infer E } ? E : never) : never
+>;
+
+/** Every plugin's `$Infer`, together, as Better Auth's `InferPluginTypes`. */
+export type InferPluginTypes<O> = UnionToIntersection<
+  PluginOf<O> extends infer P ? (P extends { $Infer: infer I } ? I : never) : never
+>;

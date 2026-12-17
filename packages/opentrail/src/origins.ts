@@ -1,3 +1,4 @@
+import { BASE_ERROR_CODES } from "./error-codes";
 import type { TrustedOrigins } from "./origins-config";
 
 /** A pattern's host part as a regular expression: `*` is one or more labels. */
@@ -69,7 +70,7 @@ export function createOriginGuard(trusted: TrustedOrigins | undefined, disableCS
       const header = request.headers.get("origin") ?? request.headers.get("referer");
       const origin = originOf(header);
       if (!origin) {
-        return refused("MISSING_OR_NULL_ORIGIN", "A request with cookies needs an Origin or Referer header.");
+        return refused("MISSING_OR_NULL_ORIGIN", BASE_ERROR_CODES.MISSING_OR_NULL_ORIGIN.message);
       }
       if (await isTrusted(origin, request)) return undefined;
       return refused("INVALID_ORIGIN", `Requests from ${origin.origin} aren't trusted. Add it to trustedOrigins.`);

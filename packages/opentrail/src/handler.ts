@@ -1,5 +1,6 @@
 import type { ActionMap } from "./actions";
 import { bridgedIp, setBridgedIp } from "./client-ip";
+import { APIError, BASE_ERROR_CODES } from "./error-codes";
 import { OpentrailError } from "./errors";
 import type { ExportFile } from "./export";
 import { type HiddenField, hideFields, toHide } from "./hide";
@@ -540,7 +541,7 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
     return toScope(await deps.authorize(request, query));
   }
 
-  const forbidden = () => errorResponse(403, "FORBIDDEN", "Not allowed to read these audit events.");
+  const forbidden = () => errorResponse(403, "FORBIDDEN", BASE_ERROR_CODES.FORBIDDEN.message);
 
   /**
    * Parses the query and asks `authorize`. A refused request gets 403 even
@@ -700,12 +701,14 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
   }
 
   function failed(error: unknown): Response {
+    // A plugin meant it: answer as it says, without a warning.
+    if (APIError.is(error)) return errorResponse(error.status, error.code, error.message, error.headers);
     if (error instanceof BadRequest) return errorResponse(400, "INVALID_QUERY", error.message);
     if (error instanceof OpentrailError && (error.code === "INVALID_QUERY" || error.code === "INVALID_CURSOR")) {
       return errorResponse(400, error.code, error.message.replace(/^\[opentrail\] /, ""));
     }
     deps.logger.warn("[opentrail] audit.handler failed.", error);
-    return errorResponse(500, "INTERNAL_ERROR", "Something went wrong reading audit events.");
+    return errorResponse(500, "INTERNAL_ERROR", BASE_ERROR_CODES.INTERNAL_ERROR.message);
   }
 
   return async (request) => {
