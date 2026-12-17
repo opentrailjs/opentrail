@@ -1,6 +1,6 @@
 import { bridgedIp } from "./client-ip";
 import type { Logger } from "./plugin";
-import type { RateLimitOptions, RateLimitRule, RateLimitStorage } from "./rate-limit-config";
+import type { PluginRateLimitRule, RateLimitOptions, RateLimitRule, RateLimitStorage } from "./rate-limit-config";
 import { ipBytes, readClientIp } from "./request";
 import { DEFAULT_RATE_LIMIT_TABLE } from "./schema";
 import type { OpentrailAdapter } from "./types";
@@ -169,6 +169,7 @@ export function createRateLimiter(
   options: RateLimitOptions | undefined,
   logger: Logger,
   database?: OpentrailAdapter,
+  plugins: readonly { rateLimit?: readonly PluginRateLimitRule[] }[] = [],
 ): RateLimiter | undefined {
   const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
   if (!(options?.enabled ?? env?.NODE_ENV === "production")) return undefined;
@@ -184,6 +185,14 @@ export function createRateLimiter(
 
   async function ruleFor(request: Request, path: string): Promise<RateLimitRule | false> {
     let rule: RateLimitRule = BUILT_IN[path] ?? base;
+    // The first plugin with a rule for the path, as Better Auth.
+    for (const plugin of plugins) {
+      const match = plugin.rateLimit?.find((r) => r.pathMatcher(path));
+      if (match) {
+        rule = { window: match.window, max: match.max };
+        break;
+      }
+    }
     const match = custom.find((c) => c.test.test(path));
     if (!match) return rule;
     const chosen = typeof match.rule === "function" ? await match.rule(request, rule) : match.rule;

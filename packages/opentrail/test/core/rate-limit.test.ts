@@ -2,9 +2,9 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
+import type { PluginRateLimitRule, RateLimitOptions, RateLimitStorage, TrustedOrigins } from "../../src/index";
 import { toNodeHandler } from "../../src/node";
 import { type OpentrailOptions, opentrail } from "../../src/opentrail";
-import type { RateLimitOptions } from "../../src/rate-limit-config";
 import { opentrailSchema, rateLimitTable } from "../../src/schema";
 import { checkDeleteRow, checkSharedCount, pingPlugin } from "./rate-limit-checks";
 
@@ -166,6 +166,15 @@ describe("rate limiting", () => {
     const options = () => from("203.0.113.5", "/feed", { method: "OPTIONS" });
     expect(await statuses(audit, options, 3)).toEqual([204, 204, 204]);
     expect((await audit.handler(from("203.0.113.5"))).status).toBe(200);
+  });
+
+  it("exports its types, and the origin type, from opentrail", () => {
+    const customStorage: RateLimitStorage = { consume: async () => ({ allowed: true, retryAfter: null }) };
+    const options: RateLimitOptions = { customStorage, customRules: { "/feed": false } };
+    const rule: PluginRateLimitRule = { pathMatcher: (path) => path === "/stats", window: 60, max: 5 };
+    const trusted: TrustedOrigins = ["https://admin.example.com"];
+    expect(() => opentrail({ database: memoryAdapter(), rateLimit: options, trustedOrigins: trusted })).not.toThrow();
+    expect(rule.pathMatcher("/stats")).toBe(true);
   });
 
   it("refuses rateLimit options that make no sense", () => {

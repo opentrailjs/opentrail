@@ -46,7 +46,12 @@ import {
   type HeaderSource,
   readContextHeader,
 } from "./propagation";
-import { checkRateLimitAdapter, checkRateLimitOptions, type RateLimitOptions } from "./rate-limit-config";
+import {
+  checkPluginRateLimits,
+  checkRateLimitAdapter,
+  checkRateLimitOptions,
+  type RateLimitOptions,
+} from "./rate-limit-config";
 import { createRedactor, type RedactOptions } from "./redact";
 import { requestContext, truncateIp } from "./request";
 import type { Holds, PruneOptions, PruneReport } from "./retention";
@@ -592,6 +597,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   refuseReplacedSecrets(options);
   checkTrustedOrigins(options.trustedOrigins);
   checkRateLimitOptions(options.rateLimit);
+  checkPluginRateLimits(options.plugins ?? []);
   const secrets = resolveSecret(options.secret);
   const redactor = createRedactor(options.redact, secrets?.[0]);
   const ipMode = options.ip ?? "full";

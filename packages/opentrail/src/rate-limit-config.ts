@@ -22,6 +22,11 @@ export type RateLimitCustomRule =
       current: RateLimitRule,
     ) => RateLimitRule | false | null | undefined | Promise<RateLimitRule | false | null | undefined>);
 
+/** A plugin's rule: the limit for the paths `pathMatcher` takes, relative to `basePath`. */
+export interface PluginRateLimitRule extends RateLimitRule {
+  pathMatcher(path: string): boolean;
+}
+
 /** A store of your own, such as Redis: one atomic call per request. */
 export interface RateLimitStorage {
   consume(key: string, rule: RateLimitRule): Promise<{ allowed: boolean; retryAfter: number | null }>;
@@ -108,5 +113,30 @@ export function checkRateLimitAdapter(options: RateLimitOptions | undefined, ada
       "CONFIG",
       `The "${a.id}" adapter can't keep rate limit counts: it needs getRow, insertRow, updateRow, deleteRow and readRows. Use storage: "memory" or customStorage.`,
     );
+  }
+}
+
+/** Checks the plugins' `rateLimit` rules when `opentrail()` starts. */
+export function checkPluginRateLimits(plugins: readonly { id: string; rateLimit?: unknown }[]): void {
+  for (const { id, rateLimit } of plugins) {
+    if (rateLimit === undefined) continue;
+    if (!Array.isArray(rateLimit)) {
+      throw new OpentrailError("CONFIG", `Plugin "${id}": rateLimit must be a list of { pathMatcher, window, max }.`);
+    }
+    rateLimit.forEach((rule: Partial<PluginRateLimitRule> | null, i) => {
+      const ok =
+        typeof rule?.pathMatcher === "function" &&
+        typeof rule.window === "number" &&
+        rule.window > 0 &&
+        Number.isFinite(rule.window) &&
+        Number.isInteger(rule.max) &&
+        (rule.max as number) >= 1;
+      if (!ok) {
+        throw new OpentrailError(
+          "CONFIG",
+          `Plugin "${id}": rateLimit[${i}] needs a pathMatcher function, a window in seconds above 0 and a max of 1 or more, a whole number.`,
+        );
+      }
+    });
   }
 }

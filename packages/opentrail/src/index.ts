@@ -60,6 +60,7 @@ export {
   type WithHeadersOptions,
   type WriteOptions,
 } from "./opentrail";
+export type { TrustedOrigins } from "./origins-config";
 export type { EraseOptions, EraseResult, PersonalPart, RewrapResult } from "./personal-data";
 export {
   DEFAULT_KEY_TABLE,
@@ -75,6 +76,8 @@ export {
   definePlugin,
   type EventFormat,
   type Logger,
+  type OnRequestResult,
+  type OnResponseResult,
   type OpentrailContext,
   type OpentrailPlugin,
   type OpentrailSink,
@@ -86,6 +89,13 @@ export {
   type HeaderValue,
   parseTraceparent,
 } from "./propagation";
+export type {
+  PluginRateLimitRule,
+  RateLimitCustomRule,
+  RateLimitOptions,
+  RateLimitRule,
+  RateLimitStorage,
+} from "./rate-limit-config";
 export { createRedactor, DEFAULT_REDACT_KEYS, REDACTED, type RedactKey, type RedactOptions } from "./redact";
 export { type ClientIp, headersContext, type RequestContextOptions, requestContext, truncateIp } from "./request";
 export type { Holds, LegalHold, LegalHoldInput, PruneOptions, PruneReport } from "./retention";
@@ -102,9 +112,11 @@ export {
   columnName,
   DEFAULT_DEAD_LETTER_TABLE,
   DEFAULT_DELIVERY_TABLE,
+  DEFAULT_RATE_LIMIT_TABLE,
   deadLetterTable,
   deliveryTable,
   opentrailSchema,
+  rateLimitTable,
 } from "./schema";
 export { MAX_SEARCH_LENGTH, SEARCH_FIELDS, searchPattern } from "./search";
 export { fromStoredEvent, toStoredEvent } from "./stored";

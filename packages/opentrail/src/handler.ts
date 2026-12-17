@@ -1,4 +1,5 @@
 import type { ActionMap } from "./actions";
+import { bridgedIp, setBridgedIp } from "./client-ip";
 import { OpentrailError } from "./errors";
 import type { ExportFile } from "./export";
 import { type HiddenField, hideFields, toHide } from "./hide";
@@ -471,7 +472,34 @@ export function normalizeBasePath(basePath: string | undefined): string {
 export function createHandler(deps: HandlerDeps): (request: Request) => Promise<Response> {
   let warnedNoAuthorize = false;
   const origins = createOriginGuard(deps.trustedOrigins, deps.disableCSRFCheck ?? false);
-  const limiter = createRateLimiter(deps.rateLimit, deps.logger, deps.database);
+  const limiter = createRateLimiter(deps.rateLimit, deps.logger, deps.database, deps.plugins);
+
+  /** The plugins' onRequest, in order: an answer, or the request to route. */
+  async function pluginRequest(request: Request): Promise<{ response: Response } | { request: Request }> {
+    let current = request;
+    for (const plugin of deps.plugins) {
+      if (!plugin.onRequest) continue;
+      const out = await plugin.onRequest(current, deps.pluginCtx);
+      if (out && "response" in out) return { response: out.response };
+      if (out && "request" in out) {
+        // A request the plugin made has no address from the Node bridge: keep the one it had.
+        if (!bridgedIp(out.request)) setBridgedIp(out.request, bridgedIp(current));
+        current = out.request;
+      }
+    }
+    return { request: current };
+  }
+
+  /** The plugins' onResponse, in order, each seeing the one before's change. */
+  async function pluginResponse(response: Response): Promise<Response> {
+    let current = response;
+    for (const plugin of deps.plugins) {
+      if (!plugin.onResponse) continue;
+      const out = await plugin.onResponse(current, deps.pluginCtx);
+      if (out && "response" in out) current = out.response;
+    }
+    return current;
+  }
 
   /** The request's path under basePath, or `undefined` outside it. */
   function under(request: Request): string | undefined {
@@ -685,7 +713,19 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
     let response: Response;
     try {
       corsOrigin = await origins.corsOrigin(request);
-      response = (await limited(request)) ?? (await origins.check(request)) ?? (await route(request, corsOrigin));
+      // As Better Auth: the rate limit, the plugins' onRequest, then the origin check and the route.
+      const limit = await limited(request);
+      const before = limit ? { response: limit } : await pluginRequest(request);
+      if ("response" in before) response = before.response;
+      else {
+        let answer: Response;
+        try {
+          answer = (await origins.check(before.request)) ?? (await route(before.request, corsOrigin));
+        } catch (error) {
+          answer = failed(error);
+        }
+        response = await pluginResponse(answer);
+      }
     } catch (error) {
       response = failed(error);
     }

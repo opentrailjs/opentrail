@@ -1,5 +1,6 @@
 import type { OpentrailEndpoint } from "./handler";
 import type { OpentrailOptions } from "./opentrail";
+import type { PluginRateLimitRule } from "./rate-limit-config";
 import type { AuditEvent, FieldDef, OpentrailAdapter, RequestContext, StoredEvent, TableDef } from "./types";
 
 /** What plugins get to work with. */
@@ -74,6 +75,12 @@ export interface EventFormat<T = unknown> {
 /** Milliseconds, or text such as `"500ms"`, `"5s"`, `"1m"`, `"1h"` or `"1d"`. */
 export type Duration = number | `${number}${"ms" | "s" | "m" | "h" | "d"}`;
 
+/** What `onRequest` returns: an answer, a changed request, or `undefined` to go on. */
+export type OnRequestResult = { response: Response } | { request: Request } | undefined;
+
+/** What `onResponse` returns: a changed response, or `undefined` to keep it. */
+export type OnResponseResult = { response: Response } | undefined;
+
 /**
  * A plain object with an id and optional hooks, like a Better Auth plugin.
  * Plugins run in the order they are listed.
@@ -103,6 +110,33 @@ export interface OpentrailPlugin {
   };
   /** Routes served by `audit.handler`. Each one passes the app's `authorize` first. */
   endpoints?: Record<string, OpentrailEndpoint>;
+  /**
+   * Rate limit rules for paths under `basePath`, as Better Auth's: the first
+   * plugin with a rule whose `pathMatcher` takes the path sets its limit,
+   * over the built-in rules and under the app's `rateLimit.customRules`.
+   */
+  rateLimit?: readonly PluginRateLimitRule[];
+  /**
+   * Runs on each request to `audit.handler`, in plugin order: after the rate
+   * limit, before the origin check and the route. Return `{ response }` to
+   * answer in place of the handler (the plugins after this one don't run),
+   * `{ request }` to change the request for the plugins after this one and
+   * the route, or nothing.
+   */
+  onRequest?(
+    request: Request,
+    ctx: OpentrailContext,
+  ): OnRequestResult | void | Promise<OnRequestResult> | Promise<void>;
+  /**
+   * Runs on each answer from the origin check and the routes, errors
+   * included, in plugin order. Return `{ response }` to change it: the
+   * plugins after this one see the change. A 429 from the rate limit and an
+   * answer from `onRequest` don't come here, as in Better Auth.
+   */
+  onResponse?(
+    response: Response,
+    ctx: OpentrailContext,
+  ): OnResponseResult | void | Promise<OnResponseResult> | Promise<void>;
   /** Extra types for the client. */
   $Infer?: Record<string, unknown>;
 }

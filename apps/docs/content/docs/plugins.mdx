@@ -37,10 +37,47 @@ opentrail({ database, plugins: [region("eu-west")] });
 | `schema`       | Extra columns on the event table. Set them in `event.fields`                    |
 | `tables`       | Tables of the plugin's own, created by the CLI                                  |
 | `sink`         | Sends events somewhere after they commit. See [Sinks and delivery](/docs/delivery) |
+| `rateLimit`    | [Rate limit](/docs/security#rate-limiting) rules for the plugin's paths. See [Requests and responses](#requests-and-responses) |
+| `onRequest`    | Runs on each request to `audit.handler`, and can answer it or change it. See [Requests and responses](#requests-and-responses) |
+| `onResponse`   | Runs on each answer of `audit.handler`, and can change it                       |
 
 Redaction runs after every `before` hook, so a plugin can't put a secret back into an event.
 
 A route that reads events some other way than `queryEvents` should pass each one through `hideFields(event, scope.hide)`, exported from `opentrail`, before it sends them.
+
+## Requests and responses
+
+As in Better Auth, a plugin can step into every request `audit.handler` serves, and set the rate limit for its own paths:
+
+```ts
+export const stats = definePlugin({
+  id: "stats",
+  endpoints: { counts: { path: "/stats/counts", handler: ({ queryEvents }) => countEvents(queryEvents) } },
+  // The rate limit for the paths it matches, relative to basePath.
+  rateLimit: [{ pathMatcher: (path) => path.startsWith("/stats/"), window: 60, max: 20 }],
+  async onRequest(request) {
+    if (maintenance) return { response: Response.json({ error: "down" }, { status: 503 }) };
+    // Or change the request for the plugins after this one and the route:
+    // return { request: new Request(request, { headers }) };
+  },
+  async onResponse(response) {
+    const headers = new Headers(response.headers);
+    headers.set("x-served-by", "stats");
+    return { response: new Response(response.body, { status: response.status, headers }) };
+  },
+});
+```
+
+A request goes through, in order:
+
+1. The [rate limit](/docs/security#rate-limiting). A client over it gets 429 and goes no further.
+2. Each plugin's `onRequest`, in plugin order. `{ response }` answers the request, and the plugins after it don't run; `{ request }` passes a changed request on; nothing passes it on as it is.
+3. The [origin check](/docs/security#requests-from-other-sites), then the route, with `authorize`.
+4. Each plugin's `onResponse`, in plugin order, on the answer of step 3, errors included. `{ response }` changes it for the plugins after it. A 429 and an answer from `onRequest` don't come here.
+
+A plugin's rate limit rule applies to the paths its `pathMatcher` takes. When several plugins have a rule for a path, the first plugin's wins. Plugin rules come over the built-in rule for `/export` and under the app's `rateLimit.customRules`, so the app always has the last word.
+
+An error thrown in `onRequest` or `onResponse` answers 500 and is logged.
 
 ## Columns and tables
 
