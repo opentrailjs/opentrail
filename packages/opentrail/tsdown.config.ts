@@ -54,17 +54,19 @@ export default defineConfig([
     external: peers,
   },
   {
-    // The React entries import only types from the core and must start with
-    // "use client" for Next.js, so they are built on their own. Built together,
-    // the explorer shares the feed's client and hooks instead of a second copy.
-    entry: { react: "src/react/index.ts", explorer: "src/explorer/index.ts" },
+    // The browser entries import only types from the core, and the React ones
+    // must start with "use client" for Next.js, so they are built on their own.
+    // Built together, the React entries share opentrail/client and the hooks
+    // instead of a second copy.
+    entry: { client: "src/client/index.ts", react: "src/react/index.ts", explorer: "src/explorer/index.ts" },
     format: ["esm", "cjs"],
     dts: true,
     sourcemap: true,
     clean: false,
     platform: "neutral",
     external: peers,
-    banner: { js: '"use client";' },
+    // opentrail/client has no React: a Server Component may import it.
+    banner: ({ fileName }) => (/^(react|explorer)\.c?js$/.test(fileName) ? { js: '"use client";' } : undefined),
   },
   {
     entry: { cli: "src/cli/index.ts" },

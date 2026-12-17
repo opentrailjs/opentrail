@@ -7,6 +7,7 @@ export default defineConfig({
   // The registry components import the package by name, as an app does: test them against src.
   resolve: {
     alias: {
+      "opentrail/client": src("client/index.ts"),
       "opentrail/react": src("react/index.ts"),
       "opentrail/explorer": src("explorer/index.ts"),
     },

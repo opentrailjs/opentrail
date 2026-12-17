@@ -10,8 +10,9 @@ import { getMigrations } from "better-auth/db/migration";
 import { organization } from "better-auth/plugins/organization";
 import { defineActions, memoryAdapter, opentrail } from "opentrail";
 import { authActions, betterAuthContext, opentrailAudit } from "opentrail/better-auth";
+import { createOpentrailClient, OpentrailClientError } from "opentrail/client";
 import { withOpentrail } from "opentrail/next";
-import { createOpentrailClient, formatEvent, OpentrailClientError } from "opentrail/react";
+import { formatEvent } from "opentrail/react";
 
 const BASE = "http://localhost:3000";
 

@@ -57,7 +57,8 @@ For a first try without a database, use `memoryAdapter()` from `opentrail`.
 | `opentrail/s3`          | `s3Sink` and `archiveCheckpoints` for S3, R2 and MinIO                                                                                               |
 | `opentrail/metrics`     | `deliveryMetrics` for OpenTelemetry                                                                                                                  |
 | `opentrail/agent`       | `opentrailMcp`, `opentrailTools` and `auditTool` for AI agent tool calls                                                                             |
-| `opentrail/react`       | `createOpentrailClient`, `ActivityFeed` and `useActivity`                                                                                            |
+| `opentrail/client`      | `createOpentrailClient`, typed from your server, with client plugins                                                                                 |
+| `opentrail/react`       | `ActivityFeed` and `useActivity`, and the client                                                                                                     |
 | `opentrail/explorer`    | `LogExplorer` and `useLogExplorer`                                                                                                                   |
 | `opentrail/test-utils`  | The shared test suite every adapter passes                                                                                                           |
 

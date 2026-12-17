@@ -1,12 +1,12 @@
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import type { FeedClient } from "../client";
 import type { ActionMap, AuditEvent } from "../index";
-import type { OpentrailClient } from "../react/client";
 import { ChangeList, type MessageRenderer } from "../react/components";
 import { actorName, describeEvent, formatValue, humanize, targetName } from "../react/format";
 import { type ExplorerFilters, type UseLogExplorerOptions, useLogExplorer } from "./use-log-explorer";
 
 export interface LogExplorerProps extends Omit<UseLogExplorerOptions, "client"> {
-  client: OpentrailClient<string>;
+  client: FeedClient<string>;
   /**
    * Show a field to pick the organization, for admins whose `authorize`
    * returns `{ all: true }`. Leave it off for customers: their `authorize` returns

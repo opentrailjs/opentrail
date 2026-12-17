@@ -112,6 +112,8 @@ The handler answers `403 { "error": { "code": "STATS_DISABLED", "message": "Stat
 
 `audit.$ERROR_CODES` has every code the handler can answer with, typed: its own (see [the feed](/docs/feed#errors)) and every plugin's. When a plugin uses one of the handler's names, such as `FORBIDDEN`, the handler's wins, as in Better Auth.
 
+In the browser, the [client](/docs/client) calls a plugin's endpoints with `$fetch`, typed from the server. A plugin's package can also ship a [client plugin](/docs/client#client-plugins), which adds methods to the client and brings the plugin's codes to `client.$ERROR_CODES`. Keep the codes in a file the client plugin can import without the server plugin.
+
 ## Options and types
 
 A plugin keeps its own settings in `options`. Other plugins and your code find it with `getPlugin` on the context every hook gets, and `hasPlugin` tells whether it is there:

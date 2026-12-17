@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { DownloadedFile, FeedClient, FeedParams } from "../client";
 import type { ActionMap, ActorType, AuditEvent, Outcome } from "../index";
-import type { DownloadedFile, FeedParams, OpentrailClient } from "../react/client";
 import { humanize } from "../react/format";
 import { type UseActivityResult, useActivity } from "../react/use-activity";
 
@@ -74,7 +74,7 @@ export interface ActionOption {
 }
 
 export interface UseLogExplorerOptions {
-  client: OpentrailClient<string>;
+  client: FeedClient<string>;
   /** Filters to start with, e.g. from the page's URL. */
   defaultFilters?: ExplorerFilters;
   /** Called whenever the filters change, e.g. to keep them in the URL. */

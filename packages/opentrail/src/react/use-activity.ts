@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { FeedClient, FeedParams } from "../client";
+import { OpentrailClientError } from "../client";
 import type { ActionMap, AuditEvent } from "../index";
-import type { FeedParams, OpentrailClient } from "./client";
-import { OpentrailClientError } from "./client";
 
 export interface UseActivityOptions<A extends string = string> extends Omit<FeedParams<A>, "cursor"> {
-  client: OpentrailClient<A>;
+  client: FeedClient<A>;
   /** Poll for new events every this many milliseconds. Off by default. */
   refreshInterval?: number;
   /** Set to `false` to wait, e.g. until the user is known. Default `true`. */

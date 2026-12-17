@@ -4,9 +4,9 @@ import {
   type AuditEvent,
   ChangeList,
   describeEvent,
+  type FeedClient,
   type FeedParams,
   groupByTrace,
-  type OpentrailClient,
   RelativeTime,
   useActivity,
 } from "opentrail/react";
@@ -14,7 +14,7 @@ import {
 const cx = (...classes: (string | false | undefined)[]) => classes.filter(Boolean).join(" ");
 
 export interface ActivityFeedProps extends Omit<FeedParams, "cursor"> {
-  client: OpentrailClient;
+  client: FeedClient;
   /** Defaults to false when the feed is for one record. */
   showTarget?: boolean;
   refreshInterval?: number;

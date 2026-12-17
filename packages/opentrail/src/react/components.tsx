@@ -1,6 +1,6 @@
 import { type ReactNode, useEffect, useState } from "react";
+import type { FeedClient, FeedParams } from "../client";
 import type { ActionMap, AuditEvent, Changes } from "../index";
-import type { FeedParams, OpentrailClient } from "./client";
 import { describeEvent, formatValue, humanize, relativeTime, type Segment } from "./format";
 import { type ActivityGroup, groupByTrace } from "./trace";
 import { useActivity } from "./use-activity";
@@ -137,7 +137,7 @@ export function ActivityItem({
 }
 
 export interface ActivityFeedProps<A extends string = string> extends Omit<FeedParams<A>, "cursor"> {
-  client: OpentrailClient<A>;
+  client: FeedClient<A>;
   /**
    * Name the target in each sentence. Defaults to `false` when the feed is
    * filtered to one target, since the page already says which record it is.

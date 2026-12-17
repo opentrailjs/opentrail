@@ -1,19 +1,27 @@
-export type { ActionMap, AuditEvent, Changes } from "../index";
 export {
+  type AnyClientPlugin,
+  type ClientFetch,
   createOpentrailClient,
   type DownloadedFile,
   type DownloadParams,
   type EventResult,
+  type FeedClient,
   type FeedPage,
   type FeedParams,
+  type FetchOptions,
   feedSearchParams,
   type InferAction,
+  inferServer,
+  type Jsonify,
   type OpentrailClient,
   OpentrailClientError,
   type OpentrailClientOptions,
+  type OpentrailClientPlugin,
+  type PathParams,
   type RequestOptions,
   reviveEvent,
-} from "./client";
+} from "../client";
+export type { ActionMap, AuditEvent, Changes } from "../index";
 export {
   ActivityFeed,
   type ActivityFeedProps,

@@ -6,9 +6,9 @@ import {
   actorName,
   ChangeList,
   describeEvent,
+  type FeedClient,
   formatValue,
   humanize,
-  type OpentrailClient,
   targetName,
 } from "opentrail/react";
 import { useEffect, useId, useRef, useState } from "react";
@@ -16,7 +16,7 @@ import { useEffect, useId, useRef, useState } from "react";
 const cx = (...classes: (string | false | undefined)[]) => classes.filter(Boolean).join(" ");
 
 export interface LogExplorerProps extends Omit<UseLogExplorerOptions, "client"> {
-  client: OpentrailClient;
+  client: FeedClient;
   /** A field to pick the organization, for admins whose authorize returns { all: true }. */
   showOrganization?: boolean;
   className?: string;
