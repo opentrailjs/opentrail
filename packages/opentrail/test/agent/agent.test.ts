@@ -210,6 +210,28 @@ describe("auditTool", () => {
     expect(await events(audit)).toHaveLength(0);
   });
 
+  it("doesn't run the tool when it can't tell who is calling, and logs nothing", async () => {
+    const audit = make();
+    const down = () => {
+      throw new Error("directory down");
+    };
+    const options = [{ agent: down }, { agent: bot, onBehalfOf: down }, { agent: bot, organizationId: down }];
+    for (const more of options) {
+      const tool = vi.fn(() => "sent");
+      const send = auditTool(audit, "send_invoice", tool, more);
+      await expect(send(undefined)).rejects.toThrow("directory down");
+      expect(tool).not.toHaveBeenCalled();
+    }
+    // A function that falls back keeps the tool running.
+    const tool = vi.fn(() => "sent");
+    const lookup = async (): Promise<{ id: string }> => down();
+    const send = auditTool(audit, "send_invoice", tool, {
+      agent: async () => (await lookup().catch(() => undefined)) ?? { id: "unknown-agent" },
+    });
+    expect(await send(undefined)).toBe("sent");
+    expect((await events(audit)).map((e) => e.actor.id)).toEqual(["unknown-agent"]);
+  });
+
   it("uses the agent in the context as onBehalfOf's source when a user isn't set", async () => {
     const audit = make();
     const ping = auditTool(audit, "ping", () => "pong", { agent: { id: "sub-agent" } });

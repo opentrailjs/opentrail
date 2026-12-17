@@ -104,6 +104,18 @@ import { agentActions } from "opentrail/agent";
 const actions = defineActions({ ...agentActions, "invoice.sent": { target: "invoice" } });
 ```
 
+## When the agent can't be named
+
+Opentrail works out who is calling before the tool runs. If it can't, because no `agent` is given or found, or because your `agent`, `onBehalfOf` or `organizationId` function throws, the tool doesn't run: the call fails with that error, and nothing is logged. So no tool runs without a record of the agent that ran it.
+
+If a lookup can fail, such as one that reads the agent from a directory, catch its error and fall back, so the tool still runs and the log says so:
+
+```ts
+auditTool(audit, "send_invoice", sendInvoice, {
+  agent: async (call) => (await findAgent(call).catch(() => undefined)) ?? { id: "unknown-agent" },
+});
+```
+
 ## When a log write fails
 
 The call is logged after the tool ends. A failed write logs a warning to the `logger`, and the tool's result, or its error, goes back to the agent as usual. That holds with `onError: "throw"` too: the tool already ran, and an agent told the call failed would run it again.
