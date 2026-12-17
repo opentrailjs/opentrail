@@ -10,7 +10,7 @@ icon: Rss
 import { toNextJsHandler } from "opentrail/next";
 import { audit } from "@/lib/audit";
 
-export const { GET, POST, PATCH, PUT, DELETE } = toNextJsHandler(audit);
+export const { GET, POST, PATCH, PUT, DELETE, OPTIONS } = toNextJsHandler(audit);
 ```
 
 | Framework | Mount it with |
@@ -20,7 +20,7 @@ export const { GET, POST, PATCH, PUT, DELETE } = toNextJsHandler(audit);
 | Fastify   | `toFastifyHandler(audit)` from `opentrail/fastify` |
 | Hono, Bun, Deno, Workers | `audit.handler(request)` |
 
-See [Frameworks](/docs/frameworks) for each one.
+See [Frameworks](/docs/frameworks) for each one. To call the feed from a page on another origin, add that origin to [`trustedOrigins`](/docs/security#requests-from-other-sites).
 
 ## Routes
 

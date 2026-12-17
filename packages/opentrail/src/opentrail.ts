@@ -32,6 +32,7 @@ import type { ExportFormat } from "./export";
 import type { Authorize } from "./handler";
 import { hideFields } from "./hide";
 import { generateId, idTimestamp, isEventId } from "./id";
+import { checkTrustedOrigins, type TrustedOrigins } from "./origins";
 import type { EraseOptions, EraseResult, RewrapResult } from "./personal-data";
 import { ERASE_ACTION, type PersonalDataOptions, resolvePersonalDataOptions } from "./personal-data-config";
 import type { Duration, Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
@@ -96,6 +97,19 @@ export interface OpentrailOptions {
   authorize?: Authorize;
   /** Where `audit.handler` is mounted. Default `"/api/audit"`. */
   basePath?: string;
+  /**
+   * Origins other than the handler's own whose pages may send `POST`
+   * requests with cookies to `audit.handler` and read its answers, as in
+   * Better Auth: `"https://admin.example.com"`, `"*.example.com"` (any
+   * subdomain, any protocol) or `"https://*.example.com"`. Or a function of
+   * the request that returns them.
+   */
+  trustedOrigins?: TrustedOrigins;
+  /**
+   * Turns off the CSRF check: a `POST` with cookies from an origin that
+   * isn't trusted is let through. Only for a handler no browser can reach.
+   */
+  disableCSRFCheck?: boolean;
   /**
    * The app's secret, at least 32 characters. Default: `OPENTRAIL_SECRET`
    * from the environment. Every feature that needs a key derives its own
@@ -568,6 +582,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   const logger: Logger = options.logger ?? console;
   const store = createContextStore();
   refuseReplacedSecrets(options);
+  checkTrustedOrigins(options.trustedOrigins);
   const secrets = resolveSecret(options.secret);
   const redactor = createRedactor(options.redact, secrets?.[0]);
   const ipMode = options.ip ?? "full";
@@ -941,6 +956,8 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     (handler ??= import("./handler").then((m) =>
       m.createHandler({
         basePath: m.normalizeBasePath(options.basePath),
+        trustedOrigins: options.trustedOrigins,
+        disableCSRFCheck: options.disableCSRFCheck,
         authorize: options.authorize,
         actions: options.actions,
         plugins,

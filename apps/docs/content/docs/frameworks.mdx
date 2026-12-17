@@ -62,7 +62,7 @@ A small helper keeps this to one line per action. The [invoices example](https:/
 import { toNextJsHandler } from "opentrail/next";
 import { audit } from "@/lib/audit";
 
-export const { GET, POST, PATCH, PUT, DELETE } = toNextJsHandler(audit);
+export const { GET, POST, PATCH, PUT, DELETE, OPTIONS } = toNextJsHandler(audit);
 ```
 
 ## Hono

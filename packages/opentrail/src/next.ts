@@ -36,7 +36,7 @@ type RouteHandler = (request: Request) => Promise<Response>;
  * served by `audit.handler`, as Better Auth's `toNextJsHandler` does:
  *
  * ```ts
- * export const { GET, POST, PATCH, PUT, DELETE } = toNextJsHandler(audit);
+ * export const { GET, POST, PATCH, PUT, DELETE, OPTIONS } = toNextJsHandler(audit);
  * ```
  */
 export function toNextJsHandler(target: FetchHandler): {
@@ -45,7 +45,8 @@ export function toNextJsHandler(target: FetchHandler): {
   PATCH: RouteHandler;
   PUT: RouteHandler;
   DELETE: RouteHandler;
+  OPTIONS: RouteHandler;
 } {
   const handler = fetchHandler(target);
-  return { GET: handler, POST: handler, PATCH: handler, PUT: handler, DELETE: handler };
+  return { GET: handler, POST: handler, PATCH: handler, PUT: handler, DELETE: handler, OPTIONS: handler };
 }

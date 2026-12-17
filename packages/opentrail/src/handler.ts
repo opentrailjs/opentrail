@@ -2,6 +2,7 @@ import type { ActionMap } from "./actions";
 import { OpentrailError } from "./errors";
 import type { ExportFile } from "./export";
 import { type HiddenField, hideFields, toHide } from "./hide";
+import { createOriginGuard, preflight, type TrustedOrigins, withCors } from "./origins";
 import type { Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
 import type { Actor, ActorType, AuditEvent, Outcome } from "./types";
 
@@ -150,6 +151,8 @@ export interface FeedResponse {
 
 interface HandlerDeps {
   basePath: string;
+  trustedOrigins?: TrustedOrigins;
+  disableCSRFCheck?: boolean;
   authorize: Authorize | undefined;
   actions: ActionMap | undefined;
   plugins: readonly OpentrailPlugin[];
@@ -461,6 +464,7 @@ export function normalizeBasePath(basePath: string | undefined): string {
 /** Builds the `Request` to `Response` handler behind `audit.handler`. */
 export function createHandler(deps: HandlerDeps): (request: Request) => Promise<Response> {
   let warnedNoAuthorize = false;
+  const origins = createOriginGuard(deps.trustedOrigins, deps.disableCSRFCheck ?? false);
 
   async function authorizeRequest(request: Request, query: HandlerQuery): Promise<AccessScope | undefined> {
     if (!deps.authorize) {
@@ -508,7 +512,7 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
     return { query, scope };
   }
 
-  async function route(request: Request): Promise<Response> {
+  async function route(request: Request, corsOrigin: string | undefined): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "");
     if (deps.basePath !== "" && path !== deps.basePath && !path.startsWith(`${deps.basePath}/`)) {
@@ -516,6 +520,7 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
     }
     const sub = path.slice(deps.basePath.length) || "/";
     const method = request.method.toUpperCase();
+    if (method === "OPTIONS") return preflight(request, corsOrigin);
 
     if (sub === "/feed") {
       if (method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET.", { allow: "GET" });
@@ -633,16 +638,25 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
     return errorResponse(404, "NOT_FOUND", "Not found.");
   }
 
-  return async (request) => {
-    try {
-      return await route(request);
-    } catch (error) {
-      if (error instanceof BadRequest) return errorResponse(400, "INVALID_QUERY", error.message);
-      if (error instanceof OpentrailError && (error.code === "INVALID_QUERY" || error.code === "INVALID_CURSOR")) {
-        return errorResponse(400, error.code, error.message.replace(/^\[opentrail\] /, ""));
-      }
-      deps.logger.warn("[opentrail] audit.handler failed.", error);
-      return errorResponse(500, "INTERNAL_ERROR", "Something went wrong reading audit events.");
+  function failed(error: unknown): Response {
+    if (error instanceof BadRequest) return errorResponse(400, "INVALID_QUERY", error.message);
+    if (error instanceof OpentrailError && (error.code === "INVALID_QUERY" || error.code === "INVALID_CURSOR")) {
+      return errorResponse(400, error.code, error.message.replace(/^\[opentrail\] /, ""));
     }
+    deps.logger.warn("[opentrail] audit.handler failed.", error);
+    return errorResponse(500, "INTERNAL_ERROR", "Something went wrong reading audit events.");
+  }
+
+  return async (request) => {
+    let corsOrigin: string | undefined;
+    let response: Response;
+    try {
+      corsOrigin = await origins.corsOrigin(request);
+      response = (await origins.check(request)) ?? (await route(request, corsOrigin));
+    } catch (error) {
+      response = failed(error);
+    }
+    // Errors too, so the page on the other origin can read why.
+    return corsOrigin ? withCors(response, corsOrigin) : response;
   };
 }

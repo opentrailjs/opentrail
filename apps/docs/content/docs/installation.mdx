@@ -134,7 +134,7 @@ See [The feed endpoint](/docs/feed) for who can read what.
 import { toNextJsHandler } from "opentrail/next";
 import { audit } from "@/lib/audit";
 
-export const { GET, POST, PATCH, PUT, DELETE } = toNextJsHandler(audit);
+export const { GET, POST, PATCH, PUT, DELETE, OPTIONS } = toNextJsHandler(audit);
 ```
 
 </Step>

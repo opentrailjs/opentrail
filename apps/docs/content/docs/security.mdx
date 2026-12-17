@@ -29,6 +29,25 @@ Asking for one event by id outside those limits returns 404, the same as an id t
 
 Return `{ organizationId }` or `{ actorId }` for anything your customers can see. Return `{ all: true }` only where you have already checked that the user is one of your own admins.
 
+## Requests from other sites
+
+A `POST` to `audit.handler` that carries cookies, such as a [plugin endpoint](/docs/plugins) called from your app, must come from a page Opentrail trusts, as in Better Auth. Otherwise another site could make a signed-in person's browser send it. The handler reads the `Origin` header, or `Referer` without one, and answers 403 with `INVALID_ORIGIN` for an origin it doesn't trust, or `MISSING_OR_NULL_ORIGIN` for none.
+
+- The handler's own origin is always trusted, and so is a request the browser marks `Sec-Fetch-Site: same-origin`.
+- Requests without cookies, from your servers and scripts, aren't checked: `authorize` decides what they read.
+- Reads (`GET`) aren't checked either. A page on another site can't read the answers unless its origin is trusted.
+
+To let a page on another origin call the handler, such as an admin app on its own domain, list it:
+
+```ts
+opentrail({
+  // ...
+  trustedOrigins: ["https://admin.example.com", "*.example.com", "https://*.preview.example.com"],
+});
+```
+
+`*.example.com` trusts any subdomain on any protocol, and `https://*.example.com` only on https. `trustedOrigins` can also be a function of the request that returns the list. A trusted origin gets CORS headers: `OPTIONS` answers its preflight, and its pages can read the answers with cookies, including the `opentrail-next-cursor` header of an export. `disableCSRFCheck: true` turns the check off, for a handler no browser can reach.
+
 ## Secrets in events
 
 Redaction always runs, after every plugin, on `changes` and `metadata` at any depth. The default keys cover passwords, tokens, secrets, API and private keys, credentials, authorization headers, cookies, session ids, one-time codes, PINs, two-factor backup codes, card and bank account numbers, social security numbers and database connection strings, in any spelling: `accessToken`, `api_key`, `X-Api-Key`, `newpassword`. See [Concepts](/docs/concepts#redaction) for the list and how to add your own.

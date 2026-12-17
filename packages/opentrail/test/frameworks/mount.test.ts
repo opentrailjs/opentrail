@@ -87,7 +87,7 @@ describe("toNextJsHandler", () => {
     const audit = setup();
     await audit.log({ action: "invoice.created" });
     const route = toNextJsHandler(audit);
-    expect(Object.keys(route).sort()).toEqual(["DELETE", "GET", "PATCH", "POST", "PUT"]);
+    expect(Object.keys(route).sort()).toEqual(["DELETE", "GET", "OPTIONS", "PATCH", "POST", "PUT"]);
     const feed = await route.GET(new Request("http://app.test/api/audit/feed"));
     expect(await feed.json()).toMatchObject({ events: [{ action: "invoice.created" }] });
     const echoed = await route.POST(new Request("http://app.test/api/audit/echo", { method: "POST", body: '{"a":1}' }));
