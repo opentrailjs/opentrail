@@ -5,6 +5,7 @@ import { getTestInstance } from "better-auth/test";
 import { describe, expect, it, vi } from "vitest";
 import {
   type AuthAction,
+  accessByRole,
   authActions,
   betterAuthContext,
   type OpentrailAuditOptions,
@@ -575,6 +576,68 @@ describe("betterAuthContext", () => {
     const actor = await getActor(request);
     const event = await audit.withContext({ actor }, () => audit.log({ action: "invoice.updated" }));
     expect(event?.actor).toEqual({ type: "user", id: user.id, name: "Abebe" });
+  });
+});
+
+describe("accessByRole", () => {
+  it("reads by the person's role in the active organization, from a route of the app's own", async () => {
+    const t = await setup();
+    await t.signUp("abebe@example.com", "Abebe");
+    await t.signUp("sara@example.com", "Sara");
+    await t.signUp("hana@example.com", "Hana");
+    const abebe = await t.signIn("abebe@example.com");
+    const sara = await t.signIn("sara@example.com");
+    const hana = await t.signIn("hana@example.com");
+    const org = await t.auth.api.createOrganization({ body: { name: "Acme", slug: "acme" }, headers: abebe.headers });
+    const orgId = org?.id as string;
+    await t.auth.api.addMember({ body: { userId: sara.user.id, organizationId: orgId, role: "member" } });
+    await t.auth.api.setActiveOrganization({ body: { organizationId: orgId }, headers: abebe.headers });
+    await t.auth.api.setActiveOrganization({ body: { organizationId: orgId }, headers: sara.headers });
+
+    const feed = opentrail({
+      database: memoryAdapter(),
+      authorize: accessByRole(t.auth, { roles: { owner: "organization", member: "own" } }),
+    });
+    const others = await feed.log({
+      action: "user.signed_in",
+      actor: { type: "user", id: "u_x" },
+      organizationId: orgId,
+    });
+    const saras = await feed.log({
+      action: "user.signed_in",
+      actor: { type: "user", id: sara.user.id },
+      organizationId: orgId,
+    });
+    await feed.log({
+      action: "user.signed_in",
+      actor: { type: "user", id: sara.user.id },
+      organizationId: "org_other",
+    });
+    const ids = async (headers: Headers) => {
+      const res = await feed.handler(new Request("https://app.example/api/audit/feed", { headers }));
+      return res.status === 200
+        ? ((await res.json()) as { events: { id: string }[] }).events.map((e) => e.id)
+        : res.status;
+    };
+    expect(await ids(abebe.headers)).toEqual([saras?.id, others?.id]);
+    expect(await ids(sara.headers)).toEqual([saras?.id]);
+    // No organization, no session: nothing to read.
+    expect(await ids(hana.headers)).toBe(403);
+    expect(await ids(new Headers())).toBe(403);
+    // A role it doesn't list reads nothing.
+    const ownersOnly = opentrail({
+      database: memoryAdapter(),
+      authorize: accessByRole(t.auth, { roles: { owner: "organization" } }),
+    });
+    const res = await ownersOnly.handler(new Request("https://app.example/api/audit/feed", { headers: sara.headers }));
+    expect(res.status).toBe(403);
+  });
+
+  it("needs the organization() plugin, and roles it can read", () => {
+    const auth = { api: { getSession: async () => null } };
+    expect(() => accessByRole(auth, { roles: { owner: "organization" } })).toThrow(/organization\(\)/);
+    const withOrg = { api: { getSession: async () => null, getActiveMember: async () => null } };
+    expect(() => accessByRole(withOrg, { roles: { owner: "all" as never } })).toThrow(/organization" or "own/);
   });
 });
 

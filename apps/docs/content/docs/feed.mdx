@@ -162,6 +162,6 @@ authorize: async (request) => {
 
 `includeOnBehalfOf` adds what others did for them: an AI agent acting for them through [`opentrail/agent`](/docs/agents), or an admin impersonating them. Those events have their id as `actor.onBehalfOf`, and the actor is still the agent or the admin, so the page says who did it. A request can't add it: `?includeOnBehalfOf=true` only narrows inside what `authorize` allowed.
 
-With Better Auth, `ownActivity(auth)` does this for you, or Better Auth serves the feed itself with the session it has. See [Better Auth](/docs/better-auth#the-feed-served-by-better-auth).
+With Better Auth, `ownActivity(auth)` does this for you, `accessByRole(auth, { roles })` decides by organization role, such as admins reading the whole organization and members their own, or Better Auth serves the feed itself with the session it has. See [Better Auth](/docs/better-auth#the-feed-served-by-better-auth).
 
 Read [Security](/docs/security) before you serve the feed to customers.

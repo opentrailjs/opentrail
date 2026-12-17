@@ -1,3 +1,5 @@
+import { betterAuth } from "better-auth";
+import { memoryAdapter as authMemoryAdapter } from "better-auth/adapters/memory";
 import { createAuthClient } from "better-auth/client";
 import { organizationClient } from "better-auth/client/plugins";
 import { organization } from "better-auth/plugins";
@@ -159,6 +161,105 @@ describe("the feed as Better Auth endpoints", () => {
     await t.auth.api.setActiveOrganization({ body: { organizationId: team?.id as string }, headers: abebe.headers });
     const { data } = await t.authClient.audit.feed({ fetchOptions: { headers: abebe.headers } });
     expect(data?.events.map((e) => e.target?.id)).toEqual(["inv_1"]);
+  });
+
+  it("decides by the person's role in the active organization, with access: { roles }", async () => {
+    const t = await setup({ access: { roles: { owner: "organization", admin: "organization", member: "own" } } });
+    const abebe = await t.person("abebe@example.com", "Abebe");
+    const team = await t.auth.api.createOrganization({ body: { name: "Team", slug: "team" }, headers: abebe.headers });
+    const teamId = team?.id as string;
+    const sara = await t.person("sara@example.com", "Sara");
+    const dawit = await t.person("dawit@example.com", "Dawit");
+    const hana = await t.person("hana@example.com", "Hana");
+    await t.auth.api.addMember({ body: { userId: sara.id, organizationId: teamId, role: "member" } });
+    // Several roles: the widest one decides.
+    await t.auth.api.addMember({ body: { userId: dawit.id, organizationId: teamId, role: ["member", "admin"] } });
+    for (const who of [abebe, sara, dawit]) {
+      await t.auth.api.setActiveOrganization({ body: { organizationId: teamId }, headers: who.headers });
+    }
+    const someone = await t.audit.log({
+      action: "invoice.paid",
+      actor: { type: "user", id: "someone_else" },
+      organizationId: teamId,
+      target: { type: "invoice", id: "inv_1" },
+    });
+    const saras = await t.audit.log({
+      action: "invoice.paid",
+      actor: { type: "user", id: sara.id },
+      organizationId: teamId,
+      target: { type: "invoice", id: "inv_2" },
+    });
+    const forSara = await t.audit.log({
+      action: "invoice.paid",
+      actor: { type: "agent", id: "agent_1", onBehalfOf: sara.id },
+      organizationId: teamId,
+      target: { type: "invoice", id: "inv_3" },
+    });
+    // Sara's, in another organization: outside the active one.
+    await t.audit.log({
+      action: "invoice.paid",
+      actor: { type: "user", id: sara.id },
+      organizationId: "org_other",
+      target: { type: "invoice", id: "inv_4" },
+    });
+    const ids = async (headers: Headers) =>
+      (await t.authClient.audit.feed({ fetchOptions: { headers } })).data?.events.map((e) => e.id);
+    for (const reader of [abebe, dawit]) {
+      // Everything in the organization, the plugin's member events too, and nothing outside it.
+      const { data } = await t.authClient.audit.feed({ fetchOptions: { headers: reader.headers } });
+      expect(data?.events.map((e) => e.id)).toEqual(expect.arrayContaining([forSara?.id, saras?.id, someone?.id]));
+      expect(data?.events.map((e) => e.action)).toContain("organization.member_added");
+      expect(data?.events.every((e) => e.organizationId === teamId)).toBe(true);
+    }
+    expect(await ids(sara.headers)).toEqual([forSara?.id, saras?.id]);
+    expect(
+      (
+        await t
+          .feedClient(sara.headers)
+          .event(someone?.id as string)
+          .catch((e) => e)
+      ).status,
+    ).toBe(404);
+    // Hana belongs to no organization; Sara with no active one reads nothing either.
+    expect((await t.authClient.audit.feed({ fetchOptions: { headers: hana.headers } })).error?.status).toBe(403);
+    await t.auth.api.setActiveOrganization({ body: { organizationId: null }, headers: sara.headers });
+    expect((await t.authClient.audit.feed({ fetchOptions: { headers: sara.headers } })).error?.status).toBe(403);
+  });
+
+  it("refuses a role it doesn't list, unless otherRoles says what it reads", async () => {
+    for (const [otherRoles, status] of [
+      [undefined, 403],
+      ["own", 200],
+    ] as const) {
+      const t = await setup({ access: { roles: { owner: "organization" }, ...(otherRoles ? { otherRoles } : {}) } });
+      const abebe = await t.person("abebe@example.com", "Abebe");
+      const team = await t.auth.api.createOrganization({
+        body: { name: "Team", slug: "team" },
+        headers: abebe.headers,
+      });
+      const sara = await t.person("sara@example.com", "Sara");
+      await t.auth.api.addMember({ body: { userId: sara.id, organizationId: team?.id as string, role: "member" } });
+      await t.auth.api.setActiveOrganization({ body: { organizationId: team?.id as string }, headers: sara.headers });
+      const response = await t.auth.handler(new Request(`${BASE}/audit/feed`, { headers: sara.headers }));
+      expect(response.status).toBe(status);
+    }
+  });
+
+  it("refuses roles it can't read: a bad level, or no organization() plugin", async () => {
+    const audit = opentrail({ database: memoryAdapter() });
+    for (const access of [
+      { roles: { owner: "everything" } },
+      { roles: { owner: "organization" }, otherRoles: "all" },
+      { roles: "owner" },
+    ]) {
+      expect(() => opentrailAudit({ audit, feed: { access: access as never } })).toThrow(OpentrailError);
+    }
+    const auth = betterAuth({
+      database: authMemoryAdapter({}),
+      emailAndPassword: { enabled: true },
+      plugins: [opentrailAudit({ audit, feed: { access: { roles: { owner: "organization" } } } })],
+    });
+    await expect(auth.$context).rejects.toThrow(/organization\(\)/);
   });
 
   it("asks an access function, with the session and the query", async () => {

@@ -41,7 +41,7 @@ For a first try without a database, use `memoryAdapter()` from `opentrail`.
 | `opentrail/drizzle`            | `drizzleAdapter`, `withAudit` and the audit table schemas for Postgres, MySQL and SQLite                                                             |
 | `opentrail/prisma`             | `prismaAdapter` and `opentrailExtension` for Prisma 7                                                                                                |
 | `opentrail/kysely`             | `kyselyAdapter` for Postgres, MySQL, SQLite and SQL Server                                                                                           |
-| `opentrail/better-auth`        | `opentrailAudit`, `betterAuthContext` and `ownActivity`                                                                                              |
+| `opentrail/better-auth`        | `opentrailAudit`, `betterAuthContext`, `ownActivity` and `accessByRole`                                                                              |
 | `opentrail/better-auth/client` | `opentrailAuditClient`, the auth client's plugin for the feed Better Auth serves                                                                     |
 | `opentrail/next`               | `withOpentrail` for route handlers                                                                                                                   |
 | `opentrail/hono`               | `opentrailHono` middleware                                                                                                                           |

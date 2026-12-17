@@ -2,9 +2,27 @@ import type { BetterAuthPlugin } from "better-auth";
 import { createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { type Actor, type Authorize, defineActions, headersContext, OpentrailError, parseTraceparent } from "../index";
 import { cleanIp, inIpRange, ipBytes, ipRange } from "../request";
-import { type FeedApi, type FeedEndpoints, type FeedOptions, feedEndpoints } from "./feed";
+import {
+  checkRoles,
+  type FeedApi,
+  type FeedEndpoints,
+  type FeedOptions,
+  feedEndpoints,
+  type RolesAccess,
+  reachOf,
+  roleScope,
+} from "./feed";
 
-export type { FeedAccess, FeedApi, FeedEndpoints, FeedOptions, FeedQuery, FeedSession } from "./feed";
+export type {
+  FeedAccess,
+  FeedApi,
+  FeedEndpoints,
+  FeedOptions,
+  FeedQuery,
+  FeedSession,
+  RoleAccess,
+  RolesAccess,
+} from "./feed";
 
 /**
  * The actions this plugin records. Spread them into `defineActions` when the
@@ -407,6 +425,14 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
       const later = ids
         .slice(at + 1)
         .find((id): id is string => typeof id === "string" && Object.hasOwn(DECIDES_SIGN_IN, id));
+      // Access by role reads the member, which only the organization() plugin keeps.
+      const feed = typeof options.feed === "object" ? options.feed : undefined;
+      if (typeof feed?.access === "object" && !ids.includes("organization")) {
+        throw new OpentrailError(
+          "CONFIG",
+          "opentrailAudit({ feed: { access: { roles } } }) reads each person's role: add Better Auth's organization() plugin.",
+        );
+      }
       if (at !== -1 && later) {
         const name = DECIDES_SIGN_IN[later];
         throw new OpentrailError(
@@ -758,6 +784,51 @@ export function betterAuthContext(auth: SessionReader) {
     async getOrganizationId(input: RequestSource): Promise<string | undefined> {
       return (await read(input))?.session.activeOrganizationId ?? undefined;
     },
+  };
+}
+
+/** A Better Auth instance with the `organization()` plugin, as `accessByRole` reads it. */
+export interface MemberRoleReader {
+  api: SessionReader["api"] & {
+    // biome-ignore lint/suspicious/noExplicitAny: the member's type depends on the app's plugins
+    getActiveMember?(opts: { headers: Headers }): Promise<any>;
+  };
+}
+
+/**
+ * An `authorize` that reads by the person's role in their active
+ * organization, for a feed served by `audit.handler` on a route of your own.
+ * Each role reads everything in the organization or only their own activity
+ * there; a role that isn't listed, no active organization, or no session
+ * gets 403. With several roles, the widest one wins.
+ *
+ * ```ts
+ * authorize: accessByRole(auth, { roles: { owner: "organization", admin: "organization", member: "own" } }),
+ * ```
+ */
+export function accessByRole(auth: MemberRoleReader, access: RolesAccess): Authorize {
+  const getActiveMember = auth.api.getActiveMember;
+  if (typeof getActiveMember !== "function") {
+    throw new OpentrailError(
+      "CONFIG",
+      "accessByRole reads each person's role through auth.api.getActiveMember: add Better Auth's organization() plugin.",
+    );
+  }
+  checkRoles(access, "accessByRole");
+  return async (request) => {
+    const session = (await auth.api.getSession({ headers: request.headers }).catch(() => null)) as SessionLike | null;
+    if (!session?.user?.id) return false;
+    const organizationId = session.session?.activeOrganizationId;
+    if (!organizationId) return false;
+    const member = await getActiveMember.call(auth.api, { headers: request.headers }).catch((error: unknown) => {
+      // Not a member: Better Auth answers 400. Anything else, such as the database being down, is a failure.
+      const status = (error as { statusCode?: unknown } | null)?.statusCode;
+      if (typeof status === "number" && status < 500) return null;
+      throw error;
+    });
+    if (!member || member.userId !== session.user.id || member.organizationId !== organizationId) return false;
+    const viewer = sessionActor({ ...session, session: session.session ?? {} } as SessionLike);
+    return roleScope(reachOf(member.role, access), session.user.id, organizationId, viewer as never);
   };
 }
 

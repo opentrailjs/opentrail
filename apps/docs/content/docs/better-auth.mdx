@@ -110,6 +110,7 @@ export const auth = betterAuth({
 
 - `"own"`, the default: each person their own activity, with what an agent or an admin impersonating them did for them.
 - `"organization"`: everything in the person's active organization. Without one, the request gets 403.
+- `{ roles }`: by the person's role in their active organization, with Better Auth's `organization()` plugin. See [Access by role](#access-by-role).
 - A function of the session and the request's query, returning what `authorize` returns:
 
 ```ts
@@ -118,6 +119,22 @@ opentrailAudit({
   feed: { access: (session) => (session.user.role === "admin" ? { all: true } : { actorId: session.user.id }) },
 });
 ```
+
+### Access by role
+
+```ts
+opentrailAudit({
+  audit,
+  feed: { access: { roles: { owner: "organization", admin: "organization", member: "own" } } },
+});
+```
+
+Each role reads one of two things, always inside the person's active organization:
+
+- `"organization"`: everything in it;
+- `"own"`: their own activity in it, and what an agent or an admin impersonating them did for them.
+
+The role is read from Better Auth's `member` table on each request, so a change of role applies at once. A person with several roles, which Better Auth keeps as `"member,admin"`, reads what the widest one allows. A role you don't list reads nothing: set `otherRoles: "own"` or `"organization"` to change that. Without an active organization, or outside it, the request gets 403. `opentrailAudit` throws when a level is misspelled, and Better Auth fails to start when `organization()` isn't in its plugins.
 
 A request without a session gets Better Auth's 401, and Better Auth's rate limit and hooks apply as for its own endpoints. The reader is the `viewer`, so each download is logged with them as the actor; an admin impersonating someone is logged as the admin, on their behalf. Answers carry `cache-control: no-store`. Your `opentrail({ authorize })` isn't asked here: `audit.handler` and `audit.api` still use it.
 
@@ -156,3 +173,17 @@ export const audit = opentrail({
 ```
 
 Without a session it answers 403. The signed-in user is the `viewer`, so each download is logged with them as the actor. An admin impersonating the user is logged as the admin, on the user's behalf.
+
+`accessByRole(auth, { roles })` decides by the person's role in their active organization, as `access: { roles }` does at the plugin's endpoints. It reads the role through `auth.api.getActiveMember`, so it needs Better Auth's `organization()` plugin:
+
+```ts
+import { accessByRole } from "opentrail/better-auth";
+
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  actions,
+  authorize: accessByRole(auth, { roles: { owner: "organization", admin: "organization", member: "own" } }),
+});
+```
+
+A role you don't list, no active organization, or no session gets 403. A database error while reading the role answers 500, not 403, so an outage doesn't look like a refusal.
