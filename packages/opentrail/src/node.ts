@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
+import { setBridgedIp } from "./client-ip";
 import { type FetchHandler, fetchHandler, internalError, mountLogger } from "./fetch-handler";
 import { nodeHeaders } from "./node-headers";
 
@@ -44,7 +45,7 @@ function parsedBody(body: unknown, headers: Headers): BodyInit | undefined {
 export async function nodeToRequest(
   req: NodeHandlerRequest,
   signal: AbortSignal,
-  parsed: { body?: unknown; url?: string } = { body: req.body, url: req.originalUrl },
+  parsed: { body?: unknown; url?: string; ip?: string } = { body: req.body, url: req.originalUrl },
 ): Promise<Request> {
   const headers = nodeHeaders(req.headers);
   const protocol = (req.socket as { encrypted?: boolean } | null)?.encrypted ? "https" : "http";
@@ -68,7 +69,10 @@ export async function nodeToRequest(
       if (chunks.length > 0) body = new Uint8Array(Buffer.concat(chunks));
     }
   }
-  return new Request(url, { method, headers, body, signal });
+  const request = new Request(url, { method, headers, body, signal });
+  // The address the server knows: Express's req.ip follows its trust proxy setting.
+  setBridgedIp(request, parsed.ip ?? (req as { ip?: string }).ip ?? req.socket?.remoteAddress);
+  return request;
 }
 
 /** Status and headers for a Node response, every `Set-Cookie` kept apart. */

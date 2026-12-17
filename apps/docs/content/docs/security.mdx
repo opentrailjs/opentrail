@@ -48,6 +48,41 @@ opentrail({
 
 `*.example.com` trusts any subdomain on any protocol, and `https://*.example.com` only on https. `trustedOrigins` can also be a function of the request that returns the list. A trusted origin gets CORS headers: `OPTIONS` answers its preflight, and its pages can read the answers with cookies, including the `opentrail-next-cursor` header of an export. `disableCSRFCheck: true` turns the check off, for a handler no browser can reach.
 
+## Rate limiting
+
+In production, `audit.handler` limits how often one client may call each route, as Better Auth does: 100 requests in 10 seconds, and 10 exports a minute. A client over the limit gets 429, with `Retry-After` (and Better Auth's `X-Retry-After`) saying how many seconds to wait. It is off when `NODE_ENV` isn't `production`; `enabled` turns it on or off anywhere.
+
+```ts
+opentrail({
+  // ...
+  rateLimit: {
+    window: 60, // seconds
+    max: 300,
+    customRules: {
+      "/export": { window: 3600, max: 20 },
+      "/stats/*": { window: 10, max: 30 }, // a plugin endpoint; * is one part of the path
+      "/feed": false, // no limit
+      "/actions": async (request, current) => (request.headers.has("x-internal") ? false : current),
+    },
+  },
+});
+```
+
+Counts are kept per client IP and per route, so `/events/:id` is one count whichever id is asked for. The window is fixed: it starts at a client's first request and lasts `window` seconds, so a client that stays under the limit is never stopped. IPv6 addresses count by their /64, as one home or server usually has all of it.
+
+The IP is the address the server saw when the handler is mounted with `toNodeHandler` or `toFastifyHandler` (Express's `req.ip` follows its `trust proxy` setting). Otherwise it is read from `x-forwarded-for`, one hop from the right, as the [framework helpers](/docs/frameworks#client-ip) read it; set `rateLimit.clientIp` to match your proxies. Requests with no IP share one count, and the handler warns once.
+
+Counts are kept in memory, so each server counts on its own. To share them between servers, pass a store of your own, such as Redis:
+
+```ts
+rateLimit: {
+  customStorage: {
+    // One atomic call per request: allowed, and how many seconds until it would be.
+    consume: async (key, { window, max }) => myStore.consume(key, window, max),
+  },
+},
+```
+
 ## Secrets in events
 
 Redaction always runs, after every plugin, on `changes` and `metadata` at any depth. The default keys cover passwords, tokens, secrets, API and private keys, credentials, authorization headers, cookies, session ids, one-time codes, PINs, two-factor backup codes, card and bank account numbers, social security numbers and database connection strings, in any spelling: `accessToken`, `api_key`, `X-Api-Key`, `newpassword`. See [Concepts](/docs/concepts#redaction) for the list and how to add your own.

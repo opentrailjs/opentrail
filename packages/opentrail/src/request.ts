@@ -1,3 +1,4 @@
+import { bridgedIp } from "./client-ip";
 import { OpentrailError } from "./errors";
 import { generateTraceId, parseTraceparent } from "./propagation";
 import type { RequestContext } from "./types";
@@ -28,7 +29,12 @@ type FromHeaders = Pick<RequestContext, "ip" | "userAgent" | "requestId" | "trac
  * events line up with OpenTelemetry traces; otherwise a new one is made.
  */
 export function requestContext(request: Request, opts?: RequestContextOptions): FromHeaders {
-  return headersContext(request.headers, opts);
+  const ctx = headersContext(request.headers, opts);
+  if (opts?.clientIp) return ctx;
+  // A request toNodeHandler or toFastifyHandler made: the server knows the address.
+  const ip = cleanIp(bridgedIp(request));
+  if (ip) ctx.ip = ip;
+  return ctx;
 }
 
 /** Like `requestContext`, for code that only has the headers, such as a Better Auth hook. */

@@ -20,7 +20,7 @@ export const { GET, POST, PATCH, PUT, DELETE, OPTIONS } = toNextJsHandler(audit)
 | Fastify   | `toFastifyHandler(audit)` from `opentrail/fastify` |
 | Hono, Bun, Deno, Workers | `audit.handler(request)` |
 
-See [Frameworks](/docs/frameworks) for each one. To call the feed from a page on another origin, add that origin to [`trustedOrigins`](/docs/security#requests-from-other-sites).
+See [Frameworks](/docs/frameworks) for each one. To call the feed from a page on another origin, add that origin to [`trustedOrigins`](/docs/security#requests-from-other-sites). In production the handler is [rate limited](/docs/security#rate-limiting), as Better Auth's is.
 
 ## Routes
 

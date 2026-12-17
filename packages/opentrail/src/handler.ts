@@ -2,8 +2,11 @@ import type { ActionMap } from "./actions";
 import { OpentrailError } from "./errors";
 import type { ExportFile } from "./export";
 import { type HiddenField, hideFields, toHide } from "./hide";
-import { createOriginGuard, preflight, type TrustedOrigins, withCors } from "./origins";
+import { createOriginGuard, preflight, withCors } from "./origins";
+import type { TrustedOrigins } from "./origins-config";
 import type { Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
+import { createRateLimiter } from "./rate-limit";
+import type { RateLimitOptions } from "./rate-limit-config";
 import type { Actor, ActorType, AuditEvent, Outcome } from "./types";
 
 type MaybePromise<T> = T | Promise<T>;
@@ -153,6 +156,7 @@ interface HandlerDeps {
   basePath: string;
   trustedOrigins?: TrustedOrigins;
   disableCSRFCheck?: boolean;
+  rateLimit?: RateLimitOptions;
   authorize: Authorize | undefined;
   actions: ActionMap | undefined;
   plugins: readonly OpentrailPlugin[];
@@ -465,6 +469,33 @@ export function normalizeBasePath(basePath: string | undefined): string {
 export function createHandler(deps: HandlerDeps): (request: Request) => Promise<Response> {
   let warnedNoAuthorize = false;
   const origins = createOriginGuard(deps.trustedOrigins, deps.disableCSRFCheck ?? false);
+  const limiter = createRateLimiter(deps.rateLimit, deps.logger);
+
+  /** The request's path under basePath, or `undefined` outside it. */
+  function under(request: Request): string | undefined {
+    const path = new URL(request.url).pathname.replace(/\/+$/, "");
+    if (deps.basePath !== "" && path !== deps.basePath && !path.startsWith(`${deps.basePath}/`)) return undefined;
+    return path.slice(deps.basePath.length) || "/";
+  }
+
+  /** The route a path reaches, its parameters left as they are written: `/events/:id`. */
+  function routeOf(sub: string): string {
+    if (sub === "/feed" || sub === "/export" || sub === "/actions") return sub;
+    if (matchPath("/events/:id", sub)) return "/events/:id";
+    for (const plugin of deps.plugins) {
+      for (const endpoint of Object.values(plugin.endpoints ?? {})) {
+        if (matchPath(endpoint.path, sub)) return endpoint.path;
+      }
+    }
+    return "*";
+  }
+
+  /** A 429 when the client has made too many requests to this route. OPTIONS isn't counted. */
+  async function limited(request: Request): Promise<Response | undefined> {
+    if (!limiter || request.method.toUpperCase() === "OPTIONS") return undefined;
+    const sub = under(request);
+    return sub === undefined ? undefined : limiter(request, sub, routeOf(sub));
+  }
 
   async function authorizeRequest(request: Request, query: HandlerQuery): Promise<AccessScope | undefined> {
     if (!deps.authorize) {
@@ -652,7 +683,7 @@ export function createHandler(deps: HandlerDeps): (request: Request) => Promise<
     let response: Response;
     try {
       corsOrigin = await origins.corsOrigin(request);
-      response = (await origins.check(request)) ?? (await route(request, corsOrigin));
+      response = (await limited(request)) ?? (await origins.check(request)) ?? (await route(request, corsOrigin));
     } catch (error) {
       response = failed(error);
     }

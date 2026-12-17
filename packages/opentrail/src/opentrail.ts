@@ -32,7 +32,7 @@ import type { ExportFormat } from "./export";
 import type { Authorize } from "./handler";
 import { hideFields } from "./hide";
 import { generateId, idTimestamp, isEventId } from "./id";
-import { checkTrustedOrigins, type TrustedOrigins } from "./origins";
+import { checkTrustedOrigins, type TrustedOrigins } from "./origins-config";
 import type { EraseOptions, EraseResult, RewrapResult } from "./personal-data";
 import { ERASE_ACTION, type PersonalDataOptions, resolvePersonalDataOptions } from "./personal-data-config";
 import type { Duration, Logger, OpentrailContext, OpentrailPlugin } from "./plugin";
@@ -46,6 +46,7 @@ import {
   type HeaderSource,
   readContextHeader,
 } from "./propagation";
+import { checkRateLimitOptions, type RateLimitOptions } from "./rate-limit-config";
 import { createRedactor, type RedactOptions } from "./redact";
 import { requestContext, truncateIp } from "./request";
 import type { Holds, PruneOptions, PruneReport } from "./retention";
@@ -110,6 +111,13 @@ export interface OpentrailOptions {
    * isn't trusted is let through. Only for a handler no browser can reach.
    */
   disableCSRFCheck?: boolean;
+  /**
+   * Limits how often one client may call each route of `audit.handler`, as
+   * Better Auth does: on in production, 100 requests in 10 seconds, and 10
+   * exports a minute. Counted per IP and route, in memory unless you pass
+   * `customStorage`. Answers 429 with `Retry-After`.
+   */
+  rateLimit?: RateLimitOptions;
   /**
    * The app's secret, at least 32 characters. Default: `OPENTRAIL_SECRET`
    * from the environment. Every feature that needs a key derives its own
@@ -583,6 +591,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   const store = createContextStore();
   refuseReplacedSecrets(options);
   checkTrustedOrigins(options.trustedOrigins);
+  checkRateLimitOptions(options.rateLimit);
   const secrets = resolveSecret(options.secret);
   const redactor = createRedactor(options.redact, secrets?.[0]);
   const ipMode = options.ip ?? "full";
@@ -958,6 +967,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         basePath: m.normalizeBasePath(options.basePath),
         trustedOrigins: options.trustedOrigins,
         disableCSRFCheck: options.disableCSRFCheck,
+        rateLimit: options.rateLimit,
         authorize: options.authorize,
         actions: options.actions,
         plugins,

@@ -1,0 +1,210 @@
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { memoryAdapter } from "../../src/adapters/memory";
+import { toNodeHandler } from "../../src/node";
+import { type OpentrailOptions, opentrail } from "../../src/opentrail";
+
+const APP = "http://app.test/api/audit";
+
+function setup(options: Partial<OpentrailOptions> = {}) {
+  const database = memoryAdapter();
+  const audit = opentrail({
+    database,
+    authorize: () => ({ all: true }),
+    logger: { warn: vi.fn() },
+    plugins: [
+      {
+        id: "stats",
+        endpoints: {
+          one: { path: "/stats/:id", handler: ({ params }) => params },
+          ping: { method: "POST", path: "/ping", handler: () => "pong" },
+        },
+      },
+    ],
+    ...options,
+  });
+  return { audit, database };
+}
+
+/** A request from `ip`, as the proxy in front of the app reports it. */
+const from = (ip: string | undefined, path = "/feed", init: RequestInit = {}) =>
+  new Request(`${APP}${path}`, { ...init, headers: { ...(ip ? { "x-forwarded-for": ip } : {}), ...init.headers } });
+
+async function statuses(audit: { handler(r: Request): Promise<Response> }, make: () => Request, n: number) {
+  const out: number[] = [];
+  for (let i = 0; i < n; i++) out.push((await audit.handler(make())).status);
+  return out;
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+});
+
+describe("rate limiting", () => {
+  it("is on in production and off otherwise, as in Better Auth, at 100 requests in 10 seconds", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const prod = setup().audit;
+    const seen = await statuses(prod, () => from("203.0.113.5"), 101);
+    expect(seen.slice(0, 100).every((s) => s === 200)).toBe(true);
+    expect(seen[100]).toBe(429);
+
+    vi.stubEnv("NODE_ENV", "development");
+    const dev = setup().audit;
+    expect((await statuses(dev, () => from("203.0.113.5"), 101)).every((s) => s === 200)).toBe(true);
+    const on = setup({ rateLimit: { enabled: true, max: 2 } }).audit;
+    expect(await statuses(on, () => from("203.0.113.5"), 3)).toEqual([200, 200, 429]);
+  });
+
+  it("answers 429 with Retry-After and X-Retry-After, in the handler's error shape", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-17T10:00:00Z") });
+    const { audit } = setup({ rateLimit: { enabled: true, window: 10, max: 1 } });
+    await audit.handler(from("203.0.113.5"));
+    vi.setSystemTime(new Date("2026-12-17T10:00:03Z"));
+    const res = await audit.handler(from("203.0.113.5"));
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBe("7");
+    expect(res.headers.get("x-retry-after")).toBe("7");
+    expect(await res.json()).toEqual({
+      error: { code: "TOO_MANY_REQUESTS", message: "Too many requests. Please try again later." },
+    });
+  });
+
+  it("counts each IP and route in a fixed window, so a steady client under the limit is never stopped", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-17T10:00:00Z") });
+    const { audit } = setup({ rateLimit: { enabled: true, window: 10, max: 3 } });
+    expect(await statuses(audit, () => from("203.0.113.5"), 4)).toEqual([200, 200, 200, 429]);
+    // Another IP, and another route, have their own counts.
+    expect((await audit.handler(from("203.0.113.6"))).status).toBe(200);
+    expect((await audit.handler(from("203.0.113.5", "/actions"))).status).toBe(200);
+    // One route whatever its parameters: asking for other ids doesn't get around the limit.
+    const ids = ["a", "b", "c", "d"];
+    const byId = [];
+    for (const id of ids) byId.push((await audit.handler(from("203.0.113.5", `/stats/${id}`))).status);
+    expect(byId).toEqual([200, 200, 200, 429]);
+    // A new window starts ten seconds after the first request of the last one.
+    vi.setSystemTime(new Date("2026-12-17T10:00:10Z"));
+    expect((await audit.handler(from("203.0.113.5"))).status).toBe(200);
+
+    // One request every 9 seconds, two in a window at most: never limited, however long it goes on.
+    const steady = setup({ rateLimit: { enabled: true, window: 10, max: 3 } }).audit;
+    for (let i = 0; i < 40; i++) {
+      vi.setSystemTime(new Date(Date.parse("2026-12-17T11:00:00Z") + i * 9000));
+      expect((await steady.handler(from("203.0.113.9"))).status).toBe(200);
+    }
+  });
+
+  it("groups IPv6 addresses by /64, and reads an IPv4 address written as IPv6 as IPv4", async () => {
+    const { audit } = setup({ rateLimit: { enabled: true, max: 1 } });
+    expect((await audit.handler(from("2001:db8:1:2::1"))).status).toBe(200);
+    expect((await audit.handler(from("2001:db8:1:2:ffff::9"))).status).toBe(429);
+    expect((await audit.handler(from("2001:db8:1:3::1"))).status).toBe(200);
+    expect((await audit.handler(from("198.51.100.7"))).status).toBe(200);
+    expect((await audit.handler(from("::ffff:198.51.100.7"))).status).toBe(429);
+  });
+
+  it("applies customRules by path, with * for any part, false to turn off, or a function", async () => {
+    const seen: string[] = [];
+    const { audit } = setup({
+      rateLimit: {
+        enabled: true,
+        max: 100,
+        customRules: {
+          "/actions": { window: 60, max: 1 },
+          "/stats/*": { window: 60, max: 2 },
+          "/feed": false,
+          "/ping": async (request, current) => {
+            seen.push(`${request.method} ${current.max}`);
+            return { window: current.window, max: 1 };
+          },
+        },
+      },
+    });
+    expect(await statuses(audit, () => from("203.0.113.5", "/actions"), 2)).toEqual([200, 429]);
+    expect(await statuses(audit, () => from("203.0.113.5", "/stats/x"), 3)).toEqual([200, 200, 429]);
+    expect((await statuses(audit, () => from("203.0.113.5"), 150)).every((s) => s === 200)).toBe(true);
+    expect(await statuses(audit, () => from("203.0.113.5", "/ping", { method: "POST" }), 2)).toEqual([200, 429]);
+    expect(seen).toEqual(["POST 100", "POST 100"]);
+  });
+
+  it("limits exports more tightly by default: 10 a minute", async () => {
+    const { audit } = setup({ rateLimit: { enabled: true } });
+    const seen = await statuses(audit, () => from("203.0.113.5", "/export"), 11);
+    expect(seen.slice(0, 10).every((s) => s === 200)).toBe(true);
+    expect(seen[10]).toBe(429);
+  });
+
+  it("asks customStorage, with the key and the rule", async () => {
+    const consume = vi.fn(async (_key: string, rule: { window: number; max: number }) => ({
+      allowed: rule.max > 1,
+      retryAfter: 5,
+    }));
+    const { audit } = setup({ rateLimit: { enabled: true, customStorage: { consume } } });
+    expect((await audit.handler(from("203.0.113.5"))).status).toBe(200);
+    expect(consume).toHaveBeenCalledWith(expect.stringContaining("203.0.113.5"), { window: 10, max: 100 });
+    expect(consume.mock.calls[0]?.[0]).toContain("/feed");
+    const limited = setup({ rateLimit: { enabled: true, max: 1, customStorage: { consume } } }).audit;
+    const res = await limited.handler(from("203.0.113.5"));
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBe("5");
+  });
+
+  it("shares one count among requests with no IP, and says so once", async () => {
+    const { audit } = setup({ rateLimit: { enabled: true, max: 2 } });
+    expect(await statuses(audit, () => from(undefined), 3)).toEqual([200, 200, 429]);
+    const warn = audit.options.logger?.warn as ReturnType<typeof vi.fn>;
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain("no client IP");
+  });
+
+  it("doesn't count OPTIONS", async () => {
+    const { audit } = setup({ rateLimit: { enabled: true, max: 1 } });
+    const options = () => from("203.0.113.5", "/feed", { method: "OPTIONS" });
+    expect(await statuses(audit, options, 3)).toEqual([204, 204, 204]);
+    expect((await audit.handler(from("203.0.113.5"))).status).toBe(200);
+  });
+
+  it("refuses rateLimit options that make no sense", () => {
+    const database = memoryAdapter();
+    expect(() => opentrail({ database, rateLimit: { window: 0 } })).toThrow(/rateLimit.window/);
+    expect(() => opentrail({ database, rateLimit: { max: 1.5 } })).toThrow(/rateLimit.max/);
+    expect(() => opentrail({ database, rateLimit: { storage: "redis" as never } })).toThrow(/rateLimit.storage/);
+    expect(() => opentrail({ database, rateLimit: { customRules: { "/x": { window: 1, max: 0 } } } })).toThrow(
+      /rateLimit.customRules/,
+    );
+  });
+});
+
+describe("the client IP from a Node server", () => {
+  const closers: Server[] = [];
+  afterEach(async () => {
+    for (const server of closers.splice(0)) await new Promise((r) => server.close(r));
+  });
+
+  async function serve(audit: Parameters<typeof toNodeHandler>[0]) {
+    const server = createServer(toNodeHandler(audit));
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    closers.push(server);
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/audit`;
+  }
+
+  it("limits by the socket's address, which a client can't change with headers", async () => {
+    const { audit } = setup({ rateLimit: { enabled: true, max: 2 } });
+    const base = await serve(audit);
+    const seen = [];
+    for (const ip of ["10.0.0.1", "10.0.0.2", "10.0.0.3"]) {
+      seen.push((await fetch(`${base}/feed`, { headers: { "x-forwarded-for": ip } })).status);
+    }
+    expect(seen).toEqual([200, 200, 429]);
+  });
+
+  it("records it on the export event", async () => {
+    const { audit } = setup();
+    await audit.log({ action: "invoice.created" });
+    const base = await serve(audit);
+    expect((await fetch(`${base}/export`)).status).toBe(200);
+    const { events } = await audit.query({ action: "audit_log.exported" });
+    expect(events[0]?.context?.ip).toBe("127.0.0.1");
+  });
+});
