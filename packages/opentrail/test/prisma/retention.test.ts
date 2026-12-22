@@ -115,7 +115,8 @@ for (const target of testDatabases) {
       });
       expect(logged?.actor?.name).toBe("Ada");
       const row = await prisma.keptEvent.findUnique({ where: { id: logged?.id } });
-      expect(JSON.stringify(row)).not.toContain("Ada");
+      // With its quotes: encrypted values are random base64, which holds "Ada" now and then.
+      expect(JSON.stringify(row)).not.toContain('"Ada"');
       expect(JSON.stringify(row)).not.toContain("ada@old.test");
       expect(await prisma.keptSubjectKey.count()).toBe(1);
 
