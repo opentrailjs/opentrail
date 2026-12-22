@@ -6,7 +6,7 @@ name: Release
 #
 # Needs:
 # - an NPM_TOKEN repository secret: a granular npm access token with read and
-#   write access to packages (the Publish name placeholder workflow uses it too);
+#   write access to the opentrail package;
 # - "Allow GitHub Actions to create and approve pull requests" turned on under
 #   Settings > Actions > General, so the workflow can open the pull request.
 #
