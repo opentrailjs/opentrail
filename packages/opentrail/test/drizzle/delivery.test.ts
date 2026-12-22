@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { pluginTable } from "../../src/drizzle/fields";
 import { drizzleAdapter } from "../../src/drizzle/index";
 import { auditTable } from "../../src/drizzle/schema";
@@ -62,12 +62,21 @@ for (const target of testDatabases) {
   const notes = pluginTable(target.provider, NOTES, NOTE_TABLE as never);
   const rates = pluginTable(target.provider, RATES, schema.tables[RATES] as never);
   let tdb: TestDatabase | undefined;
+  // Opened once per file, in a hook with time for it: dropping and creating the tables takes MySQL
+  // over 10 s, and a test that timed out while opening must not start a second open beside it.
+  let opening: Promise<NonNullable<typeof tdb>> | undefined;
+  const openOnce = () =>
+    (opening ??= (async () => {
+      const db = await openDatabase(target);
+      open.push(db);
+      await db.createTables({ events, marks, letters, notes, rates });
+      return db;
+    })());
+  beforeAll(async () => {
+    await openOnce();
+  }, 120_000);
   const ready = async () => {
-    if (!tdb) {
-      tdb = await openDatabase(target);
-      open.push(tdb);
-      await tdb.createTables({ events, marks, letters, notes, rates });
-    }
+    tdb ??= await openOnce();
     await tdb.truncate([events, marks, letters, notes, rates]);
     return tdb;
   };

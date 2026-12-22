@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { pluginTable } from "../../src/drizzle/fields";
 import { drizzleAdapter } from "../../src/drizzle/index";
 import { auditTable } from "../../src/drizzle/schema";
@@ -33,11 +33,20 @@ for (const target of testDatabases) {
   });
   let tdb: TestDatabase | undefined;
 
+  // Opened once per file, in a hook with time for it: dropping and creating the tables takes MySQL
+  // over 10 s, and a test that timed out while opening must not start a second open beside it.
+  let opening: Promise<NonNullable<typeof tdb>> | undefined;
+  const openOnce = () =>
+    (opening ??= (async () => {
+      const db = await openDatabase(target);
+      open.push(db);
+      return db;
+    })());
+  beforeAll(async () => {
+    await openOnce();
+  }, 120_000);
   const setup = async () => {
-    if (!tdb) {
-      tdb = await openDatabase(target);
-      open.push(tdb);
-    }
+    tdb ??= await openOnce();
     await tdb.createTables({ events, checkpoints, keys });
     for (const statement of guardSql.split("--> statement-breakpoint")) await tdb.exec(statement);
     const make = (secret: string | string[] = PERSONAL_SECRET) =>

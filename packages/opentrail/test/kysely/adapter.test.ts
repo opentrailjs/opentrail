@@ -1,5 +1,5 @@
 import { sql } from "kysely";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_REDACT_KEYS, definePlugin, type OpentrailOptions, opentrail } from "../../src/index";
 import { kyselyAdapter } from "../../src/kysely/index";
 import { adapterTestSchema, makeEvent, runAdapterTests } from "../../src/test-utils/index";
@@ -59,18 +59,27 @@ const TABLES = [
 
 for (const target of kyselyDatabases) {
   let tdb: KyselyTestDatabase | undefined;
-  const connect = async () => {
-    if (!tdb) {
-      tdb = await openKysely(target);
-      open.push(tdb);
-      await tdb.drop(TABLES);
+  // Opened once per file, in a hook with time for it: dropping and creating the tables takes MySQL
+  // over 10 s, and a test that timed out while opening must not start a second open beside it.
+  let opening: Promise<NonNullable<typeof tdb>> | undefined;
+  const openOnce = () =>
+    (opening ??= (async () => {
+      const db = await openKysely(target);
+      open.push(db);
+      await db.drop(TABLES);
       for (const tableName of ["audit_event", "team_audit"]) {
         const plan = await opentrail({
-          database: kyselyAdapter(tdb.db, { tableName }),
+          database: kyselyAdapter(db.db, { tableName }),
         }).options.database.schema?.migrate?.();
         await plan?.run();
       }
-    }
+      return db;
+    })());
+  beforeAll(async () => {
+    await openOnce();
+  }, 120_000);
+  const connect = async () => {
+    tdb ??= await openOnce();
     return tdb;
   };
   /** Makes an instance and creates its tables with `migrate`, from nothing. */

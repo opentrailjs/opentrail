@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { appendOnlyGuard } from "../../src/guard";
 import { opentrail, opentrailSchema } from "../../src/index";
 import { prismaAdapter } from "../../src/prisma/index";
@@ -27,11 +27,20 @@ it("the retention test schema matches opentrailSchema()", () => {
 
 for (const target of testDatabases) {
   let tdb: TestDatabase | undefined;
+  // Opened once per file, in a hook with time for it: dropping and creating the tables takes MySQL
+  // over 10 s, and a test that timed out while opening must not start a second open beside it.
+  let opening: Promise<NonNullable<typeof tdb>> | undefined;
+  const openOnce = () =>
+    (opening ??= (async () => {
+      const db = await openDatabase(target);
+      open.push(db);
+      return db;
+    })());
+  beforeAll(async () => {
+    await openOnce();
+  }, 120_000);
   const setup = async () => {
-    if (!tdb) {
-      tdb = await openDatabase(target);
-      open.push(tdb);
-    }
+    tdb ??= await openOnce();
     await tdb.recreateProofTables(KEPT_TABLES);
     const guardSql = appendOnlyGuard({
       provider: target.provider,
