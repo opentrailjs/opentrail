@@ -39,11 +39,16 @@ With Better Auth's `twoFactor()` plugin, list `opentrailAudit` after it: `plugin
 | `user.password_changed`            | The user changes their password                                  |
 | `user.password_reset`              | A password is reset with a reset link                            |
 | `user.email_verified`              | An email address is verified                                     |
-| `user.email_changed`               | The email changes, with the before and after address             |
+| `user.email_changed`               | The email changes, with the before and after address, by the user or by an admin through `adminUpdateUser` |
 | `user.two_factor_enabled`          | Two-factor sign-in is turned on, with Better Auth's `twoFactor()` plugin |
 | `user.two_factor_disabled`         | Two-factor sign-in is turned off                                 |
 | `user.impersonation_started`       | An admin starts impersonating a user, with the `admin()` plugin  |
 | `user.impersonation_stopped`       | The admin stops impersonating                                    |
+| `user.banned`                      | An admin bans a user, with the reason and when the ban ends, from `banUser` or `adminUpdateUser` |
+| `user.unbanned`                    | An admin lifts a ban                                             |
+| `user.role_changed`                | An admin changes a user's role, with the before and after role, from `setRole` or `adminUpdateUser` |
+| `user.password_set`                | An admin sets a user's password, or a user adds one to an account without, with `setPassword`. Never the password |
+| `user.session_revoked`             | Sessions end: one, the person's other ones, or all of them, by the person or an admin, with how many. Never a token |
 | `user.deleted`                     | An account is deleted, by the user or an admin                   |
 | `organization.invitation_sent`     | Someone is invited, with the role                                |
 | `organization.member_added`        | An invitation is accepted, or a member is added on the server    |

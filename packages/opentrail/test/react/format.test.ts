@@ -76,6 +76,31 @@ describe("formatEvent", () => {
       [{ action: "user.email_verified", target: self }, "Abebe verified their email"],
       [{ action: "user.deleted", target: self }, "Abebe deleted their account"],
       [{ action: "user.deleted", target: other }, "Abebe deleted Sara"],
+      [{ action: "user.banned", target: other }, "Abebe banned Sara"],
+      [{ action: "user.unbanned", target: other }, "Abebe lifted the ban on Sara"],
+      [
+        { action: "user.role_changed", target: other, changes: { role: { before: "user", after: "admin" } } },
+        "Abebe changed Sara's role from user to admin",
+      ],
+      [{ action: "user.password_set", target: self }, "Abebe set a password"],
+      [{ action: "user.password_set", target: other }, "Abebe set the password of Sara"],
+      [
+        { action: "user.session_revoked", target: self, metadata: { sessions: "one" } },
+        "Abebe ended one of their sessions",
+      ],
+      [
+        { action: "user.session_revoked", target: self, metadata: { sessions: "others" } },
+        "Abebe signed out their other sessions",
+      ],
+      [{ action: "user.session_revoked", target: self, metadata: { sessions: "all" } }, "Abebe signed out everywhere"],
+      [
+        { action: "user.session_revoked", target: other, metadata: { sessions: "one" } },
+        "Abebe ended a session of Sara",
+      ],
+      [
+        { action: "user.session_revoked", target: other, metadata: { sessions: "all" } },
+        "Abebe signed Sara out everywhere",
+      ],
       [{ action: "organization.member_added", target: self }, "Abebe joined the organization"],
       [{ action: "organization.member_added", target: other }, "Abebe added Sara to the organization"],
       [

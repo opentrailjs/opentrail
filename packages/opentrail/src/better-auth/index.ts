@@ -48,6 +48,11 @@ export const authActions = defineActions({
   "user.two_factor_disabled": { target: "user" },
   "user.impersonation_started": { target: "user" },
   "user.impersonation_stopped": { target: "user" },
+  "user.banned": { target: "user" },
+  "user.unbanned": { target: "user" },
+  "user.role_changed": { target: "user" },
+  "user.password_set": { target: "user" },
+  "user.session_revoked": { target: "user" },
   "organization.member_added": { target: "user" },
   "organization.member_removed": { target: "user" },
   "organization.member_role_changed": { target: "user" },
@@ -150,7 +155,7 @@ interface UserLike {
 
 interface SessionLike {
   user: UserLike;
-  session: { impersonatedBy?: string | null; activeOrganizationId?: string | null };
+  session: { impersonatedBy?: string | null; activeOrganizationId?: string | null; token?: string };
 }
 
 interface MemberLike {
@@ -176,6 +181,24 @@ const SIGN_IN_PATHS = new Set([
 ]);
 
 const VERIFY_EMAIL_PATHS = new Set(["/verify-email", "/email-otp/verify-email"]);
+
+/** The admin plugin's routes that change a user: what changed is read before and after. */
+const ADMIN_USER_PATHS = new Set(["/admin/set-role", "/admin/update-user", "/admin/ban-user", "/admin/unban-user"]);
+
+/** Routes that end sessions, and how many: one, the caller's others, or all of someone's. */
+const SESSION_REVOKE_PATHS: Record<string, "one" | "others" | "all"> = {
+  "/revoke-session": "one",
+  "/revoke-other-sessions": "others",
+  "/revoke-sessions": "all",
+  "/admin/revoke-user-session": "one",
+  "/admin/revoke-user-sessions": "all",
+};
+
+/** A date as ISO text, for metadata. */
+function isoOf(value: unknown): string | undefined {
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? undefined : value.toISOString();
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
 
 /** Plugins whose after hooks decide whether a sign-in finished, so they must run before this one's. */
 const DECIDES_SIGN_IN: Record<string, string> = { "two-factor": "twoFactor()" };
@@ -261,7 +284,8 @@ function defined<T extends Record<string, unknown>>(obj: T): T | undefined {
  * changes and resets, email verification and changes, account deletion and
  * organization membership changes, with no other code. With Better Auth's
  * `twoFactor()` plugin it also records two-factor being turned on and off,
- * and with `admin()`, when an admin starts and stops impersonating someone.
+ * and with `admin()`, impersonation, bans, role changes and passwords an
+ * admin sets. Sessions someone ends are recorded too.
  *
  * ```ts
  * export const auth = betterAuth({
@@ -291,6 +315,10 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
       signedInAs?: string;
       /** Whom a pending two-factor sign-in belongs to, from the two-factor cookie. */
       signingIn?: UserLike;
+      /** The user an admin route changes, as it was before. */
+      adminTarget?: UserLike & { role?: unknown; banned?: unknown };
+      /** The sessions a revoke ends, counted before it runs, and who ends them. */
+      sessions?: { userId: string; count: number; actor: Actor };
     }
   >();
   const remember = (ctx: Ctx, values: NonNullable<ReturnType<typeof pending.get>>) =>
@@ -388,6 +416,48 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
     const found = await ctx.context.internalAdapter.findVerificationValue(identifier).catch(() => null);
     if (!found?.value || new Date(found.expiresAt).getTime() <= Date.now()) return null;
     return ((await ctx.context.internalAdapter.findUserById(found.value).catch(() => null)) as UserLike | null) ?? null;
+  }
+
+  /**
+   * The sessions a revoke route is about to end, read before it runs: after
+   * it, they are gone. Tokens are only used to look sessions up, never kept.
+   */
+  async function sessionsToEnd(ctx: Ctx): Promise<NonNullable<ReturnType<typeof pending.get>>["sessions"]> {
+    const adapter = ctx.context.internalAdapter;
+    const caller = await resolveSession(ctx);
+    if (!caller) return undefined;
+    const actor = sessionActor(caller);
+    const body = (ctx.body ?? {}) as { token?: unknown; sessionToken?: unknown; userId?: unknown };
+    const active = async (userId: string) =>
+      ((await adapter.listSessions(userId).catch(() => [])) as { token: string; expiresAt: Date | string }[]).filter(
+        (s) => new Date(s.expiresAt).getTime() > Date.now(),
+      );
+    switch (ctx.path) {
+      case "/revoke-session":
+      case "/admin/revoke-user-session": {
+        const token = ctx.path === "/revoke-session" ? body.token : body.sessionToken;
+        if (typeof token !== "string") return undefined;
+        const found = await adapter.findSession(token).catch(() => null);
+        const userId: unknown = found?.session?.userId;
+        if (typeof userId !== "string") return undefined;
+        // A person may only end their own: Better Auth ignores anyone else's token.
+        if (ctx.path === "/revoke-session" && userId !== caller.user.id) return undefined;
+        return { userId, count: 1, actor };
+      }
+      case "/revoke-other-sessions": {
+        const others = (await active(caller.user.id)).filter((s) => s.token !== caller.session.token);
+        return { userId: caller.user.id, count: others.length, actor };
+      }
+      case "/revoke-sessions":
+        return { userId: caller.user.id, count: (await active(caller.user.id)).length, actor };
+      case "/admin/revoke-user-sessions": {
+        if (typeof body.userId !== "string" && typeof body.userId !== "number") return undefined;
+        const userId = String(body.userId);
+        return { userId, count: (await active(userId)).length, actor };
+      }
+      default:
+        return undefined;
+    }
   }
 
   async function memberEvent(
@@ -500,6 +570,22 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
     },
     hooks: {
       before: [
+        {
+          matcher: (ctx: Ctx) => typeof ctx?.path === "string" && ADMIN_USER_PATHS.has(ctx.path),
+          handler: createAuthMiddleware(async (ctx) => {
+            const userId: unknown = (ctx.body as { userId?: unknown } | undefined)?.userId;
+            if (typeof userId !== "string" && typeof userId !== "number") return;
+            const user = await findUser(ctx, String(userId));
+            if (user) remember(ctx, { adminTarget: user });
+          }),
+        },
+        {
+          matcher: (ctx: Ctx) => typeof ctx?.path === "string" && Object.hasOwn(SESSION_REVOKE_PATHS, ctx.path),
+          handler: createAuthMiddleware(async (ctx) => {
+            const ended = await sessionsToEnd(ctx);
+            if (ended) remember(ctx, { sessions: ended });
+          }),
+        },
         {
           // The session is gone once sign-out finishes, so read the actor first.
           matcher: (ctx: Ctx) => ctx?.path === "/sign-out",
@@ -637,6 +723,86 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
             await record(ctx, "user.password_changed", {
               actor: sessionActor(session),
               target: userTarget(session.user),
+            });
+          }),
+        },
+        {
+          matcher: (ctx: Ctx) => typeof ctx?.path === "string" && ADMIN_USER_PATHS.has(ctx.path),
+          handler: createAuthMiddleware(async (ctx) => {
+            const before = pending.get(ctx.context)?.adminTarget;
+            const out = ctx.context.returned as { user?: unknown } | undefined;
+            // set-role, ban-user and unban-user answer { user }; update-user answers the user.
+            const after = (out && typeof out === "object" && "user" in out ? out.user : out) as
+              | (UserLike & { role?: unknown; banned?: unknown; banReason?: unknown; banExpires?: unknown })
+              | undefined;
+            if (!succeeded(ctx) || !before || !after?.id || after.id !== before.id) return;
+            const session = await resolveSession(ctx);
+            const actor = session ? sessionActor(session) : ({ type: "system", id: "system" } as Actor);
+            const target = userTarget(after);
+            const roleBefore = before.role ?? null;
+            const roleAfter = after.role ?? null;
+            if (roleBefore !== roleAfter) {
+              await record(ctx, "user.role_changed", {
+                actor,
+                target,
+                changes: { role: { before: roleBefore, after: roleAfter } },
+              });
+            }
+            // ban-user and unban-user always say so; update-user only when it changes the ban.
+            const banned =
+              ctx.path === "/admin/ban-user" ? true : ctx.path === "/admin/unban-user" ? false : after.banned;
+            const changed =
+              ctx.path === "/admin/ban-user" || ctx.path === "/admin/unban-user" || !!before.banned !== !!after.banned;
+            if (changed && banned === true) {
+              await record(ctx, "user.banned", {
+                actor,
+                target,
+                metadata: {
+                  reason: typeof after.banReason === "string" ? after.banReason : undefined,
+                  expiresAt: isoOf(after.banExpires),
+                },
+              });
+            } else if (changed && !banned) {
+              await record(ctx, "user.unbanned", { actor, target });
+            }
+            if (before.email && after.email && before.email !== after.email) {
+              await record(ctx, "user.email_changed", {
+                actor,
+                target,
+                changes: { email: { before: before.email, after: after.email } },
+              });
+            }
+          }),
+        },
+        {
+          // `setPassword` is server-only and has no path, so match its operation id.
+          matcher: (ctx: Ctx) => ctx?.path === "/admin/set-user-password" || ctx?.operationId === "setPassword",
+          handler: createAuthMiddleware(async (ctx) => {
+            if (!succeeded(ctx)) return;
+            const session = await resolveSession(ctx);
+            if (!session) return;
+            if (ctx.path === "/admin/set-user-password") {
+              const userId: unknown = (ctx.body as { userId?: unknown } | undefined)?.userId;
+              if (typeof userId !== "string" && typeof userId !== "number") return;
+              const user = (await findUser(ctx, String(userId))) ?? { id: String(userId) };
+              await record(ctx, "user.password_set", { actor: sessionActor(session), target: userTarget(user) });
+              return;
+            }
+            await record(ctx, "user.password_set", { actor: sessionActor(session), target: userTarget(session.user) });
+          }),
+        },
+        {
+          matcher: (ctx: Ctx) => typeof ctx?.path === "string" && Object.hasOwn(SESSION_REVOKE_PATHS, ctx.path),
+          handler: createAuthMiddleware(async (ctx) => {
+            const ended = pending.get(ctx.context)?.sessions;
+            const out = ctx.context.returned as { status?: unknown; success?: unknown } | undefined;
+            // revoke-session and revoke-user-session answer false when the session is still there.
+            if (!succeeded(ctx) || !ended || out?.status === false || out?.success === false) return;
+            const user = (await findUser(ctx, ended.userId)) ?? { id: ended.userId };
+            await record(ctx, "user.session_revoked", {
+              actor: ended.actor,
+              target: userTarget(user),
+              metadata: { sessions: SESSION_REVOKE_PATHS[ctx.path], count: ended.count },
             });
           }),
         },

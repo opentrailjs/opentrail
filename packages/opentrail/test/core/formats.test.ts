@@ -92,6 +92,12 @@ describe("ocsf()", () => {
     expect(signIn).not.toHaveProperty("entity");
     expect(account("user.signed_in", "failure")).toMatchObject({ class_uid: 3002, activity_id: 1, status_id: 2 });
     expect(account("user.signed_out")).toMatchObject({ type_uid: 300202, activity_name: "Logoff" });
+    // A session someone ends is a sign-out too.
+    expect(account("user.session_revoked")).toMatchObject({
+      class_uid: 3002,
+      type_uid: 300202,
+      activity_name: "Logoff",
+    });
     expect(account("user.impersonation_started")).toMatchObject({
       type_uid: 300207,
       activity_name: "Account Switch",
@@ -106,6 +112,11 @@ describe("ocsf()", () => {
       ["user.deleted", 6, "Delete"],
       ["user.two_factor_enabled", 10, "MFA Factor Enable"],
       ["user.two_factor_disabled", 11, "MFA Factor Disable"],
+      ["user.banned", 5, "Disable"],
+      ["user.unbanned", 2, "Enable"],
+      ["user.password_set", 3, "Password Change"],
+      // OCSF's Other names the activity itself.
+      ["user.role_changed", 99, "role_changed"],
     ];
     for (const [action, id, name] of changes) {
       const out = account(action);

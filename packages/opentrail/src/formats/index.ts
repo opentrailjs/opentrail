@@ -31,6 +31,8 @@ const CLASS_NAMES: Record<number, string> = {
 const ACCOUNT_ACTIONS: Record<string, { class_uid: number; activity_id: number; activity_name: string }> = {
   "user.signed_in": { class_uid: AUTHENTICATION, activity_id: 1, activity_name: "Logon" },
   "user.signed_out": { class_uid: AUTHENTICATION, activity_id: 2, activity_name: "Logoff" },
+  // Ending someone's session, theirs or by an admin, signs them out.
+  "user.session_revoked": { class_uid: AUTHENTICATION, activity_id: 2, activity_name: "Logoff" },
   "user.impersonation_started": { class_uid: AUTHENTICATION, activity_id: 7, activity_name: "Account Switch" },
   "user.impersonation_stopped": { class_uid: AUTHENTICATION, activity_id: 7, activity_name: "Account Switch" },
   "user.signed_up": { class_uid: ACCOUNT_CHANGE, activity_id: 1, activity_name: "Create" },
@@ -39,6 +41,10 @@ const ACCOUNT_ACTIONS: Record<string, { class_uid: number; activity_id: number; 
   "user.deleted": { class_uid: ACCOUNT_CHANGE, activity_id: 6, activity_name: "Delete" },
   "user.two_factor_enabled": { class_uid: ACCOUNT_CHANGE, activity_id: 10, activity_name: "MFA Factor Enable" },
   "user.two_factor_disabled": { class_uid: ACCOUNT_CHANGE, activity_id: 11, activity_name: "MFA Factor Disable" },
+  "user.banned": { class_uid: ACCOUNT_CHANGE, activity_id: 5, activity_name: "Disable" },
+  "user.unbanned": { class_uid: ACCOUNT_CHANGE, activity_id: 2, activity_name: "Enable" },
+  "user.password_set": { class_uid: ACCOUNT_CHANGE, activity_id: 3, activity_name: "Password Change" },
+  "user.role_changed": { class_uid: ACCOUNT_CHANGE, activity_id: 99, activity_name: "Other" },
 };
 
 /** OCSF activity ids for Entity Management. */

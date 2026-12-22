@@ -120,6 +120,22 @@ function fromTemplate(template: string, event: AuditEvent): Segment[] {
 
 type Builder = (event: AuditEvent, actor: Segment, target: Segment[]) => Segment[];
 
+/** "Abebe changed Sara's role from member to admin", for a person's role in the app or an organization. */
+function roleChange(e: AuditEvent, actor: Segment, target: Segment[]): Segment[] {
+  const role = e.changes?.role;
+  const whose = isSelf(e) ? [text("their")] : [...target, text("'s")];
+  if (!role) return [actor, text(" changed the role of "), ...(isSelf(e) ? [text("themselves")] : target)];
+  return [
+    actor,
+    text(" changed "),
+    ...whose,
+    text(" role from "),
+    { kind: "value", text: formatValue(role.before) },
+    text(" to "),
+    { kind: "value", text: formatValue(role.after) },
+  ];
+}
+
 /** The wording for the actions the Better Auth plugin records. */
 const builtIn: Record<string, Builder> = {
   // An admin who creates a user is the actor, and the new user the target.
@@ -155,6 +171,21 @@ const builtIn: Record<string, Builder> = {
       : [actor, text(" turned off two-factor sign-in for "), ...target],
   "user.impersonation_started": (_e, actor, target) => [actor, text(" started impersonating "), ...target],
   "user.impersonation_stopped": (_e, actor, target) => [actor, text(" stopped impersonating "), ...target],
+  "user.banned": (_e, actor, target) => [actor, text(" banned "), ...target],
+  "user.unbanned": (_e, actor, target) => [actor, text(" lifted the ban on "), ...target],
+  "user.role_changed": (e, actor, target) => roleChange(e, actor, target),
+  "user.password_set": (e, actor, target) =>
+    isSelf(e) || !e.target ? [actor, text(" set a password")] : [actor, text(" set the password of "), ...target],
+  "user.session_revoked": (e, actor, target) => {
+    const which = e.metadata?.sessions;
+    if (isSelf(e) || !e.target) {
+      if (which === "one") return [actor, text(" ended one of their sessions")];
+      if (which === "others") return [actor, text(" signed out their other sessions")];
+      return [actor, text(" signed out everywhere")];
+    }
+    if (which === "one") return [actor, text(" ended a session of "), ...target];
+    return [actor, text(" signed "), ...target, text(" out everywhere")];
+  },
   "organization.member_added": (e, actor, target) =>
     isSelf(e)
       ? [actor, text(" joined the organization")]
@@ -163,20 +194,7 @@ const builtIn: Record<string, Builder> = {
     isSelf(e) || e.metadata?.left === true
       ? [actor, text(" left the organization")]
       : [actor, text(" removed "), ...target, text(" from the organization")],
-  "organization.member_role_changed": (e, actor, target) => {
-    const role = e.changes?.role;
-    const whose = isSelf(e) ? [text("their")] : [...target, text("'s")];
-    if (!role) return [actor, text(" changed the role of "), ...(isSelf(e) ? [text("themselves")] : target)];
-    return [
-      actor,
-      text(" changed "),
-      ...whose,
-      text(" role from "),
-      { kind: "value", text: formatValue(role.before) },
-      text(" to "),
-      { kind: "value", text: formatValue(role.after) },
-    ];
-  },
+  "organization.member_role_changed": (e, actor, target) => roleChange(e, actor, target),
   "organization.invitation_sent": (e, actor, target) => {
     const role = e.metadata?.role;
     return [
