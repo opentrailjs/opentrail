@@ -13,6 +13,11 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      # Vitest 5.1.2 can't read the Blobs jsdom 31.3 makes, which fails the explorer's
+      # download tests. Remove this once a Vitest release reads them.
+      - dependency-name: jsdom
+        versions: [">=31.3.0"]
   # Every GitHub Actions update in one pull request.
   - package-ecosystem: github-actions
     directory: /
