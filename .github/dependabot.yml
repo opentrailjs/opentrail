@@ -1,5 +1,7 @@
 version: 2
 updates:
+  # Every minor and patch update in one pull request; each major update on its own,
+  # so a breaking change gets its own review.
   - package-ecosystem: npm
     directory: /
     schedule:
@@ -9,12 +11,15 @@ updates:
       prefix: build
       include: scope
     groups:
-      development:
-        dependency-type: development
+      minor-and-patch:
         update-types: [minor, patch]
+  # Every GitHub Actions update in one pull request.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     commit-message:
       prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]
