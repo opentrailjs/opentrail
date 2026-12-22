@@ -1,12 +1,5 @@
 export type OpentrailErrorCode =
-  | "VALIDATION"
-  | "WRITE_FAILED"
-  | "INVALID_QUERY"
-  | "INVALID_CURSOR"
-  | "PLUGIN"
-  | "CONFIG"
-  | "NOT_FOUND"
-  | "LEGAL_HOLD";
+  "VALIDATION" | "WRITE_FAILED" | "INVALID_QUERY" | "INVALID_CURSOR" | "PLUGIN" | "CONFIG" | "NOT_FOUND" | "LEGAL_HOLD";
 
 export class OpentrailError extends Error {
   readonly code: OpentrailErrorCode;
