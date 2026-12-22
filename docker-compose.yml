@@ -37,9 +37,13 @@ services:
     image: rabbitmq:4-alpine
     ports:
       - "5672:5672"
-  minio:
-    # S3 for the S3 sink tests: OPENTRAIL_S3_URL=http://localhost:9000
-    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
-    command: server /data
+  s3:
+    # S3 with Object Lock, for the S3 sink tests: OPENTRAIL_S3_URL=http://localhost:9000
+    # OPENTRAIL_S3_ACCESS_KEY=opentrail OPENTRAIL_S3_SECRET_KEY=opentrail-secret
+    image: rustfs/rustfs:1.0.7
+    command: /data
+    environment:
+      RUSTFS_ACCESS_KEY: opentrail
+      RUSTFS_SECRET_KEY: opentrail-secret
     ports:
       - "9000:9000"

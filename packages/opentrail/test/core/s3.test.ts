@@ -1,7 +1,7 @@
 // The S3 sink against a local fake, and against a real S3 server when OPENTRAIL_S3_URL is set:
-//   docker run -d -p 9000:9000 quay.io/minio/minio server /data
+//   docker compose up -d s3
 //   OPENTRAIL_S3_URL=http://localhost:9000 pnpm test
-// OPENTRAIL_S3_ACCESS_KEY and OPENTRAIL_S3_SECRET_KEY default to MinIO's minioadmin.
+// OPENTRAIL_S3_ACCESS_KEY and OPENTRAIL_S3_SECRET_KEY default to the server in docker-compose.yml.
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -244,12 +244,12 @@ describe("s3Sink", () => {
 });
 
 const S3_URL = process.env.OPENTRAIL_S3_URL;
-const minio = {
-  accessKeyId: process.env.OPENTRAIL_S3_ACCESS_KEY ?? "minioadmin",
-  secretAccessKey: process.env.OPENTRAIL_S3_SECRET_KEY ?? "minioadmin",
+const server = {
+  accessKeyId: process.env.OPENTRAIL_S3_ACCESS_KEY ?? "opentrail",
+  secretAccessKey: process.env.OPENTRAIL_S3_SECRET_KEY ?? "opentrail-secret",
 };
 
-/** A signed request to MinIO with an empty body, for the test's own setup and checks. */
+/** A signed request to the S3 server with an empty body, for the test's own setup and checks. */
 async function call(method: string, path: string, headers: Record<string, string> = {}, query = "") {
   const url = `${S3_URL}${encodePath(path)}${query}`;
   const signed = await signRequest({
@@ -258,7 +258,7 @@ async function call(method: string, path: string, headers: Record<string, string
     headers,
     payloadHash: hex(await sha256("")),
     region: "us-east-1",
-    credentials: minio,
+    credentials: server,
   });
   return fetch(url, { method, headers: signed });
 }
@@ -276,7 +276,7 @@ describe.skipIf(!S3_URL)("s3Sink on a real S3 server", () => {
           bucket,
           region: "us-east-1",
           endpoint: S3_URL,
-          credentials: minio,
+          credentials: server,
           maxWait: 0,
           objectLock: { mode: "GOVERNANCE", retain: "1d" },
         }),
