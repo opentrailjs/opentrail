@@ -48,13 +48,15 @@ jobs:
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-      - uses: changesets/action@v1
+      # v2 pushes the release commit and tags through the GitHub API and creates the
+      # GitHub release for each published package.
+      - uses: changesets/action@v2
         with:
-          version: pnpm changeset version
-          publish: pnpm changeset publish
+          version-script: pnpm changeset version
+          publish-script: pnpm changeset publish
           # Conventional Commits, as the pull request title check requires.
-          title: "chore(release): version packages"
-          commit: "chore(release): version packages"
+          pr-title: "chore(release): version packages"
+          commit-message: "chore(release): version packages"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
