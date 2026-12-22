@@ -2,8 +2,10 @@ name: Pull request title
 
 # Pull requests are squash-merged with their title as the commit message, so the
 # title must follow Conventional Commits: see CONTRIBUTING.md.
+# Plain pull_request, not pull_request_target: the check only reads the title, so it
+# needs no write token, and pull_request_target is restricted on public repositories.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, synchronize, reopened]
 
 permissions:
