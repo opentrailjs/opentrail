@@ -104,7 +104,7 @@ Everything ships in `opentrail`. Import what you use; the ORMs, Better Auth, Rea
 | `opentrail/explorer`           | `LogExplorer` and the headless `useLogExplorer` hook: search, filter, open and download events, plus a shadcn/ui version                                                                                                                                |
 | `opentrail/test-utils`         | `runAdapterTests()`, the shared suite every adapter must pass                                                                                                                                                                                           |
 
-The package also ships the `opentrail` CLI: `npx opentrail generate` writes the audit table for your schema, and with Kysely `npx opentrail migrate` creates it. `guard`, `checkpoint`, `verify`, `prune`, `export`, `health` and `erase` cover the append-only guard, signed checkpoints, retention, export, delivery health and erasure; see [the CLI page](https://opentrailjs.github.io/opentrail/docs/cli).
+The package also ships the `opentrail` CLI: `npx opentrail generate` writes the audit table for your schema, and with Kysely `npx opentrail migrate` creates it. `guard`, `checkpoint`, `verify`, `prune`, `export`, `health` and `erase` cover the append-only guard, signed checkpoints, retention, export, delivery health and erasure; see [the CLI page](https://opentrail.dev/docs/cli).
 
 ### Drizzle
 
@@ -118,7 +118,7 @@ await auditedDb.update(invoices).set({ amount: 120 }).where(eq(invoices.id, "inv
 // → invoice.updated with changes { amount: { before: 100, after: 120 } }
 ```
 
-`npx opentrail generate --adapter drizzle --provider pg` adds the table. See [the Drizzle page](https://opentrailjs.github.io/opentrail/docs/drizzle) for transactions, what is and isn't recorded, and driver notes.
+`npx opentrail generate --adapter drizzle --provider pg` adds the table. See [the Drizzle page](https://opentrail.dev/docs/drizzle) for transactions, what is and isn't recorded, and driver notes.
 
 ### Prisma
 
@@ -132,7 +132,7 @@ await db.invoice.update({ where: { id: "inv_1" }, data: { amount: 120 } });
 // → invoice.updated with changes { amount: { before: 100, after: 120 } }
 ```
 
-`npx opentrail generate --adapter prisma --provider pg` writes the model. See [the Prisma page](https://opentrailjs.github.io/opentrail/docs/prisma) for transactions and what is and isn't recorded.
+`npx opentrail generate --adapter prisma --provider pg` writes the model. See [the Prisma page](https://opentrail.dev/docs/prisma) for transactions and what is and isn't recorded.
 
 ### Better Auth
 
@@ -146,7 +146,7 @@ export const audit = opentrail({
 export const auth = betterAuth({ plugins: [organization(), opentrailAudit({ audit })] });
 ```
 
-Passwords and tokens are never recorded, and a failed sign-in keeps the email only when it belongs to an account (`logUnknownEmails: true` keeps the rest). See [the Better Auth page](https://opentrailjs.github.io/opentrail/docs/better-auth).
+Passwords and tokens are never recorded, and a failed sign-in keeps the email only when it belongs to an account (`logUnknownEmails: true` keeps the rest). See [the Better Auth page](https://opentrail.dev/docs/better-auth).
 
 ### The activity feed
 
@@ -167,9 +167,9 @@ opentrail({
 });
 ```
 
-Return `{ actorId: session.user.id }` instead to show each person only their own activity, with `includeOnBehalfOf: true` to add what an agent or an admin impersonating them did for them, or use `ownActivity(auth)` from `opentrail/better-auth`, which does both. See [the feed page](https://opentrailjs.github.io/opentrail/docs/feed).
+Return `{ actorId: session.user.id }` instead to show each person only their own activity, with `includeOnBehalfOf: true` to add what an agent or an admin impersonating them did for them, or use `ownActivity(auth)` from `opentrail/better-auth`, which does both. See [the feed page](https://opentrail.dev/docs/feed).
 
-With Better Auth, it can serve the feed for you instead, at `/api/auth/audit`, with the session it has: `opentrailAudit({ audit, feed: { access: "organization" } })`, and no route or `authorize` of your own. See [Better Auth](https://opentrailjs.github.io/opentrail/docs/better-auth#the-feed-served-by-better-auth).
+With Better Auth, it can serve the feed for you instead, at `/api/auth/audit`, with the session it has: `opentrailAudit({ audit, feed: { access: "organization" } })`, and no route or `authorize` of your own. See [Better Auth](https://opentrail.dev/docs/better-auth#the-feed-served-by-better-auth).
 
 Then render it:
 
@@ -180,7 +180,7 @@ const opentrailClient = createOpentrailClient<typeof audit>({ baseURL: "/api/aud
 <ActivityFeed client={opentrailClient} organizationId={org.id} limit={20} />
 ```
 
-See [the React page](https://opentrailjs.github.io/opentrail/docs/react) for the hook, custom wording and the shadcn/ui component.
+See [the React page](https://opentrail.dev/docs/react) for the hook, custom wording and the shadcn/ui component.
 
 ### Request context
 
@@ -238,15 +238,15 @@ It covers same-millisecond ids, concurrent writes, transactions and plugin table
 
 ## Docs
 
-The docs live in [apps/docs](apps/docs/content/docs) and will be published at [opentrailjs.github.io/opentrail](https://opentrailjs.github.io/opentrail/docs). Good places to start:
+The docs live in [apps/docs](apps/docs/content/docs) and will be published at [opentrailjs.github.io/opentrail](https://opentrail.dev/docs). Good places to start:
 
-- [Introduction](https://opentrailjs.github.io/opentrail/docs) and [Installation](https://opentrailjs.github.io/opentrail/docs/installation)
-- [Concepts](https://opentrailjs.github.io/opentrail/docs/concepts): the event, actions, context, redaction and querying
-- [Drizzle](https://opentrailjs.github.io/opentrail/docs/drizzle), [Prisma](https://opentrailjs.github.io/opentrail/docs/prisma), [Kysely](https://opentrailjs.github.io/opentrail/docs/kysely) and [Better Auth](https://opentrailjs.github.io/opentrail/docs/better-auth)
-- [Frameworks](https://opentrailjs.github.io/opentrail/docs/frameworks), [Queues](https://opentrailjs.github.io/opentrail/docs/queues) and [Sinks and delivery](https://opentrailjs.github.io/opentrail/docs/delivery)
-- [Tamper-evident log](https://opentrailjs.github.io/opentrail/docs/tamper-evident), [Retention](https://opentrailjs.github.io/opentrail/docs/retention) and [Personal data](https://opentrailjs.github.io/opentrail/docs/personal-data)
-- [Security](https://opentrailjs.github.io/opentrail/docs/security) and [Compliance](https://opentrailjs.github.io/opentrail/docs/compliance)
-- [Roadmap](https://opentrailjs.github.io/opentrail/docs/roadmap)
+- [Introduction](https://opentrail.dev/docs) and [Installation](https://opentrail.dev/docs/installation)
+- [Concepts](https://opentrail.dev/docs/concepts): the event, actions, context, redaction and querying
+- [Drizzle](https://opentrail.dev/docs/drizzle), [Prisma](https://opentrail.dev/docs/prisma), [Kysely](https://opentrail.dev/docs/kysely) and [Better Auth](https://opentrail.dev/docs/better-auth)
+- [Frameworks](https://opentrail.dev/docs/frameworks), [Queues](https://opentrail.dev/docs/queues) and [Sinks and delivery](https://opentrail.dev/docs/delivery)
+- [Tamper-evident log](https://opentrail.dev/docs/tamper-evident), [Retention](https://opentrail.dev/docs/retention) and [Personal data](https://opentrail.dev/docs/personal-data)
+- [Security](https://opentrail.dev/docs/security) and [Compliance](https://opentrail.dev/docs/compliance)
+- [Roadmap](https://opentrail.dev/docs/roadmap)
 
 A full Next.js app is in [examples/next-drizzle-better-auth](examples/next-drizzle-better-auth).
 

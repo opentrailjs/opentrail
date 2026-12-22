@@ -4,7 +4,7 @@
   "description": "Audit logs and activity feeds for TypeScript apps, stored in your own database.",
   "license": "MIT",
   "author": "RootMonk",
-  "homepage": "https://opentrailjs.github.io/opentrail",
+  "homepage": "https://opentrail.dev",
   "bugs": "https://github.com/opentrailjs/opentrail/issues",
   "type": "module",
   "repository": {

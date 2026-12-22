@@ -65,7 +65,7 @@ For a first try without a database, use `memoryAdapter()` from `opentrail`.
 
 `drizzle-orm`, `@prisma/client`, `kysely`, `better-auth`, `react`, `fastify` and the other framework libraries are optional peer dependencies: install the ones you use. The Kafka and RabbitMQ helpers work with the client you already have. The `opentrail` CLI writes the audit table (`npx opentrail generate`), runs Kysely migrations, and checks, prunes and exports the log, and `opentrail health` reports each sink's lag.
 
-Read the docs at [opentrailjs.github.io/opentrail](https://opentrailjs.github.io/opentrail/docs). The code is on [GitHub](https://github.com/opentrailjs/opentrail).
+Read the docs at [opentrail.dev](https://opentrail.dev/docs). The code is on [GitHub](https://github.com/opentrailjs/opentrail).
 
 ## License
 

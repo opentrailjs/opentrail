@@ -10,4 +10,4 @@ Fixes go into the latest release. Opentrail is at 0.x, so upgrade to the newest 
 
 ## What Opentrail protects
 
-The [security page of the docs](https://opentrailjs.github.io/opentrail/docs/security) explains what Opentrail does by default (redaction, the closed-by-default feed, organization scoping) and what is left to the app (database grants, trusted proxies, retention).
+The [security page of the docs](https://opentrail.dev/docs/security) explains what Opentrail does by default (redaction, the closed-by-default feed, organization scoping) and what is left to the app (database grants, trusted proxies, retention).

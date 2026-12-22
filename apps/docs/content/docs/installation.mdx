@@ -162,7 +162,7 @@ Change an invoice and its history appears. For the whole team's activity, leave 
 
 If your app uses shadcn/ui, copy in the styled feed instead and change it as you like:
 
-<Run download command="shadcn@latest add https://opentrailjs.github.io/opentrail/r/activity-feed.json" />
+<Run download command="shadcn@latest add https://opentrail.dev/r/activity-feed.json" />
 
 It lands in `components/activity-feed.tsx` and takes the same props as `ActivityFeed`.
 
@@ -175,7 +175,7 @@ It lands in `components/activity-feed.tsx` and takes the same props as `Activity
 Copy this prompt into your coding assistant. It points the assistant at these docs as plain text.
 
 ```txt
-Add Opentrail audit logs to this app. Read https://opentrailjs.github.io/opentrail/llms-full.txt first.
+Add Opentrail audit logs to this app. Read https://opentrail.dev/llms-full.txt first.
 1. Install the opentrail package. Import the adapter for our ORM from opentrail/drizzle or opentrail/prisma, and the feed from opentrail/react.
 2. Add the audit table to our schema and create a migration.
 3. Create lib/audit.ts with opentrail(), the adapter, defineActions for our main records,
