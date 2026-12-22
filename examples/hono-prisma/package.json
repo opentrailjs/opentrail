@@ -12,7 +12,7 @@
     "@prisma/adapter-mariadb": "7.10.1",
     "@prisma/adapter-pg": "7.10.1",
     "@prisma/client": "7.10.1",
-    "hono": "^5.0.1",
+    "hono": "^5.0.3",
     "prisma": "7.10.1"
   }
 }
