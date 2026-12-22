@@ -136,6 +136,22 @@ function roleChange(e: AuditEvent, actor: Segment, target: Segment[]): Segment[]
   ];
 }
 
+/** "Abebe linked their google account", or "Abebe linked a google account to Sara". */
+function linked(e: AuditEvent, actor: Segment, target: Segment[], verb: "linked" | "unlinked"): Segment[] {
+  const provider = typeof e.metadata?.provider === "string" ? e.metadata.provider : "sign-in";
+  const value: Segment = { kind: "value", text: provider };
+  if (isSelf(e) || !e.target) return [actor, text(` ${verb} their `), value, text(" account")];
+  return [actor, text(` ${verb} a `), value, text(verb === "linked" ? " account to " : " account from "), ...target];
+}
+
+/** "Abebe added the passkey Laptop", or "a passkey" when it has no name. */
+function passkey(e: AuditEvent, actor: Segment, verb: "added" | "removed"): Segment[] {
+  const name = e.metadata?.name;
+  return typeof name === "string" && name !== ""
+    ? [actor, text(` ${verb} the passkey `), { kind: "value", text: name }]
+    : [actor, text(` ${verb} a passkey`)];
+}
+
 /** The wording for the actions the Better Auth plugin records. */
 const builtIn: Record<string, Builder> = {
   // An admin who creates a user is the actor, and the new user the target.
@@ -186,6 +202,13 @@ const builtIn: Record<string, Builder> = {
     if (which === "one") return [actor, text(" ended a session of "), ...target];
     return [actor, text(" signed "), ...target, text(" out everywhere")];
   },
+  "user.account_linked": (e, actor, target) => linked(e, actor, target, "linked"),
+  "user.account_unlinked": (e, actor, target) => linked(e, actor, target, "unlinked"),
+  "user.passkey_added": (e, actor) => passkey(e, actor, "added"),
+  "user.passkey_removed": (e, actor) => passkey(e, actor, "removed"),
+  "api_key.created": (_e, actor, target) => [actor, text(" created the API key "), ...target],
+  "api_key.updated": (_e, actor, target) => [actor, text(" changed the API key "), ...target],
+  "api_key.deleted": (_e, actor, target) => [actor, text(" deleted the API key "), ...target],
   "organization.member_added": (e, actor, target) =>
     isSelf(e)
       ? [actor, text(" joined the organization")]

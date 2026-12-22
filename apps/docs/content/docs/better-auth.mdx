@@ -49,6 +49,13 @@ With Better Auth's `twoFactor()` plugin, list `opentrailAudit` after it: `plugin
 | `user.role_changed`                | An admin changes a user's role, with the before and after role, from `setRole` or `adminUpdateUser` |
 | `user.password_set`                | An admin sets a user's password, or a user adds one to an account without, with `setPassword`. Never the password |
 | `user.session_revoked`             | Sessions end: one, the person's other ones, or all of them, by the person or an admin, with how many. Never a token |
+| `user.account_linked`              | A provider's account is linked to someone who already had an account, while signed in or by signing in through it with their verified email, with the provider. Not the account a sign-up makes |
+| `user.account_unlinked`            | A linked account is removed, with the provider                   |
+| `user.passkey_added`               | A passkey is registered, with `@better-auth/passkey`, with its id and name. Never its key |
+| `user.passkey_removed`             | A passkey is deleted                                             |
+| `api_key.created`                  | An API key is created, with `@better-auth/api-key`, with its name and when it expires. Never the key. An organization's key is in that organization |
+| `api_key.updated`                  | An API key changes, with the before and after name, on or off, and expiry |
+| `api_key.deleted`                  | An API key is deleted                                            |
 | `user.deleted`                     | An account is deleted, by the user or an admin                   |
 | `organization.invitation_sent`     | Someone is invited, with the role                                |
 | `organization.member_added`        | An invitation is accepted, or a member is added on the server    |

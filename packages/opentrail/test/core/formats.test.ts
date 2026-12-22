@@ -115,6 +115,10 @@ describe("ocsf()", () => {
       ["user.banned", 5, "Disable"],
       ["user.unbanned", 2, "Enable"],
       ["user.password_set", 3, "Password Change"],
+      ["user.passkey_added", 10, "MFA Factor Enable"],
+      ["user.passkey_removed", 11, "MFA Factor Disable"],
+      ["user.account_linked", 99, "account_linked"],
+      ["user.account_unlinked", 99, "account_unlinked"],
       // OCSF's Other names the activity itself.
       ["user.role_changed", 99, "role_changed"],
     ];

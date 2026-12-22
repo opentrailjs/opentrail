@@ -53,6 +53,13 @@ export const authActions = defineActions({
   "user.role_changed": { target: "user" },
   "user.password_set": { target: "user" },
   "user.session_revoked": { target: "user" },
+  "user.account_linked": { target: "user" },
+  "user.account_unlinked": { target: "user" },
+  "user.passkey_added": { target: "user" },
+  "user.passkey_removed": { target: "user" },
+  "api_key.created": { target: "api_key" },
+  "api_key.updated": { target: "api_key" },
+  "api_key.deleted": { target: "api_key" },
   "organization.member_added": { target: "user" },
   "organization.member_removed": { target: "user" },
   "organization.member_role_changed": { target: "user" },
@@ -156,6 +163,33 @@ interface UserLike {
 interface SessionLike {
   user: UserLike;
   session: { impersonatedBy?: string | null; activeOrganizationId?: string | null; token?: string };
+}
+
+interface AccountLike {
+  userId?: string;
+  providerId?: string;
+}
+
+/** A passkey as the passkey plugin stores it. Its public key and credential id are never recorded. */
+interface PasskeyLike {
+  id?: string;
+  name?: string | null;
+  userId?: string;
+  deviceType?: string;
+}
+
+/** An API key as the api-key plugin stores it, without its hash. Its key is never recorded. */
+interface ApiKeyLike {
+  id?: string;
+  name?: string | null;
+  enabled?: boolean;
+  expiresAt?: Date | string | null;
+  /** The user, or the organization, that owns it. */
+  referenceId?: string;
+}
+
+function apiKeyTarget(key: ApiKeyLike & { id: string }): { type: "api_key"; id: string; name?: string } {
+  return key.name ? { type: "api_key", id: key.id, name: key.name } : { type: "api_key", id: key.id };
 }
 
 interface MemberLike {
@@ -285,7 +319,8 @@ function defined<T extends Record<string, unknown>>(obj: T): T | undefined {
  * organization membership changes, with no other code. With Better Auth's
  * `twoFactor()` plugin it also records two-factor being turned on and off,
  * and with `admin()`, impersonation, bans, role changes and passwords an
- * admin sets. Sessions someone ends are recorded too.
+ * admin sets. Sessions someone ends, linked accounts, and with Better Auth's
+ * passkey and api-key plugins, passkeys and API keys are recorded too.
  *
  * ```ts
  * export const auth = betterAuth({
@@ -317,10 +352,16 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
       signingIn?: UserLike;
       /** The user an admin route changes, as it was before. */
       adminTarget?: UserLike & { role?: unknown; banned?: unknown };
+      /** The passkey a delete removes, read before it is gone. */
+      passkey?: PasskeyLike;
+      /** The API key an update or delete is about, as it was before. */
+      apiKey?: ApiKeyLike;
       /** The sessions a revoke ends, counted before it runs, and who ends them. */
       sessions?: { userId: string; count: number; actor: Actor };
     }
   >();
+  // Users created in this request: the account a sign-up makes alongside one isn't a link.
+  const createdUsers = new WeakMap<object, Set<string>>();
   const remember = (ctx: Ctx, values: NonNullable<ReturnType<typeof pending.get>>) =>
     pending.set(ctx.context, { ...pending.get(ctx.context), ...values });
 
@@ -514,10 +555,44 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
       return {
         options: {
           databaseHooks: {
+            account: {
+              create: {
+                // A link: a provider's account added to someone who already had an account, whether
+                // they linked it while signed in or signed in through it with their verified email.
+                async after(account: AccountLike, ctx: Ctx | null) {
+                  const userId = account.userId;
+                  // Passwords have their own events; an account made with a new user is a sign-up.
+                  if (!ctx?.context || !userId || !account.providerId || account.providerId === "credential") return;
+                  if (createdUsers.get(ctx.context)?.has(userId)) return;
+                  const user = (await findUser(ctx, userId)) ?? { id: userId };
+                  const session = await resolveSession(ctx);
+                  await record(ctx, "user.account_linked", {
+                    actor: session ? sessionActor(session) : userActor(user),
+                    target: userTarget(user),
+                    metadata: { provider: account.providerId },
+                  });
+                },
+              },
+              delete: {
+                async after(account: AccountLike, ctx: Ctx | null) {
+                  // Only an unlink: deleting a user deletes their accounts too.
+                  if (ctx?.path !== "/unlink-account" || !account.userId || !account.providerId) return;
+                  const user = (await findUser(ctx, account.userId)) ?? { id: account.userId };
+                  const session = await resolveSession(ctx);
+                  await record(ctx, "user.account_unlinked", {
+                    actor: session ? sessionActor(session) : userActor(user),
+                    target: userTarget(user),
+                    metadata: { provider: account.providerId },
+                  });
+                },
+              },
+            },
             user: {
               create: {
                 // Covers every way in: email, social, magic link, admin-created users.
                 async after(user: UserLike, ctx: Ctx | null) {
+                  if (ctx?.context)
+                    createdUsers.set(ctx.context, (createdUsers.get(ctx.context) ?? new Set()).add(user.id));
                   const session = ctx ? currentSession(ctx) : null;
                   await record(ctx, "user.signed_up", {
                     actor: session ? sessionActor(session) : userActor(user),
@@ -570,6 +645,28 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
     },
     hooks: {
       before: [
+        {
+          matcher: (ctx: Ctx) => ctx?.path === "/passkey/delete-passkey",
+          handler: createAuthMiddleware(async (ctx) => {
+            const id: unknown = (ctx.body as { id?: unknown } | undefined)?.id;
+            if (typeof id !== "string") return;
+            const found = (await ctx.context.adapter
+              .findOne({ model: "passkey", where: [{ field: "id", value: id }] })
+              .catch(() => null)) as PasskeyLike | null;
+            if (found) remember(ctx, { passkey: found });
+          }),
+        },
+        {
+          matcher: (ctx: Ctx) => ctx?.path === "/api-key/update" || ctx?.path === "/api-key/delete",
+          handler: createAuthMiddleware(async (ctx) => {
+            const keyId: unknown = (ctx.body as { keyId?: unknown } | undefined)?.keyId;
+            if (typeof keyId !== "string") return;
+            const found = (await ctx.context.adapter
+              .findOne({ model: "apikey", where: [{ field: "id", value: keyId }] })
+              .catch(() => null)) as ApiKeyLike | null;
+            if (found) remember(ctx, { apiKey: found });
+          }),
+        },
         {
           matcher: (ctx: Ctx) => typeof ctx?.path === "string" && ADMIN_USER_PATHS.has(ctx.path),
           handler: createAuthMiddleware(async (ctx) => {
@@ -804,6 +901,66 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
               target: userTarget(user),
               metadata: { sessions: SESSION_REVOKE_PATHS[ctx.path], count: ended.count },
             });
+          }),
+        },
+        {
+          matcher: (ctx: Ctx) =>
+            ctx?.path === "/passkey/verify-registration" || ctx?.path === "/passkey/delete-passkey",
+          handler: createAuthMiddleware(async (ctx) => {
+            if (!succeeded(ctx)) return;
+            const added = ctx.path === "/passkey/verify-registration";
+            const key = added ? (ctx.context.returned as PasskeyLike | undefined) : pending.get(ctx.context)?.passkey;
+            if (!key?.id || !key.userId) return;
+            const user = (await findUser(ctx, key.userId)) ?? { id: key.userId };
+            const session = await resolveSession(ctx);
+            await record(ctx, added ? "user.passkey_added" : "user.passkey_removed", {
+              actor: session ? sessionActor(session) : userActor(user),
+              target: userTarget(user),
+              metadata: { passkeyId: key.id, name: key.name ?? undefined, deviceType: key.deviceType },
+            });
+          }),
+        },
+        {
+          matcher: (ctx: Ctx) =>
+            ctx?.path === "/api-key/create" || ctx?.path === "/api-key/update" || ctx?.path === "/api-key/delete",
+          handler: createAuthMiddleware(async (ctx) => {
+            if (!succeeded(ctx)) return;
+            const body = (ctx.body ?? {}) as { keyId?: unknown; userId?: unknown; organizationId?: unknown };
+            const session = await resolveSession(ctx);
+            // A server call may act for a user it names, with no session.
+            const actor = session ? sessionActor(session) : ({ type: "system", id: "system" } as Actor);
+            const userId = session?.user.id ?? (typeof body.userId === "string" ? body.userId : undefined);
+            const before = pending.get(ctx.context)?.apiKey;
+            const out = ctx.context.returned as ApiKeyLike | undefined;
+            const key = ctx.path === "/api-key/delete" ? before : out;
+            const id = key?.id ?? (typeof body.keyId === "string" ? body.keyId : undefined);
+            if (!id) return;
+            // A key an organization owns has the organization as its owner, not the person.
+            const owner = key?.referenceId;
+            const organizationId =
+              ctx.path === "/api-key/create"
+                ? typeof body.organizationId === "string"
+                  ? body.organizationId
+                  : undefined
+                : owner && owner !== userId
+                  ? owner
+                  : undefined;
+            const base = { actor, target: apiKeyTarget({ ...key, id }), ...(organizationId ? { organizationId } : {}) };
+            if (ctx.path === "/api-key/create") {
+              await record(ctx, "api_key.created", { ...base, metadata: { expiresAt: isoOf(out?.expiresAt) } });
+              return;
+            }
+            if (ctx.path === "/api-key/delete") {
+              await record(ctx, "api_key.deleted", base);
+              return;
+            }
+            const changes: Record<string, { before: unknown; after: unknown }> = {};
+            for (const field of ["name", "enabled", "expiresAt"] as const) {
+              const was = field === "expiresAt" ? (isoOf(before?.expiresAt) ?? null) : (before?.[field] ?? null);
+              const now = field === "expiresAt" ? (isoOf(out?.expiresAt) ?? null) : (out?.[field] ?? null);
+              if (before && was !== now) changes[field] = { before: was, after: now };
+            }
+            await record(ctx, "api_key.updated", { ...base, ...(Object.keys(changes).length ? { changes } : {}) });
           }),
         },
         {

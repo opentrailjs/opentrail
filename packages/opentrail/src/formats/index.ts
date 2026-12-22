@@ -45,6 +45,11 @@ const ACCOUNT_ACTIONS: Record<string, { class_uid: number; activity_id: number; 
   "user.unbanned": { class_uid: ACCOUNT_CHANGE, activity_id: 2, activity_name: "Enable" },
   "user.password_set": { class_uid: ACCOUNT_CHANGE, activity_id: 3, activity_name: "Password Change" },
   "user.role_changed": { class_uid: ACCOUNT_CHANGE, activity_id: 99, activity_name: "Other" },
+  // A passkey is a way to prove who you are: OCSF's closest activities are the MFA factor ones.
+  "user.passkey_added": { class_uid: ACCOUNT_CHANGE, activity_id: 10, activity_name: "MFA Factor Enable" },
+  "user.passkey_removed": { class_uid: ACCOUNT_CHANGE, activity_id: 11, activity_name: "MFA Factor Disable" },
+  "user.account_linked": { class_uid: ACCOUNT_CHANGE, activity_id: 99, activity_name: "Other" },
+  "user.account_unlinked": { class_uid: ACCOUNT_CHANGE, activity_id: 99, activity_name: "Other" },
 };
 
 /** OCSF activity ids for Entity Management. */

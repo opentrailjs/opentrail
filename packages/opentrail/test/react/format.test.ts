@@ -101,6 +101,32 @@ describe("formatEvent", () => {
         { action: "user.session_revoked", target: other, metadata: { sessions: "all" } },
         "Abebe signed Sara out everywhere",
       ],
+      [
+        { action: "user.account_linked", target: self, metadata: { provider: "google" } },
+        "Abebe linked their google account",
+      ],
+      [
+        { action: "user.account_unlinked", target: self, metadata: { provider: "github" } },
+        "Abebe unlinked their github account",
+      ],
+      [{ action: "user.passkey_added", target: self, metadata: { name: "Laptop" } }, "Abebe added the passkey Laptop"],
+      [{ action: "user.passkey_added", target: self }, "Abebe added a passkey"],
+      [
+        { action: "user.passkey_removed", target: self, metadata: { name: "Laptop" } },
+        "Abebe removed the passkey Laptop",
+      ],
+      [
+        { action: "api_key.created", target: { type: "api_key", id: "k1", name: "CI" } },
+        "Abebe created the API key CI",
+      ],
+      [
+        { action: "api_key.updated", target: { type: "api_key", id: "k1", name: "CI" } },
+        "Abebe changed the API key CI",
+      ],
+      [
+        { action: "api_key.deleted", target: { type: "api_key", id: "k1", name: "CI" } },
+        "Abebe deleted the API key CI",
+      ],
       [{ action: "organization.member_added", target: self }, "Abebe joined the organization"],
       [{ action: "organization.member_added", target: other }, "Abebe added Sara to the organization"],
       [

@@ -40,7 +40,8 @@ Account events go in the class OCSF has for them, with the user they happened to
 | `user.two_factor_enabled`, `user.two_factor_disabled`           | Account Change (3001): 10 MFA Factor Enable, 11 MFA Factor Disable |
 | `user.banned`, `user.unbanned`                                  | Account Change (3001): 5 Disable, 2 Enable      |
 | `user.password_set`                                             | Account Change (3001): 3 Password Change        |
-| `user.role_changed`                                             | Account Change (3001): 99 Other, named `role_changed` |
+| `user.role_changed`, `user.account_linked`, `user.account_unlinked` | Account Change (3001): 99 Other, named after the action |
+| `user.passkey_added`, `user.passkey_removed`                    | Account Change (3001): 10 MFA Factor Enable, 11 MFA Factor Disable |
 
 Those are the actions the [Better Auth plugin](/docs/better-auth) writes. Authentication events also name your product as `service`. Every other event uses the Entity Management class (3004): the record the event happened to is the entity. The last word of the action picks the activity:
 
