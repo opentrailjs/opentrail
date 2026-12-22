@@ -7,7 +7,7 @@
   },
   "files": {
     "ignoreUnknown": true,
-    "includes": ["**", "!**/dist", "!**/.turbo", "!**/node_modules", "!.changeset/*.md"]
+    "includes": ["**", "!**/dist", "!**/.turbo", "!**/node_modules", "!.changeset/*.md", "!**/CHANGELOG.md"]
   },
   "formatter": {
     "enabled": true,
