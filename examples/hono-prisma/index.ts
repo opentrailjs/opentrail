@@ -1,4 +1,4 @@
-// Phase 4 check: the Hono + Prisma app records the same events as the Drizzle
+// Hono and Prisma: the app records the same events as the Drizzle
 // example. On SQLite always, and on Postgres and MySQL when their URLs are set:
 //   OPENTRAIL_PG_URL=postgres://... OPENTRAIL_MYSQL_URL=mysql://... pnpm --filter @opentrail/example-hono-prisma start
 // `docker compose up -d` in the repo root starts both databases.

@@ -52,13 +52,13 @@ jobs:
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm test
-      - name: Run the phase 1 example
+      - name: Run the memory example
         run: pnpm example
-      - name: Run the phase 2 example on SQLite
+      - name: Run the Drizzle example on SQLite
         run: pnpm --filter @opentrail/example-drizzle-invoices example
-      - name: Run the phase 3 example with Better Auth
+      - name: Run the Better Auth example
         run: pnpm --filter @opentrail/example-better-auth-feed example
-      - name: Run the phase 4 example with Hono and Prisma on SQLite
+      - name: Run the Hono and Prisma example on SQLite
         run: pnpm --filter @opentrail/example-hono-prisma example
       - name: Run the queue example (context through a queue)
         run: pnpm --filter @opentrail/example-queue-memory example
@@ -160,9 +160,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm test
-      - name: Run the phase 2 example on SQLite, Postgres and MySQL
+      - name: Run the Drizzle example on SQLite, Postgres and MySQL
         run: pnpm --filter @opentrail/example-drizzle-invoices example
-      - name: Run the phase 4 example on SQLite, Postgres and MySQL
+      - name: Run the Hono and Prisma example on SQLite, Postgres and MySQL
         run: pnpm --filter @opentrail/example-hono-prisma example
       - name: Run the Express and Kysely example on SQLite, Postgres, MySQL and SQL Server
         run: pnpm --filter @opentrail/example-express-kysely example

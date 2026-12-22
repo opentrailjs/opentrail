@@ -34,7 +34,7 @@ describe("redaction", () => {
     "clientsecret",
     "cardnumber",
     "totp",
-    // Added in the phase 5 security review.
+    // Short spellings, and secrets with other names.
     "passwd",
     "pwd",
     "jwt",
@@ -42,7 +42,7 @@ describe("redaction", () => {
     "private_key",
     "cvv",
     "cvc",
-    // Added in the release review.
+    // Credentials, connection strings, recovery codes and personal numbers.
     "credential",
     "credentials",
     "dbCredentials",
@@ -55,7 +55,7 @@ describe("redaction", () => {
     "dsn",
     "sentryDsn",
     "ssn",
-    // Added for S6 in the December 2026 review.
+    // Backup and recovery codes, session ids, bearer tokens, PINs and IBANs.
     "backupCodes",
     "backup_codes",
     "recoveryCodes",

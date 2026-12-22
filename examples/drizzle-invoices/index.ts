@@ -1,4 +1,4 @@
-// Phase 2 check: updating an invoice records an event with the right before and
+// Drizzle: updating an invoice records an event with the right before and
 // after values, on SQLite always, and on Postgres and MySQL when their URLs are set:
 //   OPENTRAIL_PG_URL=postgres://... OPENTRAIL_MYSQL_URL=mysql://... pnpm --filter @opentrail/example-drizzle-invoices start
 // `docker compose up -d` in the repo root starts both databases.

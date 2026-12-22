@@ -9,10 +9,9 @@ import { gzipSync } from "node:zlib";
 const dist = join(dirname(fileURLToPath(import.meta.url)), "../packages/opentrail/dist");
 
 /**
- * Budgets in kB, gzipped, for the entry and every chunk it imports. About 10%
- * above the size when set: on Dec 14, 2026, after the pre-release security
- * fixes, and for the entries the fixes from the December 2026 review grew,
- * after them.
+ * Budgets in kB, gzipped, for the entry and every chunk it imports, set about
+ * 10% above each entry's size. A change that grows an entry past its budget
+ * fails the check: raise the budget in the same change, with the reason.
  */
 const BUDGETS: Record<string, number> = {
   index: 43,

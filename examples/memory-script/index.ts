@@ -1,4 +1,4 @@
-// Phase 1 check: log and query events in memory with full types.
+// Log and query events in memory, with full types.
 // Run with `pnpm --filter @opentrail/example-memory-script start` (Node 22.18+ runs TypeScript directly).
 import { defineActions, memoryAdapter, opentrail } from "opentrail";
 
