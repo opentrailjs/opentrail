@@ -1,0 +1,55 @@
+name: Bug report
+description: Something doesn't work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. To report a vulnerability, please follow the [security policy](https://github.com/opentrailjs/opentrail/security/policy) instead.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: The smallest code that shows the problem, or a link to a repository.
+      render: ts
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Opentrail version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: adapter
+    attributes:
+      label: Adapter
+      options:
+        - Drizzle
+        - Prisma
+        - Kysely
+        - Memory
+        - Other
+  - type: dropdown
+    id: database
+    attributes:
+      label: Database
+      options:
+        - Postgres
+        - MySQL
+        - SQLite
+        - SQL Server
+        - Not relevant
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Node version, framework and versions of related packages (Drizzle, Prisma, Kysely, Better Auth, React).
