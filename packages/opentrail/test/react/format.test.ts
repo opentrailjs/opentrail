@@ -127,6 +127,44 @@ describe("formatEvent", () => {
         { action: "api_key.deleted", target: { type: "api_key", id: "k1", name: "CI" } },
         "Abebe deleted the API key CI",
       ],
+      [
+        { action: "organization.created", target: { type: "organization", id: "o1", name: "Acme" } },
+        "Abebe created the organization Acme",
+      ],
+      [
+        {
+          action: "organization.updated",
+          target: { type: "organization", id: "o1", name: "Acme Inc" },
+          changes: { name: { before: "Acme", after: "Acme Inc" } },
+        },
+        "Abebe renamed the organization from Acme to Acme Inc",
+      ],
+      [
+        {
+          action: "organization.updated",
+          target: { type: "organization", id: "o1", name: "Acme" },
+          changes: { logo: { before: null, after: "https://acme.example/logo.png" } },
+        },
+        "Abebe changed the organization Acme",
+      ],
+      [
+        { action: "organization.deleted", target: { type: "organization", id: "o1", name: "Acme" } },
+        "Abebe deleted the organization Acme",
+      ],
+      [
+        {
+          action: "organization.invitation_canceled",
+          target: { type: "invitation", id: "i1", name: "sara@example.com" },
+        },
+        "Abebe canceled the invitation for sara@example.com",
+      ],
+      [
+        {
+          action: "organization.invitation_rejected",
+          target: { type: "invitation", id: "i1", name: "abebe@example.com" },
+        },
+        "Abebe declined the invitation to the organization",
+      ],
       [{ action: "organization.member_added", target: self }, "Abebe joined the organization"],
       [{ action: "organization.member_added", target: other }, "Abebe added Sara to the organization"],
       [

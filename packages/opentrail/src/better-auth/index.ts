@@ -64,6 +64,11 @@ export const authActions = defineActions({
   "organization.member_removed": { target: "user" },
   "organization.member_role_changed": { target: "user" },
   "organization.invitation_sent": { target: "invitation" },
+  "organization.invitation_canceled": { target: "invitation" },
+  "organization.invitation_rejected": { target: "invitation" },
+  "organization.created": { target: "organization" },
+  "organization.updated": { target: "organization" },
+  "organization.deleted": { target: "organization" },
 });
 
 export type AuthAction = keyof typeof authActions;
@@ -186,6 +191,34 @@ interface ApiKeyLike {
   expiresAt?: Date | string | null;
   /** The user, or the organization, that owns it. */
   referenceId?: string;
+}
+
+interface OrganizationLike {
+  id?: string;
+  name?: string;
+  slug?: string;
+  logo?: string | null;
+}
+
+interface InvitationLike {
+  id?: string;
+  email?: string;
+  role?: string;
+  organizationId?: string;
+}
+
+function organizationTarget(org: OrganizationLike & { id: string }): {
+  type: "organization";
+  id: string;
+  name?: string;
+} {
+  return org.name ? { type: "organization", id: org.id, name: org.name } : { type: "organization", id: org.id };
+}
+
+function invitationTarget(invitation: InvitationLike & { id: string }): { type: string; id: string; name?: string } {
+  return invitation.email
+    ? { type: "invitation", id: invitation.id, name: invitation.email }
+    : { type: "invitation", id: invitation.id };
 }
 
 function apiKeyTarget(key: ApiKeyLike & { id: string }): { type: "api_key"; id: string; name?: string } {
@@ -315,8 +348,8 @@ function defined<T extends Record<string, unknown>>(obj: T): T | undefined {
 
 /**
  * A Better Auth plugin that records sign-ups, sign-ins, sign-outs, password
- * changes and resets, email verification and changes, account deletion and
- * organization membership changes, with no other code. With Better Auth's
+ * changes and resets, email verification and changes, account deletion,
+ * organizations and their invitations and members, with no other code. With Better Auth's
  * `twoFactor()` plugin it also records two-factor being turned on and off,
  * and with `admin()`, impersonation, bans, role changes and passwords an
  * admin sets. Sessions someone ends, linked accounts, and with Better Auth's
@@ -352,6 +385,8 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
       signingIn?: UserLike;
       /** The user an admin route changes, as it was before. */
       adminTarget?: UserLike & { role?: unknown; banned?: unknown };
+      /** The organization an update changes, as it was before. */
+      organization?: OrganizationLike;
       /** The passkey a delete removes, read before it is gone. */
       passkey?: PasskeyLike;
       /** The API key an update or delete is about, as it was before. */
@@ -645,6 +680,20 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
     },
     hooks: {
       before: [
+        {
+          matcher: (ctx: Ctx) => ctx?.path === "/organization/update",
+          handler: createAuthMiddleware(async (ctx) => {
+            // As Better Auth reads it: the one named, or the person's active organization.
+            const named: unknown = (ctx.body as { organizationId?: unknown } | undefined)?.organizationId;
+            const id =
+              typeof named === "string" && named ? named : (await resolveSession(ctx))?.session.activeOrganizationId;
+            if (!id) return;
+            const found = (await ctx.context.adapter
+              .findOne({ model: "organization", where: [{ field: "id", value: id }] })
+              .catch(() => null)) as OrganizationLike | null;
+            if (found) remember(ctx, { organization: found });
+          }),
+        },
         {
           matcher: (ctx: Ctx) => ctx?.path === "/passkey/delete-passkey",
           handler: createAuthMiddleware(async (ctx) => {
@@ -1010,6 +1059,60 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
               organizationId: invitation.organizationId,
               metadata: { role: invitation.role },
             });
+          }),
+        },
+        {
+          matcher: (ctx: Ctx) =>
+            ctx?.path === "/organization/create" ||
+            ctx?.path === "/organization/update" ||
+            ctx?.path === "/organization/delete",
+          handler: createAuthMiddleware(async (ctx) => {
+            const org = ctx.context.returned as OrganizationLike | undefined;
+            if (!succeeded(ctx) || !org?.id) return;
+            const session = await resolveSession(ctx);
+            // A server call that makes one for a user it names has no session: the system did it.
+            const actor = session ? sessionActor(session) : ({ type: "system", id: "system" } as Actor);
+            const base = { actor, target: organizationTarget({ ...org, id: org.id }), organizationId: org.id };
+            if (ctx.path === "/organization/create") {
+              await record(ctx, "organization.created", { ...base, metadata: { slug: org.slug } });
+              return;
+            }
+            if (ctx.path === "/organization/delete") {
+              await record(ctx, "organization.deleted", base);
+              return;
+            }
+            const before = pending.get(ctx.context)?.organization;
+            const changes: Record<string, { before: unknown; after: unknown }> = {};
+            for (const field of ["name", "slug", "logo"] as const) {
+              const was = before?.[field] ?? null;
+              const now = org[field] ?? null;
+              if (before && was !== now) changes[field] = { before: was, after: now };
+            }
+            await record(ctx, "organization.updated", { ...base, ...(Object.keys(changes).length ? { changes } : {}) });
+          }),
+        },
+        {
+          matcher: (ctx: Ctx) =>
+            ctx?.path === "/organization/cancel-invitation" || ctx?.path === "/organization/reject-invitation",
+          handler: createAuthMiddleware(async (ctx) => {
+            if (!succeeded(ctx)) return;
+            const out = ctx.context.returned as (InvitationLike & { invitation?: InvitationLike }) | undefined;
+            // cancel-invitation answers the invitation; reject-invitation answers { invitation, member }.
+            const invitation = ctx.path === "/organization/reject-invitation" ? out?.invitation : out;
+            if (!invitation?.id || !invitation.organizationId) return;
+            const session = await resolveSession(ctx);
+            await record(
+              ctx,
+              ctx.path === "/organization/cancel-invitation"
+                ? "organization.invitation_canceled"
+                : "organization.invitation_rejected",
+              {
+                actor: session ? sessionActor(session) : { type: "system", id: "system" },
+                target: invitationTarget({ ...invitation, id: invitation.id }),
+                organizationId: invitation.organizationId,
+                metadata: { role: invitation.role },
+              },
+            );
           }),
         },
         {

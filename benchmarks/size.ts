@@ -18,7 +18,7 @@ const BUDGETS: Record<string, number> = {
   index: 43,
   drizzle: 64,
   prisma: 59,
-  "better-auth": 49,
+  "better-auth": 55,
   "better-auth-client": 1,
   client: 4,
   react: 10,

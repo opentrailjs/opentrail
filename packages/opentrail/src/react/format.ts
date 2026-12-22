@@ -209,6 +209,21 @@ const builtIn: Record<string, Builder> = {
   "api_key.created": (_e, actor, target) => [actor, text(" created the API key "), ...target],
   "api_key.updated": (_e, actor, target) => [actor, text(" changed the API key "), ...target],
   "api_key.deleted": (_e, actor, target) => [actor, text(" deleted the API key "), ...target],
+  "organization.created": (_e, actor, target) => [actor, text(" created the organization "), ...target],
+  "organization.updated": (e, actor, target) => {
+    const name = e.changes?.name;
+    if (!name) return [actor, text(" changed the organization "), ...target];
+    return [
+      actor,
+      text(" renamed the organization from "),
+      { kind: "value", text: formatValue(name.before) },
+      text(" to "),
+      { kind: "value", text: formatValue(name.after) },
+    ];
+  },
+  "organization.deleted": (_e, actor, target) => [actor, text(" deleted the organization "), ...target],
+  "organization.invitation_canceled": (_e, actor, target) => [actor, text(" canceled the invitation for "), ...target],
+  "organization.invitation_rejected": (_e, actor) => [actor, text(" declined the invitation to the organization")],
   "organization.member_added": (e, actor, target) =>
     isSelf(e)
       ? [actor, text(" joined the organization")]

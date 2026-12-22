@@ -160,7 +160,8 @@ describe("the feed as Better Auth endpoints", () => {
     });
     await t.auth.api.setActiveOrganization({ body: { organizationId: team?.id as string }, headers: abebe.headers });
     const { data } = await t.authClient.audit.feed({ fetchOptions: { headers: abebe.headers } });
-    expect(data?.events.map((e) => e.target?.id)).toEqual(["inv_1"]);
+    // The invoice, and the organization being created: nothing from another organization.
+    expect(data?.events.map((e) => e.target?.id)).toEqual(["inv_1", team?.id]);
   });
 
   it("decides by the person's role in the active organization, with access: { roles }", async () => {

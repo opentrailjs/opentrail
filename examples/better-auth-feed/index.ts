@@ -115,7 +115,7 @@ for (const event of page.events) console.log(`  ${formatEvent(event, { actions: 
 assert.ok(page.events.every((e) => e.organizationId === org.id));
 assert.deepEqual(
   page.events.map((e) => e.action),
-  ["invoice.updated", "organization.member_added", "organization.invitation_sent"],
+  ["invoice.updated", "organization.member_added", "organization.invitation_sent", "organization.created"],
 );
 
 // Without a session, or with no active organization, the feed refuses.

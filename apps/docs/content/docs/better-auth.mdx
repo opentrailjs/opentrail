@@ -57,7 +57,12 @@ With Better Auth's `twoFactor()` plugin, list `opentrailAudit` after it: `plugin
 | `api_key.updated`                  | An API key changes, with the before and after name, on or off, and expiry |
 | `api_key.deleted`                  | An API key is deleted                                            |
 | `user.deleted`                     | An account is deleted, by the user or an admin                   |
+| `organization.created`             | An organization is created, with its slug. On the server for a user you name, the actor is `system` |
+| `organization.updated`             | An organization changes, with the before and after name, slug and logo |
+| `organization.deleted`             | An organization is deleted                                       |
 | `organization.invitation_sent`     | Someone is invited, with the role                                |
+| `organization.invitation_canceled` | The organization cancels an invitation                           |
+| `organization.invitation_rejected` | The person invited turns it down                                 |
 | `organization.member_added`        | An invitation is accepted, or a member is added on the server    |
 | `organization.member_removed`      | A member is removed or leaves                                    |
 | `organization.member_role_changed` | A role changes, with the before and after role                   |
