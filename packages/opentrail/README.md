@@ -1,6 +1,12 @@
-# opentrail
+# Opentrail
 
 Open-source audit logs for TypeScript apps. Runs inside your app, stores in your own database.
+
+[![npm](https://img.shields.io/npm/v/opentrail?color=blue)](https://www.npmjs.com/package/opentrail)
+[![CI](https://github.com/opentrailjs/opentrail/actions/workflows/ci.yml/badge.svg)](https://github.com/opentrailjs/opentrail/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/opentrailjs/opentrail/blob/main/LICENSE)
+
+[Documentation](https://opentrail.dev/docs) · [GitHub](https://github.com/opentrailjs/opentrail) · [Examples](https://github.com/opentrailjs/opentrail/tree/main/examples)
 
 ```sh
 npm i opentrail
@@ -43,10 +49,11 @@ For a first try without a database, use `memoryAdapter()` from `opentrail`.
 | `opentrail/kysely`             | `kyselyAdapter` for Postgres, MySQL, SQLite and SQL Server                                                                                           |
 | `opentrail/better-auth`        | `opentrailAudit`, `betterAuthContext`, `ownActivity` and `accessByRole`                                                                              |
 | `opentrail/better-auth/client` | `opentrailAuditClient`, the auth client's plugin for the feed Better Auth serves                                                                     |
-| `opentrail/next`               | `withOpentrail` for route handlers                                                                                                                   |
+| `opentrail/next`               | `withOpentrail` and `toNextJsHandler`                                                                                                                |
+| `opentrail/node`               | `toNodeHandler`, for `node:http`, Express and NestJS                                                                                                 |
 | `opentrail/hono`               | `opentrailHono` middleware                                                                                                                           |
 | `opentrail/express`            | `opentrailExpress` middleware                                                                                                                        |
-| `opentrail/fastify`            | the `opentrailFastify` plugin                                                                                                                        |
+| `opentrail/fastify`            | the `opentrailFastify` plugin and `toFastifyHandler`                                                                                                 |
 | `opentrail/nestjs`             | `OpentrailInterceptor`                                                                                                                               |
 | `opentrail/trpc`               | `opentrailTrpc` middleware                                                                                                                           |
 | `opentrail/kafka`              | `kafkaSource`, `kafkaProducer` and `kafkaSink` for KafkaJS and Confluent                                                                             |
@@ -65,7 +72,7 @@ For a first try without a database, use `memoryAdapter()` from `opentrail`.
 
 `drizzle-orm`, `@prisma/client`, `kysely`, `better-auth`, `react`, `fastify` and the other framework libraries are optional peer dependencies: install the ones you use. The Kafka and RabbitMQ helpers work with the client you already have. The `opentrail` CLI writes the audit table (`npx opentrail generate`), runs Kysely migrations, and checks, prunes and exports the log, and `opentrail health` reports each sink's lag.
 
-Read the docs at [opentrail.dev](https://opentrail.dev/docs). The code is on [GitHub](https://github.com/opentrailjs/opentrail).
+The full documentation is at [opentrail.dev](https://opentrail.dev/docs). To report a vulnerability, see the [security policy](https://github.com/opentrailjs/opentrail/security/policy).
 
 ## License
 
