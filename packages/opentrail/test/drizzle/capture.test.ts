@@ -3,7 +3,7 @@ import { withReplicas as mysqlReplicas } from "drizzle-orm/mysql-core";
 import * as pg from "drizzle-orm/pg-core";
 import { withReplicas as sqliteReplicas } from "drizzle-orm/sqlite-core";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { drizzleAdapter, withAudit } from "../../src/drizzle/index";
+import { drizzleAdapter, type WithAuditOptions, withAudit } from "../../src/drizzle/index";
 import { auditTable } from "../../src/drizzle/schema";
 import { type AuditEvent, defineActions, opentrail } from "../../src/index";
 import { accountsWithoutUnique, appSchema, cascadeSchema } from "./setup/app-schema";
@@ -1366,6 +1366,55 @@ describe("withAudit options", () => {
     // Reads pass straight through.
     raw.run(sql`create table keyless (body text)`);
     expect(await db.select().from(keyless)).toEqual([]);
+  });
+
+  it("refuses a table or a field your schema doesn't have, which would never be recorded", async () => {
+    const { default: Database } = await import("better-sqlite3");
+    const { drizzle } = await import("drizzle-orm/better-sqlite3");
+    const { sqliteTable, text } = await import("drizzle-orm/sqlite-core");
+    const { drizzle: pgProxy } = await import("drizzle-orm/pg-proxy");
+    const { pgSchema, pgTable, text: pgText } = await import("drizzle-orm/pg-core");
+    const raw = drizzle({ client: new Database(":memory:") });
+    const logger = { warn: vi.fn() };
+    const audit = opentrail({ database: drizzleAdapter(raw), logger });
+    const lineItems = sqliteTable("line_items", { id: text("id").primaryKey(), updatedAt: text("updated_at") });
+    const schema = { lineItems, helper: () => 1 };
+    const wrap = (tables: WithAuditOptions["tables"]) => withAudit(raw, audit, { tables, schema });
+    expect(() => wrap({ line_items: { ignore: ["updatedAt"] } })).not.toThrow();
+    // The name it has in code, as in Drizzle's own config, and a typo.
+    expect(() => wrap({ lineItems: true })).toThrow(
+      'withAudit found no table "lineItems" in your schema. Use its name in the database: "line_items".',
+    );
+    expect(() => wrap({ line_itms: true })).toThrow(/no table "line_itms" in your schema\. It has: "line_items"\./);
+    expect(() => wrap({ line_items: { ignore: ["updated_at"] } })).toThrow(
+      'Table "line_items" has no field "updated_at" to ignore. Use its key in the Drizzle table: "updatedAt".',
+    );
+    expect(() => wrap({ line_items: { ignore: ["updatdAt"] } })).toThrow(/no field "updatdAt".*"id", "updatedAt"/);
+    // From drizzle(client, { schema }), without passing it again.
+    const known = drizzle({ client: new Database(":memory:"), schema });
+    expect(() => withAudit(known, audit, { tables: { lineItems: true } })).toThrow(/"line_items"/);
+    // A name that two database schemas share says which one it means.
+    const users = pgTable("users", { id: pgText("id").primaryKey() });
+    const crmUsers = pgSchema("crm").table("users", { id: pgText("id").primaryKey() });
+    const erpUsers = pgSchema("erp").table("users", { id: pgText("id").primaryKey() });
+    const pg = pgProxy(async () => ({ rows: [] }));
+    const wrapPg = (tables: Record<string, unknown>) =>
+      withAudit(pg, audit, { tables: { users: true }, schema: tables });
+    expect(() => wrapPg({ crmUsers })).not.toThrow();
+    expect(() => wrapPg({ crmUsers, users })).not.toThrow();
+    expect(() => wrapPg({ crmUsers, erpUsers })).toThrow(
+      'There is more than one table "users": use "crm.users" or "erp.users".',
+    );
+    expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining("line_items"));
+
+    // Without the schema there is nothing to check the names with, until a write that looks like the one meant.
+    const blind = withAudit(raw, audit, { tables: { lineItems: true } });
+    raw.run(sql`create table line_items (id text primary key, updated_at text)`);
+    await blind.insert(lineItems).values({ id: "1" });
+    await blind.insert(lineItems).values({ id: "2" });
+    const said = logger.warn.mock.calls.filter(([m]) => String(m).includes('"line_items"'));
+    expect(said).toHaveLength(1);
+    expect(said[0]?.[0]).toContain('records nothing for the table "line_items": `tables` has "lineItems"');
   });
 
   it("records a value object as its toJSON writes it, as Prisma's Decimal is", async () => {

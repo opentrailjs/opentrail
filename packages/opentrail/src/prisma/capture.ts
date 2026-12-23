@@ -25,14 +25,14 @@ export interface CaptureModelOptions {
    */
   target?: string;
   /** Fields that are never recorded, by their name in the Prisma model, e.g. `["updatedAt"]`. */
-  ignore?: string[];
+  ignore?: readonly string[];
   /** A display name for the target, taken from the row, e.g. `(row) => row.number`. */
   name?: (row: Row) => string | null | undefined;
   /**
    * The fields that identify a row. Read from the schema when left out
    * (`@id`, `@@id`, or else the first `@unique`).
    */
-  id?: string[];
+  id?: readonly string[];
 }
 
 export interface OpentrailExtensionOptions {
@@ -181,6 +181,14 @@ function describeModels(
         `Invalid target "${target}" for model "${model}". Use lower case letters, digits and _.`,
       );
     }
+    const fields = runtime?.fields?.map((f) => f.name);
+    const unknown = fields ? o.ignore?.find((f) => !fields.includes(f)) : undefined;
+    if (fields && unknown !== undefined) {
+      throw new OpentrailError(
+        "CONFIG",
+        `Model "${model}" has no field "${unknown}" to ignore. It has: ${fields.map((f) => `"${f}"`).join(", ")}.`,
+      );
+    }
     const table = fromSchema?.table ?? runtime?.dbName ?? model;
     out.set(model, {
       model,
@@ -188,7 +196,7 @@ function describeModels(
       target,
       ignore: new Set(o.ignore ?? []),
       label: o.name,
-      id,
+      id: [...id],
       redact: tableNameRedactor(audit.options.redact, table, target, resolveSecret(audit.options.secret)),
       captured: true,
     });

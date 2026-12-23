@@ -36,7 +36,7 @@ export interface CaptureTableOptions {
    */
   target?: string;
   /** Fields that are never recorded, by their key in the Drizzle table, e.g. `["updatedAt"]`. */
-  ignore?: string[];
+  ignore?: readonly string[];
   /** A display name for the target, taken from the row, e.g. `(row) => row.number`. */
   name?: (row: Row) => string | null | undefined;
 }
@@ -58,7 +58,8 @@ export interface WithAuditOptions {
    * Opentrail reads its foreign keys, so rows that `ON DELETE CASCADE`,
    * `SET NULL`, `SET DEFAULT` or `ON UPDATE CASCADE` change in captured
    * tables are recorded too, also when the statement is on a table that
-   * isn't captured. Taken from the db when it was made with `{ schema }`.
+   * isn't captured. It also checks the names in `tables` and `ignore`
+   * against it, so a misspelled one is an error when your app starts. Taken from the db when it was made with `{ schema }`.
    */
   schema?: Record<string, unknown>;
   /**
@@ -226,6 +227,51 @@ function optionsFor(shared: Shared, table: Table): true | CaptureTableOptions | 
   return !known || (known.size === 1 && known.has(name)) ? tables[short] : undefined;
 }
 
+const quoted = (names: Iterable<string>) => [...names].map((n) => `"${n}"`).join(", ");
+/** A name without its case, `_` and database schema: `lineItems` and `crm.line_items` are alike. */
+const plainName = (name: string) =>
+  name
+    .slice(name.lastIndexOf(".") + 1)
+    .replace(/_/g, "")
+    .toLowerCase();
+
+/** Checks the names in `tables` against the app's schema: one that isn't there would record nothing, in silence. */
+function checkTables(shared: Shared, schema: ReadonlySet<Table>): void {
+  const names = new Set([...schema].map(tableName));
+  for (const key of Object.keys(shared.options.tables)) {
+    if (names.has(key)) continue;
+    const full = shared.fullNames.get(key);
+    if (full?.size === 1) continue;
+    if (full) {
+      throw new OpentrailError(
+        "CONFIG",
+        `There is more than one table "${key}": use ${[...full].map((n) => `"${n}"`).join(" or ")}.`,
+      );
+    }
+    const alike = [...names].filter((n) => plainName(n) === plainName(key));
+    throw new OpentrailError(
+      "CONFIG",
+      `withAudit found no table "${key}" in your schema. ` +
+        (alike.length > 0 ? `Use its name in the database: ${quoted(alike)}.` : `It has: ${quoted(names)}.`),
+    );
+  }
+  // Its other options too: now, rather than at the first write.
+  for (const table of schema) describeTable(shared, table);
+}
+
+function checkIgnore(name: string, table: Table, ignore: readonly string[]): void {
+  const columns = getTableColumns(table) as Record<string, Column>;
+  for (const field of ignore) {
+    if (columns[field]) continue;
+    const key = Object.keys(columns).find((k) => columns[k]?.name === field);
+    throw new OpentrailError(
+      "CONFIG",
+      `Table "${name}" has no field "${field}" to ignore. ` +
+        (key ? `Use its key in the Drizzle table: "${key}".` : `It has: ${quoted(Object.keys(columns))}.`),
+    );
+  }
+}
+
 function describeTable(shared: Shared, table: Table): TableInfo | null {
   // By the table object, not its name: an alias has columns of its own.
   const memo = shared.tables.get(table);
@@ -234,6 +280,13 @@ function describeTable(shared: Shared, table: Table): TableInfo | null {
   const opts = optionsFor(shared, table);
   if (!opts) {
     shared.tables.set(table, null);
+    const meant = Object.keys(shared.options.tables).find((k) => plainName(k) === plainName(name));
+    if (meant && shared.fullNames.size === 0) {
+      (shared.audit.options.logger ?? console).warn(
+        `[opentrail] withAudit records nothing for the table "${name}": \`tables\` has "${meant}". Tables go by their ` +
+          "name in the database. Pass `schema` to withAudit and a wrong name is an error when your app starts.",
+      );
+    }
     return null;
   }
   const o: CaptureTableOptions = opts === true ? {} : opts;
@@ -248,6 +301,7 @@ function describeTable(shared: Shared, table: Table): TableInfo | null {
   if (pk.length === 0) {
     throw new OpentrailError("CONFIG", `Table "${name}" has no primary key, so Opentrail can't tell its rows apart.`);
   }
+  checkIgnore(name, table, o.ignore ?? []);
   const info: TableInfo = {
     table,
     name,
@@ -1795,6 +1849,7 @@ export function withAudit<TDb extends object>(db: TDb, audit: Opentrail<AnyDrizz
     warnedNoSchema: false,
     warnedNoTransaction: false,
   };
+  if (tables.size > 0) checkTables(shared, tables);
   if ((db as AnyDrizzle).resultKind === "sync" && options.transaction !== false) {
     (audit.options.logger ?? console).warn(
       "[opentrail] This SQLite driver runs statements synchronously, so its transactions can't wait for an event " +
