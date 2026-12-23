@@ -90,6 +90,28 @@ describe("RelativeTime", () => {
   });
 });
 
+describe("RelativeTime on a page the server made a while ago", () => {
+  it("is right once in the browser, as on a page a CDN kept", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const container = document.createElement("div");
+    document.body.append(container);
+    try {
+      const date = new Date("2026-01-01T10:00:00Z");
+      vi.setSystemTime(date);
+      container.innerHTML = renderToString(<RelativeTime date={date} />);
+      expect(container.textContent).toBe("just now");
+      vi.setSystemTime(new Date("2026-01-01T13:00:00Z"));
+      const root = await act(async () => hydrateRoot(container, <RelativeTime date={date} />));
+      expect(container.textContent).toBe("3 hours ago");
+      expect(container.querySelectorAll("time")).toHaveLength(1);
+      act(() => root.unmount());
+    } finally {
+      vi.useRealTimers();
+      container.remove();
+    }
+  });
+});
+
 describe("ActivityFeed", () => {
   it("renders the feed as sentences, newest first", async () => {
     const { audit, client } = setup();
