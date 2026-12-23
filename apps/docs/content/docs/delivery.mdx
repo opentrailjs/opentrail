@@ -254,16 +254,15 @@ With `onRejected: "skip"`, each event a sink passes over gets a row in the dead 
 Read them by sink, oldest event first, and once the receiver is fixed, send them again:
 
 ```ts
-const { letters, nextCursor } = await audit.deadLetters({ sink: "warehouse" });
-// [{ sink: "warehouse", eventId: "0193…", error: "The warehouse refused the batch.", skippedAt, resentAt: null }]
+const { letters, nextCursor } = await audit.deadLetters({ sink: "webhook" });
+// [{ sink: "webhook", eventId: "0193…", error: "The webhook answered 422.", skippedAt, resentAt: null }]
 
-const report = await audit.redeliver({ sink: "warehouse", events: letters.map((l) => l.eventId) });
+const report = await audit.redeliver({ sink: "webhook", events: letters.map((l) => l.eventId) });
 // { sent: 12, missing: [] }
 ```
 
 `redeliver` sends the events as delivery would, in the sink's batches, without moving its mark, and sets `resentAt` on their dead letters. When a batch fails, the report has its `error`, and the batches before it were sent. `missing` lists ids no longer in the event table. Take `nextCursor` to the next page with `deadLetters({ cursor })`, and `deliveryMetrics` counts skipped events in `opentrail.delivery.skipped`. Set `delivery: { deadLetterTableName }` to name the table yourself, and `deadLetterFields` to rename its columns, as `delivery: { tableName, fields }` does for the marks. See [Table and column names](/docs/adapters#table-and-column-names).
 
-Every adapter that ships with Opentrail can deliver: memory, Drizzle, Prisma and Kysely. A custom adapter needs `readAfter`, `getRow` and `upsertRow`. See [Adapters](/docs/adapters).
 ## Your own sink
 
 A sink is a plugin with a `sink`. `send` gets a batch of events, oldest first, with secrets already redacted. Throw to fail the batch and have it sent again later:
@@ -289,3 +288,5 @@ export const warehouseSink = definePlugin({
 - `maxWait` holds a batch smaller than `batchSize` until its oldest event is that old, so a quiet time sends a few full batches instead of many small ones. The report counts the events held in `held`. The default, `0`, sends at once.
 - `onRejected` says what happens to that event. `"stop"`, the default, keeps trying it and the sink waits on it. `"skip"` logs a warning, keeps a [dead letter](#dead-letters), goes past it and counts it in the report's `skipped`.
 - Set `retryAfter` (milliseconds) on any other error you throw to wait at least that long before the next try.
+
+Every adapter that ships with Opentrail can deliver: memory, Drizzle, Prisma and Kysely. A custom adapter needs `readAfter`, `getRow` and `upsertRow`. See [Adapters](/docs/adapters).
