@@ -408,11 +408,11 @@ describe("errors", () => {
 
   it("stores numeric ids as text", async () => {
     const audit = opentrail({ database: memoryAdapter() });
-    const event = await audit.withContext({ organizationId: 7 as never }, () =>
+    const event = await audit.withContext({ organizationId: 7 }, () =>
       audit.log({
         action: "invoice.updated",
-        actor: { type: "user", id: 12 as never, onBehalfOf: 13n as never },
-        target: { type: "invoice", id: 99 as never },
+        actor: { type: "user", id: 12, onBehalfOf: 13n },
+        target: { type: "invoice", id: 99 },
       }),
     );
     expect(event).toMatchObject({ actor: { id: "12", onBehalfOf: "13" }, target: { id: "99" }, organizationId: "7" });

@@ -36,6 +36,23 @@ describe("context", () => {
     }
   });
 
+  it("reads ids that are numbers as text, also in a query and in the header for another process", async () => {
+    const audit = opentrail({ database: memoryAdapter(), secret: "a-secret-of-at-least-32-characters-long" });
+    const context = { actor: { type: "agent" as const, id: 7, onBehalfOf: 8n }, organizationId: 9 };
+    const headers = await audit.withContext(context, async () => {
+      expect(audit.context()).toEqual({ actor: { type: "agent", id: "7", onBehalfOf: "8" }, organizationId: "9" });
+      await audit.log({ action: "invoice.updated", target: { type: "invoice", id: 10n } });
+      return audit.contextHeaders();
+    });
+    await audit.withHeaders(headers, () => audit.log({ action: "invoice.sent" }));
+    const actions = async (q: Parameters<typeof audit.query>[0]) => (await audit.query(q)).events.map((e) => e.action);
+    const both = ["invoice.sent", "invoice.updated"];
+    expect(await actions({ organizationId: 9 })).toEqual(both);
+    expect(await actions({ actor: { id: 7 } })).toEqual(both);
+    expect(await actions({ onBehalfOf: 8n })).toEqual(both);
+    expect(await actions({ target: { type: "invoice", id: 10 } })).toEqual(["invoice.updated"]);
+  });
+
   it("merges nested contexts, inner values winning", async () => {
     const audit = opentrail({ database: memoryAdapter() });
     await audit.withContext({ actor: { type: "user", id: "u1" }, ip: "1.1.1.1" }, async () => {

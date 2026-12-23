@@ -145,6 +145,7 @@ export { fromStoredEvent, toStoredEvent } from "./stored";
 export type { SpanLike, TracerLike } from "./tracing";
 export type {
   Actor,
+  ActorInput,
   ActorType,
   AdapterQueryResult,
   AuditEvent,
@@ -153,6 +154,7 @@ export type {
   EventContext,
   FieldDef,
   FieldValue,
+  Id,
   JsonObject,
   JsonValue,
   NormalizedQuery,
@@ -160,9 +162,11 @@ export type {
   OpentrailSchema,
   Outcome,
   RequestContext,
+  RequestContextInput,
   RowReadOptions,
   RowUpdateOptions,
   StoredEvent,
   TableDef,
   Target,
+  TargetInput,
 } from "./types";
