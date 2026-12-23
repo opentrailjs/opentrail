@@ -81,6 +81,20 @@ model Loose {
     expect(readModelKeys(schema, "Loose")).toEqual({ id: [], table: "Loose" });
   });
 
+  it("reads a key's fields wherever they are among its arguments", () => {
+    const model = (attribute: string) =>
+      `model Seat {\n  code String @unique\n  row String\n  no Int\n  ${attribute}\n}`;
+    for (const attribute of [
+      '@@id(name: "place", fields: [row, no])',
+      '@@id(map: "pk[seat](row)", fields: [row, no])',
+      '@@id([row, no], name: "place")',
+      "@@id([row(length: 100, sort: Desc), no(sort: Desc)])",
+    ]) {
+      expect(readModelKeys(model(attribute), "Seat"), attribute).toEqual({ id: ["row", "no"], table: "Seat" });
+      expect([...readKeyFields(model(attribute), "Seat")], attribute).toEqual(["code", "row", "no"]);
+    }
+  });
+
   it("finds the database's names for enum values", () => {
     const enums = readEnumValues(`
 enum Plan {
