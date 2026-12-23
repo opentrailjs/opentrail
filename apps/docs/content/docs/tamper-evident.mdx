@@ -1,21 +1,25 @@
 ---
 title: Tamper-evident log
-description: Make edits to the audit log hard, and every edit visible, with an append-only guard, signed checkpoints and opentrail verify.
+description: Stop edits to the audit log, and prove that nobody made one.
 icon: Fingerprint
 ---
 
-An audit log is only worth something if nobody can quietly change it. Opentrail gives you two layers:
+An audit log is only worth something if nobody can quietly change it. Opentrail gives you two layers, and you can turn on either:
 
-- **The guard** stops edits: database triggers refuse every `UPDATE` and `DELETE` on the audit tables, for the app's own database user too.
-- **Checkpoints** catch edits made anyway, by someone who could turn the guard off: every so often Opentrail hashes the new events, links the result to the last checkpoint and signs it. `opentrail verify` does the work again and names the first event that changed, appeared or went missing.
+- **Checkpoints** find edits. Opentrail signs your events every few minutes, and `opentrail verify` names the first one that was changed, added or deleted since.
+- **[The guard](#the-append-only-guard)** stops edits. Database triggers refuse every `UPDATE` and `DELETE` on the audit tables.
 
-Together they make the log tamper-evident. No log in a database is tamper-proof against someone who controls the server and its signing key, but someone who only gets into the database can't change a covered event without `verify` saying so.
+Someone who gets into your database can't change a signed event without `verify` saying so. No log is safe from someone who also controls your server and its signing key, so [keep a copy of the newest hash](#keep-a-copy-of-the-newest-hash) somewhere else.
 
-Neither one runs inside `log()`, so writing an event costs the same as before. See [Benchmarks](/docs/benchmarks).
+Neither one runs inside `log()`, so writing an event costs the same as before.
 
 ## Turn on checkpoints
 
-Checkpoints are signed with a key derived from [the secret](/docs/security#the-secret), `OPENTRAIL_SECRET`:
+<Steps>
+
+<Step>
+
+### Add the option
 
 ```ts title="lib/audit.ts"
 export const audit = opentrail({
@@ -24,47 +28,95 @@ export const audit = opentrail({
 });
 ```
 
-Checkpoints are stored in an `audit_checkpoint` table. With [retention](/docs/retention) on too, each removal of old events is recorded and signed in an `audit_retention` table, so `verify` can tell events retention removed from events someone deleted. Create the tables with the CLI, then run your migration as usual:
+Checkpoints are signed with [the secret](/docs/security#the-secret), so `OPENTRAIL_SECRET` must be set.
+
+</Step>
+
+<Step>
+
+### Create the table
+
+They are stored in `audit_checkpoint`. Create it as you created the event table:
 
 <Run command="opentrail generate" />
 
-## Make checkpoints
+Then run your migration. With Kysely, `opentrail migrate` does both.
 
-Run `audit.checkpoint()` on a schedule, every few minutes or every hour. Each call covers the events written since the last checkpoint:
+</Step>
+
+<Step>
+
+### Make them on a schedule
+
+Every few minutes or every hour. Each run signs the events since the last one:
 
 ```ts title="app/api/cron/checkpoint/route.ts"
-export async function GET() {
+import { audit } from "@/lib/audit";
+
+export async function GET(request: Request) {
+  const secret = process.env.CRON_SECRET;
+  const sent = request.headers.get("authorization");
+  if (!secret || sent !== `Bearer ${secret}`) {
+    return new Response("Unauthorized", { status: 401 });
+  }
   const { created, head } = await audit.checkpoint();
-  // created: the checkpoints made now. head: the newest checkpoint, with its hash.
-  return Response.json({ made: created.length, head: head?.hash });
+  return Response.json({ made: created.length, newest: head?.hash });
 }
 ```
 
-Or from a terminal or a cron job, with the CLI:
+Or from a cron job on a server:
 
 <Run command="opentrail checkpoint" />
 
-| `checkpoints` option | Default            | Meaning                                                                 |
-| -------------------- | ------------------ | ----------------------------------------------------------------------- |
-| `privateKey`         |                    | An Ed25519 private key that signs new checkpoints instead of the secret. See [Sign with a key pair](#sign-with-a-key-pair) |
-| `publicKey`          |                    | Ed25519 public keys `verify` accepts, besides the private key's own. A list rotates |
-| `secretUntil`        |                    | The hash of the last checkpoint the secret signed, when you move to a key pair |
-| `tableName`          | `audit_checkpoint` | The checkpoint table                                                    |
-| `fields`             |                    | Renamed columns of the checkpoint table, such as `{ createdAt: "made_at" }`. See [Table and column names](/docs/adapters#table-and-column-names) |
-| `maxEvents`          | `1000`             | Most events in one checkpoint, up to 10000                              |
-| `delay`              | `"5m"`             | Only events older than this are covered, so a transaction that commits late, or a server with a slow clock, isn't missed. Keep it above your longest transaction plus clock skew |
+</Step>
 
-Two processes can run `checkpoint()` at the same time. Only one of them stores each checkpoint, and the other carries on from it.
+<Step>
 
-Without a `privateKey` or `publicKey`, checkpoints need the secret.
+### Verify
 
-### Sign with a key pair
+<Run command="opentrail verify" />
 
-With `secret`, whoever can verify the log can also sign a checkpoint: an auditor you give the secret to, or someone who takes over the app server. Sign with an Ed25519 key pair instead, and give out only the public key. Make a pair with the CLI:
+```txt
+Verified 42 checkpoints and 41,870 events.
+Covered up to 2026-12-13T09:58:00.000Z. Newer events aren't covered yet.
+Newest: checkpoint 42, hash 3q2-7wX...
+```
+
+When something doesn't match, it says what, and exits with 1:
+
+```txt
+Verification failed.
+Event 019b1b2e-... was changed after checkpoint 17 was made.
+Everything before it checked out: 16 checkpoints and 15,904 events.
+```
+
+From code, `audit.verify()` returns the same as an object.
+
+</Step>
+
+</Steps>
+
+## The append-only guard
+
+The guard is a set of database triggers. Write the SQL with the CLI, for the database your adapter uses:
+
+<Run command="opentrail guard" />
+
+It writes `audit-guard.sql`. Add it to your migrations: make an empty one with `drizzle-kit generate --custom` or `prisma migrate dev --create-only`, and paste the SQL in.
+
+After that, every `UPDATE` and `DELETE` on the audit tables fails with an error. New events still go through, and so do old ones that [retention](/docs/retention) removes.
+
+Write the guard again after you add a plugin with a column, or change how long you [keep events](/docs/retention).
+
+<Callout>
+A user who owns the table can drop a trigger. So let your app connect as a role that doesn't own it: see [Limit the database role](/docs/security#limit-the-database-role).
+</Callout>
+
+## Sign with a key pair
+
+With the secret, whoever can check the log can also sign it. With a key pair, only your app signs, and you can give an auditor the public key. Make a pair:
 
 <Run command="opentrail keygen" />
-
-It prints `OPENTRAIL_CHECKPOINT_PRIVATE_KEY` and `OPENTRAIL_CHECKPOINT_PUBLIC_KEY`, as base64. PEM works too.
 
 ```ts title="lib/audit.ts"
 export const audit = opentrail({
@@ -73,22 +125,20 @@ export const audit = opentrail({
 });
 ```
 
-An auditor's copy has only the public key. It runs `verify()` and `opentrail verify`, and can't make a checkpoint. Give it the same plugins and the same `retention` as your app, so it reads every column and knows which events retention removed:
+The auditor's copy has only the public key. It can verify, and can't make a checkpoint:
 
 ```ts title="auditor.ts"
 export const audit = opentrail({
   database: drizzleAdapter(readOnlyDb),
-  plugins, // the ones your app has, when they add columns
-  retention: { keep: "400d" }, // when your app has it
   checkpoints: { publicKey: process.env.OPENTRAIL_CHECKPOINT_PUBLIC_KEY },
+  retention: { keep: "400d" }, // the same as your app's, if it has it
+  plugins, // your app's, if they add columns
 });
 ```
 
-Once a key is set, a signature made with the secret no longer counts, so a leaked secret can't be used to sign a changed log.
+### If you already have checkpoints
 
-#### Move from a secret to a key pair
-
-Run `opentrail verify` one last time with the secret and copy the hash it prints. Then set `privateKey`, keep `secret`, and pass the hash as `secretUntil`:
+Run `opentrail verify` one last time and copy the hash it prints. Then set the key and pass the hash as `secretUntil`:
 
 ```ts title="lib/audit.ts"
 export const audit = opentrail({
@@ -100,123 +150,98 @@ export const audit = opentrail({
 });
 ```
 
-New checkpoints are signed with the key. The older ones still verify with the secret, up to that hash and no further. For those older events only, the secret can still sign a [late event](#accept-a-late-event) or a [retention](/docs/retention) record, so go on keeping it safe.
+The older checkpoints still verify with the secret, up to that one and no further.
 
-Every runtime Opentrail supports has Ed25519: Node 22 and later, Bun, Deno and Cloudflare Workers.
+## Keep a copy of the newest hash
 
-## Verify
+Someone who can write to your database could delete the newest checkpoints together with their events, and the rest would still verify. To catch that, keep the newest hash somewhere else, such as your logs or another system. `checkpoint()` returns it as `head.hash`. Then pass it when you verify:
 
-<Run command="opentrail verify" />
+<Run command="opentrail verify --expect 3q2-7wX..." />
 
-```txt
-Verified 42 checkpoints and 41,870 events.
-Covered up to 2026-12-13T09:58:00.000Z. Newer events aren't covered yet.
-Newest: checkpoint 42, hash 3q2-7wX...
-```
+`verify` fails when that hash is no longer in the chain. To keep every checkpoint in a bucket nobody can change, see [Checkpoints in S3](/docs/s3#checkpoints-in-s3).
 
-When something doesn't match, or there is no checkpoint at all, the command exits with 1 and says what it found:
+## When verify fails
 
-```txt
-Verification failed.
-Event 019b1b2e-... was changed after checkpoint 17 was made.
-Everything before it checked out: 16 checkpoints and 15,904 events.
-```
+`problem.kind` says what is wrong, for the first problem it finds:
 
-`audit.verify()` returns the same report as an object, with `ok`, the counts (`events`, `removed` by retention, `accepted` late), the newest checkpoint and a `problem` when there is one:
-
-| `problem.kind` | Meaning                                                               |
-| -------------- | --------------------------------------------------------------------- |
-| `changed`      | An event's values differ from when it was covered                     |
-| `added`        | An event appeared inside a range a checkpoint already covers          |
-| `late`         | Like `added`, but the event's id is from shortly before the checkpoint, so most likely its transaction committed late or its server's clock is slow. Raise `delay`. It still fails, because someone could have added it: [accept it](#accept-a-late-event) once you've checked |
-| `misdated`     | An event says it happened at another time than its id. Opentrail always writes the same time in both, so someone wrote the row another way, most likely to make it look older. No checkpoint covers it: keep a copy, remove the row, and `verify` passes again |
-| `deleted`      | An event a checkpoint covers is gone. `after` and `before` name its neighbours |
-| `checkpoint`   | A checkpoint is missing, was changed, or wasn't signed with your key  |
-| `retention`    | A record of events [retention](/docs/retention) removed was changed or wasn't signed with your key |
+| `kind`       | What it means                                                                        |
+| ------------ | ------------------------------------------------------------------------------------ |
+| `changed`    | An event has other values than when it was signed                                    |
+| `added`      | An event appeared among events that were already signed                              |
+| `deleted`    | A signed event is gone. `after` and `before` name the ones next to it                |
+| `late`       | An event was committed after its time was signed, most likely by a long transaction. [Accept it](#accept-a-late-event) once you've checked |
+| `misdated`   | An event says it happened at another time than its id. Opentrail never writes that, so someone added it another way. Keep a copy and remove the row |
+| `checkpoint` | A checkpoint is missing, was changed, or isn't signed with your key                  |
+| `retention`  | A record of removed events was changed, or isn't signed with your key                |
 
 ### Accept a late event
 
-A transaction that runs longer than `delay`, or a server whose clock is behind, can commit an event into a range a checkpoint already covers. `verify` then fails with `late`, and [retention](/docs/retention) stops removing events, until someone decides. Check the event: who wrote it, from which server, inside which transaction. Once you know it's genuine, accept it:
+A transaction that runs longer than 5 minutes can commit an event into a time that is already signed. `verify` then fails with `late`, because someone could also have added it by hand. Check who wrote it and why. If it is genuine, accept it:
 
 <Run command='opentrail accept-late 019b1b2e-... --reason "The nightly import ran 20 minutes"' />
 
 ```ts
-await audit.acceptLate({ events: ["019b1b2e-..."], reason: "The nightly import ran 20 minutes" });
+await audit.acceptLate({
+  events: ["019b1b2e-..."],
+  reason: "The nightly import ran 20 minutes",
+});
 ```
 
-This signs a revision of the checkpoint's range with the event in, and your reason. From then on `verify` passes, counts the event in `accepted`, and catches a change to it like any other. The checkpoint itself and the chain stay as they were.
+`verify` then passes, and guards that event like any other. The log gets an `audit_log.late_accepted` event with who accepted it and why. Everything else in that range must still match, so accepting can't hide a change.
 
-It also logs an `audit_log.late_accepted` event with who accepted it, the ids and the reason. The next checkpoint covers that event, so if someone deletes the late event and its revision together, `verify` still says so.
+If this happens often, set `delay` above your longest transaction.
 
-- It also takes events `verify` reports as `added`, for a clock that was off by more than an hour.
-- Everything else in the range must still match, so accepting can't hide a change or a deletion.
-- All the new events of one range go in the same call; `acceptLate` names any you left out.
-- An event isn't accepted when retention already removed events from its range, or when it isn't covered by a checkpoint yet.
+## Options
 
-The revision is a row in the checkpoint table, keyed by the checkpoint's key, a dot and its number (`000000000017.000001`), signed like a checkpoint. Deleting it brings the `late` problem back. A revision that was changed or signed with another key fails with `checkpoint`.
+| `checkpoints` | Default            | What it does                                                                 |
+| ------------- | ------------------ | ---------------------------------------------------------------------------- |
+| `delay`       | `"5m"`             | Signs only events older than this, so a slow transaction isn't missed        |
+| `maxEvents`   | `1000`             | Most events in one checkpoint, up to 10000                                   |
+| `privateKey`  |                    | Signs with this Ed25519 key instead of the secret                            |
+| `publicKey`   |                    | The public keys `verify` accepts, one or a list                              |
+| `secretUntil` |                    | The hash of the last checkpoint the secret signed                            |
+| `tableName`, `fields` | `audit_checkpoint` | [Other names](/docs/adapters#table-and-column-names) for the table and its columns |
 
-### Keep a copy of the newest hash
+## Details
 
-Someone who can write to the database could delete the newest checkpoints and their events, and the rest would still verify. They could also delete every checkpoint and change what they like, and the next `checkpoint()` would sign the changed log from the start. To catch both, keep the newest hash somewhere else: `checkpoint()` returns it as `head.hash`, so print it to your logs, send it to a sink, or save it in another system. Then pass it when you verify:
+You don't need these to start. They say exactly how it works.
 
-<Run command="opentrail verify --expect 3q2-7wX..." />
+### What a checkpoint holds
 
-```ts
-await audit.verify({ expect: keptHash }); // or a list of hashes
-```
+- The range of events it covers, by id, and how many there are.
+- A hash over the hashes of those events. Each event is hashed with SHA-256 over all its columns, plugin columns too, in a fixed form, so the order of JSON keys doesn't matter.
+- The start of each event's hash, so `verify` can name the one that changed.
+- The hash of the checkpoint before it, which links them into a chain.
+- A signature of all of it: HMAC-SHA256 with your secret, or Ed25519 with your key.
 
-`verify` fails unless every hash you pass is still in the chain.
+To change an event without being caught, someone would have to rebuild every checkpoint after it, and they can't sign them.
 
-## What a checkpoint proves
+### Checkpoints
 
-Each event is hashed (SHA-256) over all its columns, plugin columns included, in a fixed form, so the order of keys in JSON or a database's date format doesn't change the hash. A checkpoint stores:
+- **Two processes** can make them at the same time. Only one stores each checkpoint, and the other goes on from it.
+- **`verify()` returns** `ok`, `events`, `removed` (by retention), `accepted` (late), the newest checkpoint, and `problem` when there is one. `verify({ expect })` takes one hash or a list.
+- **With a key pair**, a signature made with the secret no longer counts, so a leaked secret can't sign a changed log. Up to `secretUntil` it still does: keep the secret safe for as long as you keep those events.
+- **After you take out a plugin** that added a column, `verify` can't read that column and says so. Keep the column, and declare it with a plugin of your own: `definePlugin({ id: "region", schema: { region: { type: "string" } } })`.
+- **Your own adapter** needs [four more methods](/docs/adapters#methods-for-more-features).
 
-- the range of events it covers, by id, and how many there are;
-- a hash over the hashes of those events;
-- the first 8 bytes of each event's hash, so `verify` can name the one that changed;
-- the plugin columns the events have values in, so `verify` can name one your setup no longer reads;
-- the hash of the previous checkpoint, which links them into a chain;
-- a signature of all of it: HMAC-SHA256 with your secret, or Ed25519 with your private key.
+### Late events
 
-To change an event without being caught, someone would have to rebuild every checkpoint after it, and they can't sign them without the secret or the private key. Events newer than the last checkpoint aren't covered yet, so run `checkpoint()` often enough for your needs.
+- `acceptLate` takes `added` events too, for a clock that was off by more than an hour.
+- All the new events of one range go in one call. It names any you left out.
+- An event can't be accepted when retention already removed events from its range.
+- It is stored as a signed revision in the checkpoint table. The checkpoint itself and the chain stay as they were.
 
-### After you take a plugin out
+### The guard on each database
 
-An event's hash covers its plugin columns, so `verify` has to read them. When you take out a plugin that added a column, `verify` fails with `checkpoint` and names the column. Keep the column in your table and declare it with a plugin of its own:
+| Database   | How it blocks                                                                            |
+| ---------- | ---------------------------------------------------------------------------------------- |
+| Postgres   | Triggers on `UPDATE`, `DELETE` and `TRUNCATE`. `session_replication_role = replica` doesn't turn them off |
+| MySQL      | Triggers on `UPDATE` and `DELETE`. An update that changes nothing goes through, because that is how MySQL skips a repeated `idempotencyKey` |
+| SQLite     | Triggers on `UPDATE`, `DELETE`, and on `INSERT OR REPLACE` of a stored event             |
+| SQL Server | A trigger on `UPDATE` and `DELETE`. An empty `<table>_no_truncate` table with a foreign key stops `TRUNCATE` |
 
-```ts
-const region = definePlugin({ id: "region", schema: { region: { type: "string" } } });
-```
-
-## The append-only guard
-
-The guard is a small SQL migration of triggers. Write it with the CLI:
-
-<Run command="opentrail guard" />
-
-It writes `./audit-guard.sql`. Add it as a migration of its own, for example with `npx drizzle-kit generate --custom` or `npx prisma migrate dev --create-only`, and paste the SQL in. With [your config](/docs/cli#your-config), it also covers the checkpoint table, the retention record table and the legal hold table, and on MySQL it knows your plugin columns. It writes SQL for the database your adapter uses; without a config, pass `--provider pg`, `mysql`, `sqlite` or `mssql` for SQL Server.
-
-After that, every `UPDATE`, `DELETE` and, on Postgres and SQL Server, `TRUNCATE` on the audit tables fails with an error. New events, a repeated `idempotencyKey`, new checkpoints and the release of a [legal hold](/docs/retention#legal-holds) still go through.
-
-| Database | How it is blocked                                                                 |
-| -------- | --------------------------------------------------------------------------------- |
-| Postgres | Row triggers on `UPDATE` and `DELETE`, and a statement trigger on `TRUNCATE`. They are `ENABLE ALWAYS`, so `session_replication_role = replica` doesn't turn them off, and their functions use only Postgres's own names, so a role can't put a clock of its own in front |
-| MySQL    | Triggers on `UPDATE` and `DELETE`. An update that changes nothing, byte for byte, is let through, because that is how MySQL skips a repeated `idempotencyKey`. While a table has other columns than the guard was made for, every update is refused, so generate the guard again after you add a plugin field |
-| SQLite   | Triggers on `UPDATE` and `DELETE`, and one that skips an `INSERT` whose key or rowid is stored, so `INSERT OR REPLACE` can't swap an event for another. It needs tables with a rowid, as the ones Opentrail makes are |
-| SQL Server | A trigger on `UPDATE` and `DELETE`. SQL Server fires no trigger on `TRUNCATE`, so each table also gets an empty `<table>_no_truncate` table with a foreign key to it, and SQL Server refuses to truncate a table a foreign key points at |
-
-On MySQL, run the migration as a user with the `TRIGGER` privilege. With binary logging on, which is the default, creating a trigger also needs `SUPER` or `log_bin_trust_function_creators = 1`. Prisma can't create a MySQL trigger through `$executeRaw`, so add the guard as a migration file.
-
-On SQL Server, which Opentrail supports through [Kysely](/docs/kysely), the file has `GO` lines between batches, as `sqlcmd` and SSMS expect. Run it with `sqlcmd -i audit-guard.sql`, or split it at the `GO` lines in your migrations, because `CREATE TRIGGER` must be alone in its batch. It needs SQL Server 2016 SP1 or later, for `CREATE OR ALTER`. The foreign keys expect the key columns `opentrail generate --adapter kysely` writes: `nvarchar(36)` for the event id and `nvarchar(255)` for the checkpoint and retention record ids. Dropping an audit table means dropping its `_no_truncate` table first.
-
-### What the guard doesn't stop
-
-A user who owns the table can drop the trigger. So:
-
-- Give the app's database role only the rights it needs, and keep the owner for migrations. See [Limit the database role](/docs/security#limit-the-database-role).
-- Keep checkpoints on. They catch changes made by anyone who got past the guard.
-- Delete old events with [retention](/docs/retention), which works with the guard and checkpoints. Without it, the guard also blocks your own cleanup jobs.
-
-## Your own adapter
-
-Checkpoints need four methods on the adapter: `readAfter`, `getRow`, `readRows` and `insertRow`. The memory, Drizzle, Prisma and Kysely adapters have them. See [Adapters](/docs/adapters).
+- **It covers** the event, checkpoint, retention record and legal hold tables. A hold can still be released.
+- **MySQL:** run the migration as a user with the `TRIGGER` privilege. With binary logging on, which is the default, it also needs `SUPER` or `log_bin_trust_function_creators = 1`. After you add a column to the table, every update is refused until you write the guard again.
+- **SQL Server:** it needs 2016 SP1 or later. The file has `GO` lines between batches, so run it with `sqlcmd -i audit-guard.sql`, or split it there. To drop an audit table, drop its `_no_truncate` table first.
+- **Without a config file**, say which database: `opentrail guard --provider pg`.
+- **Your own cleanup jobs** are blocked too. Use [retention](/docs/retention) instead.

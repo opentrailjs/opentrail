@@ -1,5 +1,6 @@
 // Measures what Opentrail costs an app: the time log() adds to a request, with
-// and without the append-only guard, and how fast checkpoints and verify run.
+// and without the append-only guard, how long a page of the feed takes to read,
+// and how fast checkpoints and verify run.
 // SQLite always; Postgres and MySQL when their URLs are set:
 //   OPENTRAIL_PG_URL=postgres://... OPENTRAIL_MYSQL_URL=mysql://... pnpm --filter @opentrail/benchmarks bench
 // Run `pnpm build` first. Results go to the terminal, and to the job summary in CI.
@@ -16,8 +17,12 @@ const TABLE = "bench_event";
 const CHECKPOINTS = "bench_checkpoint";
 /** log() calls timed one at a time, per run. */
 const SINGLE = Number(process.env.BENCH_SINGLE ?? 2000);
-/** Events written with logMany() in batches of 100, then checkpointed and verified. */
+/** Events written with logMany() in batches of 100, then read, checkpointed and verified. */
 const BULK = Number(process.env.BENCH_BULK ?? 20_000);
+/** Pages read from those events, each one organization's. */
+const READS = Number(process.env.BENCH_READS ?? 500);
+/** Organizations the events are spread over. */
+const ORGANIZATIONS = 100;
 
 // biome-ignore lint/suspicious/noExplicitAny: one code path for three Drizzle database types
 type AnyDb = any;
@@ -118,6 +123,8 @@ interface Row {
   single: { perSecond: number; p50: number; p95: number };
   guarded: { perSecond: number; p50: number; p95: number };
   bulk: number;
+  first: { p50: number; p95: number };
+  deep: { p50: number; p95: number };
   checkpoint: number;
   verify: number;
 }
@@ -139,6 +146,31 @@ async function timeSingles(audit: ReturnType<typeof opentrail>, n: number) {
   const total = performance.now() - start;
   times.sort((a, b) => a - b);
   return { perSecond: Math.round((n / total) * 1000), p50: percentile(times, 50), p95: percentile(times, 95) };
+}
+
+/** One organization's page of 50 events, the newest ones or the page after a cursor from further back. */
+async function timeReads(audit: ReturnType<typeof opentrail>, n: number, deep: boolean) {
+  const cursors = new Map<string, string>();
+  if (deep) {
+    for (let i = 0; i < ORGANIZATIONS; i++) {
+      let cursor: string | undefined;
+      for (let page = 0; page < 3; page++) {
+        const read = await audit.query({ organizationId: `org_${i}`, limit: 50, cursor });
+        cursor = read.nextCursor ?? cursor;
+      }
+      if (cursor) cursors.set(`org_${i}`, cursor);
+    }
+  }
+  const times: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const organizationId = `org_${(i * 37) % ORGANIZATIONS}`;
+    const t = performance.now();
+    const { events } = await audit.query({ organizationId, limit: 50, cursor: cursors.get(organizationId) });
+    times.push(performance.now() - t);
+    if (events.length !== 50) throw new Error(`Expected a full page, got ${events.length} events`);
+  }
+  times.sort((a, b) => a - b);
+  return { p50: percentile(times, 50), p95: percentile(times, 95) };
 }
 
 async function bench(target: Target): Promise<Row> {
@@ -174,12 +206,18 @@ async function bench(target: Target): Promise<Row> {
     await reset();
     const batch = Array.from({ length: 100 }, (_, i) => ({
       action: "invoice.updated",
+      organizationId: `org_${i % ORGANIZATIONS}`,
+      actor: { type: "user" as const, id: `user_${i % 50}` },
       target: { type: "invoice", id: `inv_${i}` },
       changes: { amount: { before: i, after: i + 1 } },
     }));
     let start = performance.now();
     for (let written = 0; written < BULK; written += batch.length) await audit.logMany(batch);
     const bulk = Math.round((BULK / (performance.now() - start)) * 1000);
+
+    await timeReads(audit, 100, false); // warm up
+    const first = await timeReads(audit, READS, false);
+    const deep = await timeReads(audit, READS, true);
 
     await new Promise((r) => setTimeout(r, 5));
     start = performance.now();
@@ -199,7 +237,7 @@ async function bench(target: Target): Promise<Row> {
 
     await exec(`DROP TABLE IF EXISTS ${q}${TABLE}${q}`);
     await exec(`DROP TABLE IF EXISTS ${q}${CHECKPOINTS}${q}`);
-    return { database: target.name, single, guarded, bulk, checkpoint, verify };
+    return { database: target.name, single, guarded, bulk, first, deep, checkpoint, verify };
   } finally {
     await close();
   }
@@ -226,6 +264,14 @@ const report = [
   ...rows.map(
     (r) =>
       `| ${r.database} | ${num(r.single.perSecond)} | ${ms(r.single.p50)} | ${ms(r.single.p95)} | ${num(r.guarded.perSecond)} | ${ms(r.guarded.p50)} | ${ms(r.guarded.p95)} |`,
+  ),
+  "",
+  `**Read a page of 50 events of one organization, from ${num(BULK)} events**`,
+  "",
+  "| Database | Newest page: p50 | p95 | A later page: p50 | p95 |",
+  "| --- | --- | --- | --- | --- |",
+  ...rows.map(
+    (r) => `| ${r.database} | ${ms(r.first.p50)} | ${ms(r.first.p95)} | ${ms(r.deep.p50)} | ${ms(r.deep.p95)} |`,
   ),
   "",
   "**Batches and checkpoints**",

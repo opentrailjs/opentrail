@@ -1,0 +1,75 @@
+---
+title: Export
+description: Write events to a CSV or NDJSON file, for an auditor or for the people in your app.
+icon: FileDown
+---
+
+## From the command line
+
+<Run command="opentrail export --format csv --organization org_1 --from 2026-01-01" />
+
+It writes `audit-export.csv`. `--to` ends the range, and `--output` names the file.
+
+## From your code
+
+`audit.export()` streams the events that match, newest first, with the same filters as [`query()`](/docs/concepts#read-events):
+
+```ts
+const stream = await audit.export({
+  format: "csv",
+  organizationId: "org_1",
+  from: new Date("2026-01-01"),
+});
+return new Response(stream, { headers: { "content-type": "text/csv" } });
+```
+
+Like `query()`, it checks no permissions. Use it in jobs and admin code.
+
+## Let people download their own events
+
+The [feed](/docs/feed) also serves downloads, limited by the same `authorize`. In the browser, use the [client](/docs/client):
+
+```ts
+const { file, count, nextCursor } = await opentrailClient.download(
+  { organizationId },
+  { format: "csv" },
+);
+```
+
+One file holds up to 10,000 events, newest first. When there are more, `nextCursor` gets the next part:
+
+```ts
+if (nextCursor) {
+  await opentrailClient.download({ organizationId, cursor: nextCursor }, { format: "csv" });
+}
+```
+
+The [log explorer](/docs/explorer) has a download button that does this for you.
+
+### Each download is logged
+
+As `audit_log.exported`, so you can see who took a copy of the log:
+
+| Field            | Value                                                                                    |
+| ---------------- | ---------------------------------------------------------------------------------------- |
+| `actor`          | The `viewer` your `authorize` returns, or else the actor in the [context](/docs/concepts#context) |
+| `organizationId` | The organization the person could read                                                    |
+| `metadata`       | `format`, `count`, the `filters`, `cut` when there was more than one file holds, and `hidden`: what `authorize` [left out](/docs/feed#hiding-fields-from-some-readers) |
+
+`audit.export()` and `opentrail export` run in your own code, so they don't log one. Log your own if your policy asks for it.
+
+## Formats
+
+| Format   | What you get                                                                          |
+| -------- | ------------------------------------------------------------------------------------- |
+| `csv`    | One row for each event, for a spreadsheet. Changes, metadata and plugin columns are JSON |
+| `ndjson` | One event as JSON on each line, with nothing left out                                 |
+
+A CSV value that starts like a formula gets a `'` in front, so opening the file never runs it. Excel shows names in any script as they were written.
+
+## Details
+
+- **The endpoint** is `GET {basePath}/export?format=csv`, with the feed's query parameters. `authorize` sees `endpoint: "export"`. The headers `opentrail-export-count` and `opentrail-next-cursor` hold the count and the cursor.
+- **A database error** answers 500, never half a file: the events are all read before the answer starts.
+- **When the browser leaves** before the file is ready, the reading stops and nothing is logged.
+- **When the download can't be logged**, `onError` decides: with `"warn"` the file is still sent, with `"throw"` the answer is 500.

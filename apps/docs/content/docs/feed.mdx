@@ -28,7 +28,7 @@ See [Frameworks](/docs/frameworks) for each one. To call the feed from a page on
 | --------------------------- | ----------------------------------------------- |
 | `GET {basePath}/feed`       | `{ events, nextCursor, actions }`, newest first |
 | `GET {basePath}/events/:id` | One event, or 404                               |
-| `GET {basePath}/export`     | The events as a CSV or NDJSON file. See [Export](/docs/retention#export) |
+| `GET {basePath}/export`     | The events as a CSV or NDJSON file. See [Export](/docs/export) |
 | `GET {basePath}/actions`    | `{ actions }`: every action from `defineActions`, for a filter list |
 
 `/feed` takes `targetType` with `targetId`, `actorId`, `actorType`, `includeOnBehalfOf=true` (with `actorId`: also what others did for that actor), `onBehalfOf`, `action` (repeat for several), `organizationId`, `traceId`, `outcome` (`success` or `failure`), `search` (up to 100 characters, see [Search](/docs/explorer#search)), `from`, `to`, `limit` (1 to 100) and `cursor`. `action` can be repeated up to 50 times. `from` and `to` must be ISO 8601: a date such as `2026-12-01`, or a date and time with `Z` or an offset, such as `2026-12-01T09:00:00Z`. `/export` takes the same filters. `basePath` defaults to `/api/audit`. Set it in `opentrail()` to mount the feed somewhere else.
@@ -88,7 +88,7 @@ opentrail({
 
 `authorize` runs before anything else, so a refused caller gets 403 even when its query is bad, and only an allowed caller learns why a query is bad. Numeric ids are read as text.
 
-`viewer` is never a limit. It is the person reading, as an actor: `{ id, type?, name?, onBehalfOf? }`, with `type` `"user"` when left out. Each download from `/export` logs an `audit_log.exported` event with the viewer as its actor. See [downloads](/docs/retention#let-people-download-their-own-events).
+`viewer` is never a limit. It is the person reading, as an actor: `{ id, type?, name?, onBehalfOf? }`, with `type` `"user"` when left out. Each download from `/export` logs an `audit_log.exported` event with the viewer as its actor. See [downloads](/docs/export#let-people-download-their-own-events).
 
 ## Hiding fields from some readers
 

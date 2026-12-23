@@ -35,7 +35,7 @@ A feature only helps once you turn it on. The last column names the page that sh
 | Retention with `prune()` | C1.2, P4.2, P4.3 | 5.33, 8.10 | | Art. 5(1)(e) | [Retention](/docs/retention) |
 | Legal holds | | 5.28, 5.33 | | | [Retention](/docs/retention#legal-holds) |
 | Per-person encryption and `erase()` | P4.3 | 5.34, 8.10 | | Art. 17, Art. 25, Art. 32 | [Personal data](/docs/personal-data) |
-| Export as CSV or NDJSON, customer download | CC4.1, P5.1 | 5.28 | | Art. 15, Art. 20 | [Retention](/docs/retention#export) |
+| Export as CSV or NDJSON, customer download | CC4.1, P5.1 | 5.28 | | Art. 15, Art. 20 | [Export](/docs/export) |
 | Sinks to Datadog, Splunk, Kafka and webhooks, in OCSF | CC7.2, CC7.3 | 8.16, 5.25 | 164.308(a)(1)(ii)(D) | Art. 33 | [Sinks](/docs/delivery), [OCSF](/docs/formats) |
 | S3 archive with Object Lock | A1.2, CC6.1 | 8.13, 5.33 | 164.312(c)(1) | Art. 5(1)(f) | [S3 archive](/docs/s3) |
 | Trace view and log explorer | CC7.3, CC7.4 | 5.25, 5.26, 8.16 | 164.308(a)(1)(ii)(D) | Art. 15 | [Log explorer](/docs/explorer) |
@@ -109,7 +109,7 @@ These are the audit-log questions that come up most in security questionnaires, 
 - **8.17 Clock synchronization**: `occurredAt` comes from the clock of the server that writes the event, not from the database. Keep your servers in sync with NTP, or events from different servers may appear in the wrong order. Delivery and checkpoints also allow only a set clock difference: see the [delivery window](/docs/delivery#at-least-once) and `checkpoints.delay`.
 - Decide what to log, record it in your Statement of Applicability and your logging policy, and review the logs.
 - Protect the database, its backups and the secrets. Opentrail can't stop the database owner from dropping the guard, so keep checkpoints on and limit who owns the tables.
-- Log access to the logs themselves. Each download from `/export` logs an `audit_log.exported` event with who took it and what it held: return a `viewer` from `authorize` to name the person (see [downloads](/docs/retention#let-people-download-their-own-events)). Reading the feed adds no event; add one in `authorize`, and around `audit.export()` and `opentrail export`, if your policy asks for it.
+- Log access to the logs themselves. Each download from `/export` logs an `audit_log.exported` event with who took it and what it held: return a `viewer` from `authorize` to name the person (see [downloads](/docs/export#let-people-download-their-own-events)). Reading the feed adds no event; add one in `authorize`, and around `audit.export()` and `opentrail export`, if your policy asks for it.
 
 ## HIPAA
 
@@ -161,7 +161,7 @@ Be ready to tell a reviewer about these:
 
 - Public-key signing for context headers. It is on the [roadmap](/docs/roadmap).
 - Erasure removes a person's details, not their ids, and can't reach copies already sent to sinks or archives.
-- Reads of the log, through the feed, the explorer or export, aren't logged unless you add an event.
+- Reading the log, through the feed or the explorer, isn't logged unless you add an event, and neither is `audit.export()` in your own code. Downloads are.
 - The guard doesn't know about legal holds, so someone with database access could delete a held event. `opentrail verify` catches it.
 - Events written outside a transaction can be lost if the audit write fails; the change still goes through and a warning is logged. Write events in the same transaction when every change must have one.
 
