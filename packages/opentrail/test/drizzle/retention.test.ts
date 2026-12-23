@@ -5,6 +5,7 @@ import { drizzleAdapter } from "../../src/drizzle/index";
 import { auditTable } from "../../src/drizzle/schema";
 import { appendOnlyGuard } from "../../src/guard";
 import { opentrail, opentrailSchema } from "../../src/index";
+import { checkHoldGuard } from "../core/hold-guard-checks";
 import { oldEvents } from "../core/old-events";
 import { openDatabase, sql, type TestDatabase, testDatabases } from "./setup/databases";
 
@@ -40,6 +41,7 @@ for (const target of testDatabases) {
     schema,
     checkpointTable: CHECKPOINTS,
     retentionTable: RECORDS,
+    holdTable: HOLDS,
     keep: "365d",
   });
   let tdb: TestDatabase | undefined;
@@ -71,7 +73,7 @@ for (const target of testDatabases) {
     const fresh = await audit.log({ action: "invoice.created", organizationId: "org_1" });
     await audit.log({ action: "invoice.created", organizationId: "org_2" });
     await sleep(5);
-    return { db: tdb.db, audit, old, fresh };
+    return { db: tdb.db, exec: tdb.exec, audit, old, fresh };
   };
 
   describe(`retention with Drizzle on ${target.name}`, () => {
@@ -115,6 +117,11 @@ for (const target of testDatabases) {
       await run("DROP SCHEMA dr_clock CASCADE");
       expect(outcome).toMatch(/append-only/);
       expect(await audit.get(fresh?.id as string)).not.toBeNull();
+    });
+
+    it("lets a legal hold be released and nothing else under the guard", async () => {
+      const { audit, exec } = await setup({ guard: true, checkpoints: false });
+      await checkHoldGuard(audit, exec, HOLDS, target.provider);
     });
 
     it("catches a held event deleted behind its back", async () => {
