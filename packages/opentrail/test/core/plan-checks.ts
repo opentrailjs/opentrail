@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { expect } from "vitest";
 import { makeEvent } from "../../src/test-utils/index";
 import type { NormalizedQuery, OpentrailAdapter } from "../../src/types";
@@ -64,6 +65,21 @@ export async function checkFeedPlans({ provider, adapter, table, record, rows }:
     "one action": { actions: ["invoice.paid"] },
   };
   for (const [name, query] of Object.entries(cases)) expect(await plan(query), name).not.toMatch(readsAll);
+
+  // The index the docs give for a search on Postgres, taken from the page. PGlite has no pg_trgm.
+  const trigrams = provider === "pg" ? await rows("CREATE EXTENSION IF NOT EXISTS pg_trgm").catch(() => null) : null;
+  if (trigrams) {
+    const page = readFileSync(new URL("../../../../apps/docs/content/docs/explorer.mdx", import.meta.url), "utf8");
+    const [index] = /CREATE INDEX audit_event_search_idx[^;]+;/.exec(page) as RegExpExecArray;
+    await rows(index.replace("ON audit_event", `ON ${table}`).replace("audit_event_search_idx", `${table}_search_idx`));
+    try {
+      await rows(`ANALYZE ${table}`);
+      // A short text no event has: with a long one, reading 3,000 events is as cheap.
+      expect(await plan({ search: "zqx" })).toContain(`${table}_search_idx`);
+    } finally {
+      await rows(`DROP INDEX ${table}_search_idx`);
+    }
+  }
 
   // The same events in the same order as before, to the millisecond at both ends.
   const newest = [...events].reverse();
