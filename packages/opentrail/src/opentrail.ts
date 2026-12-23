@@ -28,7 +28,7 @@ import {
 } from "./delivery";
 import type { DeliveryHealth, DeliveryHealthOptions } from "./delivery-health";
 import { parseDuration } from "./duration";
-import { OpentrailError } from "./errors";
+import { failureReason, OpentrailError } from "./errors";
 import { withExactQuery } from "./exact";
 import type { ExportFormat } from "./export";
 import type { ApiCall, Authorize, Handler } from "./handler";
@@ -808,7 +808,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     }
   }
 
-  function handleError(error: unknown, opts: WriteOptions | undefined): void {
+  function handleError(error: unknown, opts: WriteOptions | undefined, events: { action: string }[]): void {
     const err =
       error instanceof OpentrailError
         ? error
@@ -817,7 +817,13 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     if (opts?.tx !== undefined || options.onError === "throw" || err.code === "VALIDATION" || err.code === "CONFIG") {
       throw err;
     }
-    logger.warn(err.message, err.cause ?? "");
+    if (err.code !== "WRITE_FAILED") {
+      logger.warn(err.message, err.cause ?? "");
+      return;
+    }
+    const actions = [...new Set(events.map((e) => `"${e.action}"`))];
+    const named = actions.length > 3 ? `${actions.slice(0, 3).join(", ")} and others` : actions.join(", ");
+    logger.warn(`${err.message} Not stored: ${named}. Reason: ${failureReason(err.cause)}`);
   }
 
   /**
@@ -1171,7 +1177,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         const [stored] = await write([event as LogInput<O, string>], opts);
         return stored ? (stored as AuditEvent<never>) : null;
       } catch (error) {
-        handleError(error, opts);
+        handleError(error, opts, [event]);
         return null;
       }
     },
@@ -1179,7 +1185,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       try {
         return (await write(events as LogInput<O, string>[], opts)) as AuditEvent<ActionName<O>>[];
       } catch (error) {
-        handleError(error, opts);
+        handleError(error, opts, events);
         return [];
       }
     },

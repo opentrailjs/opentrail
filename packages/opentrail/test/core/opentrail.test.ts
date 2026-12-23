@@ -1,3 +1,4 @@
+import { DrizzleQueryError } from "drizzle-orm/errors";
 import { describe, expect, it, vi } from "vitest";
 import { defineActions } from "../../src/actions";
 import { memoryAdapter } from "../../src/adapters/memory";
@@ -339,6 +340,45 @@ describe("errors", () => {
     await expect(audit.log({ action: "invoice.updated" })).resolves.toBeNull();
     await expect(audit.logMany([{ action: "invoice.updated" }])).resolves.toEqual([]);
     expect(logger.warn).toHaveBeenCalledTimes(2);
+  });
+
+  it("says why a write failed, and nothing of what was being written", async () => {
+    // As Postgres, Drizzle and Prisma throw them.
+    const row = "Failing row contains (Sara Private, 203.0.113.7)";
+    const driver = Object.assign(new Error('relation "audit_event" does not exist'), { code: "42P01", detail: row });
+    const drizzle = new DrizzleQueryError('insert into "audit_event" values ($1)', ["Sara Private"], driver);
+    const prisma = new Error(
+      '\nInvalid `createMany()` invocation:\n\n{ name: "Sara Private" }\n\nArgument `action` is missing.',
+    );
+    prisma.name = "PrismaClientValidationError";
+    const refused = Object.assign(new AggregateError([]), { code: "ECONNREFUSED" });
+    const failures: [unknown, string][] = [
+      [driver, 'relation "audit_event" does not exist (42P01)'],
+      [drizzle, 'relation "audit_event" does not exist (42P01)'],
+      [prisma, "Argument `action` is missing."],
+      [refused, "ECONNREFUSED"],
+      ["Sara Private", "unknown error"],
+    ];
+    for (const [error, reason] of failures) {
+      const logger = quietLogger();
+      const database = {
+        ...memoryAdapter(),
+        insert: async () => {
+          throw error;
+        },
+      };
+      const event = { action: "user.updated", actor: { type: "user" as const, id: "u1", name: "Sara Private" } };
+      const audit = opentrail({ database, logger });
+      expect(await audit.log(event)).toBeNull();
+      expect(await audit.logMany([event, event, { action: "user.deleted" }])).toEqual([]);
+      const why = `Reason: ${reason}`;
+      expect(logger.warn.mock.calls).toEqual([
+        [`[opentrail] Failed to write audit event. Not stored: "user.updated". ${why}`],
+        [`[opentrail] Failed to write audit event. Not stored: "user.updated", "user.deleted". ${why}`],
+      ]);
+      // An app that asked for the error gets all of it.
+      await expect(opentrail({ database, onError: "throw" }).log(event)).rejects.toMatchObject({ cause: error });
+    }
   });
 
   it('throws with onError: "throw"', async () => {
