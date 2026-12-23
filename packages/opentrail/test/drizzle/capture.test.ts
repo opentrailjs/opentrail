@@ -312,6 +312,36 @@ for (const target of testDatabases) {
       expect(found[2]?.changes).toEqual({ name: { before: "Almaz", after: "Sara" } });
     });
 
+    it("finds an upsert's row by its unique column when the database makes the id", async () => {
+      const table = schema.subscribers;
+      const cdb = withAudit(raw, audit, { tables: { subscribers: true } });
+      const insert = (...rows: [email: string, plan: string][]) =>
+        cdb.insert(table).values(rows.map(([email, plan]) => ({ email, plan })));
+      const upsert = (email: string, plan: string) =>
+        provider === "mysql"
+          ? insert([email, plan]).onDuplicateKeyUpdate({ set: { plan } })
+          : insert([email, plan]).onConflictDoUpdate({ target: table.email, set: { plan } });
+      const orIgnore = (...rows: [string, string][]) =>
+        provider === "mysql"
+          ? cdb
+              .insert(table)
+              .ignore()
+              .values(rows.map(([email, plan]) => ({ email, plan })))
+          : insert(...rows).onConflictDoNothing();
+      await upsert("a@x.et", "free");
+      await upsert("a@x.et", "pro");
+      await orIgnore(["a@x.et", "team"]);
+      await orIgnore(["a@x.et", "team"], ["b@x.et", "team"]);
+      const id = Object.fromEntries((await raw.select().from(table)).map((r: Any) => [r.email, String(r.id)]));
+      const events = await all();
+      expect(events.map((e) => `${e.action} ${e.target?.id}`)).toEqual([
+        `subscriber.created ${id["a@x.et"]}`,
+        `subscriber.updated ${id["a@x.et"]}`,
+        `subscriber.created ${id["b@x.et"]}`,
+      ]);
+      expect(events[1]?.changes).toEqual({ plan: { before: "free", after: "pro" } });
+    });
+
     it("records a summary when an upsert conflicts on a unique index Opentrail can't see", async () => {
       // The same table, described the way an app that declares the unique index only in SQL would.
       const loose: Any = accountsWithoutUnique(provider);
@@ -326,7 +356,9 @@ for (const target of testDatabases) {
       await upsert("Almaz");
       const found = await all();
       expect(found.map((e) => e.action)).toEqual(["account.created", "account.updated"]);
-      expect(found[1]?.metadata).toMatchObject({ summary: true, rows: 1, reason: "upserted rows not identified" });
+      // Postgres and SQLite name the column in the statement itself.
+      if (provider !== "mysql") expect(found[1]?.changes).toEqual({ name: { before: "Abebe", after: "Almaz" } });
+      else expect(found[1]?.metadata).toMatchObject({ summary: true, rows: 1, reason: "upserted rows not identified" });
     });
 
     it("keeps composite ids apart when a part holds a colon", async () => {
@@ -1083,6 +1115,46 @@ for (const target of testDatabases) {
         });
       });
 
+      for (const inApp of [true, false]) {
+        const where = inApp ? "in the app's transaction" : "outside a transaction";
+        const within = (cdb: Any, fn: (c: Any) => Promise<unknown>) => (inApp ? cdb.transaction(fn) : fn(cdb));
+
+        it(`doesn't take a row another transaction just added for one an upsert created (${where})`, async ({
+          skip,
+        }) => {
+          const r = await ready(skip);
+          const race = r.arm("invoices", () => raw.insert(schema.invoices).values({ id: "inv_n", ...newInvoice() }));
+          await within(withAudit(r.db, audit, { tables: invoices }), (c) => {
+            const q = c.insert(schema.invoices).values({ id: "inv_n", ...newInvoice({ amount: 120 }) });
+            const set = { amount: 120 };
+            return provider === "mysql"
+              ? q.onDuplicateKeyUpdate({ set })
+              : q.onConflictDoUpdate({ target: schema.invoices.id, set });
+          });
+          expect(await race.other).toBe("done");
+          const events = await all();
+          expect(events.map((e) => `${e.action} ${e.target?.id}`)).toEqual(["invoice.updated inv_n"]);
+          // Its old values were never read.
+          expect(events[0]?.changes).toBeUndefined();
+          expect(events[0]?.metadata?.reason).toMatch(/another transaction added/);
+        });
+
+        it(`records nothing for a row another transaction added before an insert that skips it (${where})`, async ({
+          skip,
+        }) => {
+          const r = await ready(skip);
+          const race = r.arm("invoices", () => raw.insert(schema.invoices).values({ id: "inv_n", ...newInvoice() }));
+          await within(withAudit(r.db, audit, { tables: invoices }), (c) => {
+            const row = { id: "inv_n", ...newInvoice({ amount: 120 }) };
+            return provider === "mysql"
+              ? c.insert(schema.invoices).ignore().values(row)
+              : c.insert(schema.invoices).values(row).onConflictDoNothing();
+          });
+          expect(await race.other).toBe("done");
+          expect(await all()).toEqual([]);
+        });
+      }
+
       // REPEATABLE READ is what a MySQL transaction gets unless the app asks for another level.
       describe.skipIf(provider !== "mysql")("in MySQL's REPEATABLE READ", () => {
         const c = cascadeSchema("mysql") as Any;
@@ -1099,21 +1171,6 @@ for (const target of testDatabases) {
           expect(await race.other).toBe("done");
           expect(race.blocked).toBe(false);
           expect((await all()).map((e) => `${e.action} ${e.target?.id}`)).toEqual(["invoice.created inv_x"]);
-        });
-
-        it("doesn't take a row another transaction just added for one the upsert created", async ({ skip }) => {
-          const r = await ready(skip);
-          const cdb = withAudit(r.db, audit, { tables: invoices });
-          for (const run of [(fn: Any) => cdb.transaction(fn), (fn: Any) => fn(cdb)]) {
-            const id = `inv_${Math.random()}`;
-            const race = r.arm("invoices", () => raw.insert(schema.invoices).values({ id, ...newInvoice() }));
-            await run((tx: Any) => upsert(tx, id, 120));
-            expect(await race.other).toBe("done");
-            const [event] = (await all()).slice(-1);
-            expect(event?.action).toBe("invoice.updated");
-            expect(event?.metadata).toMatchObject({ summary: true, rows: 1 });
-          }
-          expect(await all()).toHaveLength(2);
         });
 
         it("records what an upsert changed in a row another transaction changed first", async ({ skip }) => {
