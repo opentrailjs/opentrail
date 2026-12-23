@@ -1,26 +1,32 @@
 ---
 title: Other databases
-description: The memory adapter for tests, and how to write an adapter for another database.
+description: Keep events in memory for tests, rename tables and columns, or write an adapter for another database.
 icon: Puzzle
 ---
 
-Opentrail ships adapters for [Drizzle](/docs/drizzle), [Prisma](/docs/prisma) and [Kysely](/docs/kysely). For anything else, an adapter is short to write.
+Opentrail comes with adapters for [Drizzle](/docs/drizzle), [Prisma](/docs/prisma) and [Kysely](/docs/kysely). This page is for everything else.
 
-## The memory adapter
+## Test with the memory adapter
 
-`memoryAdapter()` from `opentrail` keeps events in memory. Use it in tests and scripts.
+`memoryAdapter()` keeps events in memory, so a test needs no database:
 
-```ts
+```ts title="send-invoice.test.ts"
 import { memoryAdapter, opentrail } from "opentrail";
+import { expect, it } from "vitest";
 
-const audit = opentrail({ database: memoryAdapter(), actions });
+it("records that the invoice was sent", async () => {
+  const audit = opentrail({ database: memoryAdapter() });
+
+  await sendInvoice(audit, "inv_1");
+
+  const { events } = await audit.query({ target: { type: "invoice", id: "inv_1" } });
+  expect(events[0]?.action).toBe("invoice.sent");
+});
 ```
-
-In a test, read what it stored from its `events`, oldest first. Each is a `MemoryRow`: the row as a database would hold it, so plugin columns sit at the top (`row.region`), not under `fields`. Use `audit.query()` or `audit.get()` to read events as your app sees them.
 
 ## Table and column names
 
-Every table and column can have the name your app uses, as Better Auth's `modelName` and `fields`. `tableName` names a table, and `fields` renames its columns by field name. A field you don't rename keeps its snake_case name: `occurredAt` is `occurred_at`.
+Every table and column can have the name your app uses. `tableName` names a table, and `fields` renames its columns:
 
 ```ts title="lib/audit.ts"
 export const audit = opentrail({
@@ -28,87 +34,117 @@ export const audit = opentrail({
     tableName: "audit_events",
     fields: { occurredAt: "created_at", actorId: "user_id" },
   }),
-  delivery: { tableName: "audit_marks", fields: { sinkId: "sink" } },
-  checkpoints: { fields: { createdAt: "made_at" } },
+  checkpoints: { tableName: "audit_seals", fields: { createdAt: "made_at" } },
 });
 ```
 
-| Table              | Its name                       | Its columns                                 |
-| ------------------ | ------------------------------ | ------------------------------------------- |
-| Events             | The adapter's `tableName`      | The adapter's `fields`, plugin fields too   |
-| Delivery marks     | `delivery.tableName`           | `delivery.fields`                           |
-| Dead letters       | `delivery.deadLetterTableName` | `delivery.deadLetterFields`                 |
-| Checkpoints        | `checkpoints.tableName`        | `checkpoints.fields`                        |
-| Retention records  | `retention.tableName`          | `retention.fields`                          |
-| Legal holds        | `retention.holdTableName`      | `retention.holdFields`                      |
-| Personal data keys | `personalData.tableName`       | `personalData.fields`                       |
-| Rate limit counts  | `rateLimit.tableName`          | `rateLimit.fields`                          |
+A field you don't rename keeps its snake_case name: `occurredAt` is `occurred_at`.
 
-A plugin names a column of its own with `columnName` on the field, as Better Auth's `fieldName`. See [Columns and tables](/docs/plugins#columns-and-tables). `fields` keys are typed, and `opentrail()` refuses at startup a rename of a field the table doesn't have, a column name that isn't letters, digits and underscores or is longer than 63 characters, and two fields on one column. Names are compared ignoring case, as MySQL and SQL Server do.
+| Table              | Its name                       | Its columns                               |
+| ------------------ | ------------------------------ | ----------------------------------------- |
+| Events             | The adapter's `tableName`      | The adapter's `fields`, plugin fields too |
+| Delivery marks     | `delivery.tableName`           | `delivery.fields`                         |
+| Dead letters       | `delivery.deadLetterTableName` | `delivery.deadLetterFields`               |
+| Checkpoints        | `checkpoints.tableName`        | `checkpoints.fields`                      |
+| Retention records  | `retention.tableName`          | `retention.fields`                        |
+| Legal holds        | `retention.holdTableName`      | `retention.holdFields`                    |
+| Personal data keys | `personalData.tableName`       | `personalData.fields`                     |
+| Rate limit counts  | `rateLimit.tableName`          | `rateLimit.fields`                        |
 
-`opentrail generate`, `migrate` and `guard` read the names from [your config](/docs/cli#your-config), so the tables and triggers they write match. A Drizzle schema you write yourself passes the event table's renames as the third argument: `pgAuditTable("audit_events", {}, { occurredAt: "created_at" })`, and the same for MySQL and SQLite. With Prisma, the model's `@map` lines name the columns, and `generate` writes them from `fields`.
+- **The CLI uses the same names.** `generate`, `migrate` and `guard` read them from [your config](/docs/cli#your-config).
+- **A Drizzle table you add yourself** takes the renames as its third argument: `pgAuditTable("audit_events", {}, { occurredAt: "created_at" })`.
+- **With Prisma**, the model's `@map` lines name the columns. `generate` writes them from `fields`.
+- **A plugin** names its own columns with `columnName`. See [Columns and tables](/docs/plugins#columns-and-tables).
+- **To rename a column that already has data**, rename it in a migration of your own first, then set `fields`. `migrate` only adds what is missing, so on its own it would add the new column next to the old one.
 
-To rename a column in a table that already has data, rename it in a migration of your own, then set `fields`. `migrate` only adds what is missing, so it would add the new name next to the old one.
+A name can have letters, digits and underscores, up to 63 characters. `opentrail()` refuses a wrong one when your app starts, and so it does a field the table doesn't have.
 
-## Writing an adapter
+## Write an adapter
 
-An adapter has three methods: `insert`, `query` and `get`. `insert` skips an event whose `idempotencyKey` is already stored, or repeated in the same batch, without an error, and a fourth method, `getByIdempotencyKeys(keys)`, returns the stored events for those keys so `log()` can hand back the first one. Leave it out and `log()` refuses events with a key. `createAdapter` handles table names, JSON and dates for databases without those types, and cursor paging, so most adapters are short.
+For another database, `createAdapter` does most of the work: table names, paging, and JSON and dates for a database without those types. You write how to add and find rows:
 
-Filters must compare text exactly, case included: organization `org_a` is not `ORG_A`. On MySQL and SQL Server, give the key columns a binary collation. Opentrail also checks every result again in JavaScript and drops rows that only match by the database's looser rules, reading on so a page stays full, but the collation keeps those reads on the index.
+```ts title="lib/my-adapter.ts"
+import { type AdapterOptions, createAdapter } from "opentrail";
 
-Prove yours with the shared suite, which every built-in adapter passes:
+export function myAdapter(db: MyDatabase, options: AdapterOptions = {}) {
+  return createAdapter({
+    id: "my-database",
+    tableName: options.tableName,
+
+    async insert(rows, { tx, tableName }) {
+      // Add the rows, inside tx when there is one.
+      // Skip a row whose idempotencyKey is already stored, without an error.
+    },
+    async query(q, { tableName }) {
+      // Return at most q.limit rows that match q, newest first.
+      return [];
+    },
+    async get(id, { tableName }) {
+      // Return the row with this id, or null.
+      return null;
+    },
+    async getByIdempotencyKeys(keys, { tx, tableName }) {
+      // Return the rows with these keys, so log() can give back the first one.
+      return [];
+    },
+  });
+}
+```
+
+Compare text exactly, case included: `org_a` is not `ORG_A`. Opentrail checks every result again and drops what doesn't match, but the right collation lets those reads use the index.
+
+### Test it
+
+Every built-in adapter passes the same suite. Run it on yours:
 
 ```ts title="my-adapter.test.ts"
 import { runAdapterTests } from "opentrail/test-utils";
 
 runAdapterTests(() => myAdapter(db), {
   reset: () => db.exec("delete from audit_event"),
-  // An adapter on tables with adapterTestPlugin's columns and its adapter_test_row table.
-  plugin: () => myAdapter(db, { tableName: "at_event" }),
   transaction: (fn) => db.transaction(fn),
+  // For the plugin tests: an adapter on tables with adapterTestPlugin's columns.
+  plugin: () => myAdapter(db, { tableName: "at_event" }),
 });
 ```
 
-The suite writes and reads events, pages and filters, idempotency keys, and the cases that break features later rather than the first write:
+It checks more than reads and writes: events in the same millisecond, many inserts at once, the same idempotency key from many callers, rollbacks, and plugin columns of every type.
 
-- events of the same millisecond, which must still sort by id, in pages and in `readAfter`, as delivery and checkpoints read them;
-- many inserts at once, and many with the same idempotency key, of which exactly one is stored;
-- writes inside the caller's transaction, which roll back with it, and an idempotency key read back inside the same transaction;
-- plugin columns of every type, and a plugin table's rows: read, replaced, kept, read in key order both ways, changed and deleted only while a field holds a value, and claimed, deleted, inserted and replaced by many callers at the same moment, as delivery's lease, the rate limit and personal data use them.
+- `transaction` runs a function in a database transaction, and rolls back when it throws. Leave it out only when your database has none.
+- `plugin` needs tables with the columns of `adapterTestPlugin` and its `adapter_test_row` table. Create them from `adapterTestPlugin` or `adapterTestSchema`, both exported by `opentrail/test-utils`.
+- `makeEvent()` and `makeEventsInOneMillisecond(n)` build events for tests of your own.
+- It needs `vitest` in your dev dependencies.
 
-`plugin` makes the adapter for those plugin checks, on tables that have `adapterTestPlugin`'s columns and its `adapter_test_row` table: create them as you would for any plugin, from `adapterTestPlugin` or `adapterTestSchema`, both exported by `opentrail/test-utils`. Every adapter made with `createAdapter` takes plugins, so the suite fails until `plugin` is set. `transaction` runs a function in a database transaction and rolls back when it throws; leave it out only when the database has none the adapter can join. `makeEvent()` and `makeEventsInOneMillisecond(n)` build events for tests of your own.
+### Methods for more features
 
-`opentrail/test-utils` needs `vitest` in your dev dependencies.
+Logging and the feed need only the four methods above. Add more for the features you want:
 
-## Plugin columns, delivery and checkpoints
+| Feature                                                          | Methods                                                          |
+| ---------------------------------------------------------------- | ---------------------------------------------------------------- |
+| [Checkpoints](/docs/tamper-evident)                              | `readAfter`, `getRow`, `readRows`, `insertRow`                   |
+| [Delivery](/docs/delivery)                                       | `readAfter`, `getRow`, `upsertRow`. For more than one server, also `insertRow` and `updateRow`. For dead letters, also `insertRow` and `readRows` |
+| [Retention](/docs/retention)                                     | `readAfter`, `getRow`, `readRows`, `insertRow`, `upsertRow`, `deleteEvents` |
+| [Personal data](/docs/personal-data)                             | `getRow`, `insertRow`, `upsertRow`. To change its secret, also `readRows` and `updateRow` |
+| [Rate limit](/docs/security#rate-limiting) in the database       | `getRow`, `readRows`, `insertRow`, `updateRow`, `deleteRow`      |
 
-Plugins can add columns to the event table and tables of their own. `createAdapter` passes them to `configure(schema)` once, and stores the plugin columns of each event next to the others. An index of a column with `index: true` is named `<table>_<column>_idx`. Opentrail's own adapters and generators pass each such name through `identifier(name)` from `opentrail`: a name of up to 63 characters stays as it is, and a longer one is cut to 54 characters with `_` and a hash of the whole name after it, so it fits Postgres and MySQL and two long names stay apart. Do the same for the indexes and triggers your adapter makes. An adapter that takes `fields` passes them to `createAdapter({ fields })` and reads the event table's columns with `eventColumns(schema.fields, fields)`, a map from field to column; a plugin table's column is `columnOf(field, def)`, which reads the field's `columnName`. For [sinks](/docs/delivery), an adapter also needs three more methods:
+| Method                                    | What it does                                                                        |
+| ----------------------------------------- | ----------------------------------------------------------------------------------- |
+| `readAfter({ after, limit })`             | Events with an id above `after`, oldest first. Compare only the id, not the time    |
+| `deleteEvents(ids)`                       | Deletes these events, at most 500 at a time, and returns how many it deleted        |
+| `getRow(table, key)`                      | One row of a feature's or plugin's table, by primary key                            |
+| `readRows(table, { after, limit, order })` | Rows in primary key order, `"asc"` or `"desc"`, past the key `after`                 |
+| `insertRow(table, row)`                   | Adds one row, and does nothing when its key is taken                                |
+| `upsertRow(table, row)`                   | Adds or replaces one row                                                            |
+| `updateRow(table, key, values, { where })` | Changes the row only while `where.field` holds `where.equals`. Returns whether it did |
+| `deleteRow(table, key, { where })`        | Deletes the row only while `where.field` holds `where.equals`. Returns whether it did |
 
-| Method                     | What it does                                                   |
-| -------------------------- | -------------------------------------------------------------- |
-| `readAfter({ after, limit })` | Rows with an id above `after`, oldest first. Compare the id alone: with a time bound, `verify()` would miss a row whose time was made up |
-| `getRow(table, key)`       | One row of a plugin table, by primary key                      |
-| `upsertRow(table, row)`    | Inserts or replaces one row of a plugin table. A `null` value stores NULL, in a `json` field too |
+`updateRow` and `deleteRow` must check and write in one statement: they are what keeps two servers from sending the same event. When `where.equals` is `null`, the field must be empty. A `null` value stores NULL, in a JSON field too.
 
-[Checkpoints](/docs/tamper-evident) need `readAfter` and `getRow` too, and two more:
+### Plugin columns
 
-| Method                                   | What it does                                                   |
-| ---------------------------------------- | -------------------------------------------------------------- |
-| `readRows(table, { after, limit, order })` | Rows of a plugin table in primary key order, `"asc"` or `"desc"`, after the key `after` |
-| `insertRow(table, row)`                  | Inserts one row of a plugin table, and does nothing if its key is taken |
+Plugins can add columns to the event table, and tables. `createAdapter` passes them to your `configure(schema)` once, and stores each event's plugin columns next to the others.
 
-So that only one server sends to a sink at a time, delivery also uses `insertRow` and one more method. Without it, delivery still works, but run it in one process only:
+- **Column names:** read the event table's with `eventColumns(schema.fields, fields)`, and a plugin table's with `columnOf(field, def)`. An adapter that takes `fields` passes them on: `createAdapter({ fields })`.
+- **Index names:** pass each through `identifier(name)`. It shortens a name over 63 characters and keeps two long names apart. An index on a plugin column is named `<table>_<column>_idx`.
 
-| Method                                               | What it does                                                   |
-| ---------------------------------------------------- | -------------------------------------------------------------- |
-| `updateRow(table, key, values, { where: { field, equals } })` | Sets `values` on the row with this key, in one statement, only while the string field `field` holds `equals`, or is empty when `equals` is `null`. A `null` value stores NULL, as in `upsertRow`. Returns whether it wrote the row |
-
-The [rate limit](/docs/security#rate-limiting) with `storage: "database"` needs `getRow`, `insertRow`, `updateRow`, `readRows` and one more method:
-
-| Method                                         | What it does                                                   |
-| ---------------------------------------------- | -------------------------------------------------------------- |
-| `deleteRow(table, key, { where: { field, equals } })` | Deletes the row with this key, in one statement, only while the string field `field` holds `equals`, or is empty when `equals` is `null`. Returns whether it deleted a row |
-
-[Retention](/docs/retention) needs all of those, `upsertRow` for releasing a hold, and `deleteEvents(ids)`, which deletes the events with these ids and returns how many it deleted. `createAdapter` passes it at most 500 ids at a time, or fewer when you set `maxParameters` lower: the most values your database binds in one statement.
-
-The [Kysely adapter](/docs/kysely) covers Postgres, MySQL, SQLite and SQL Server without an ORM. A MongoDB adapter is on the [roadmap](/docs/roadmap).
+A MongoDB adapter is on the [roadmap](/docs/roadmap).
