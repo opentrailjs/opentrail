@@ -22,8 +22,8 @@ export interface CheckpointOptions {
    * An Ed25519 private key that signs new checkpoints instead of `secret`:
    * PKCS#8, as PEM or base64. `opentrail keygen` makes a pair. Anyone with
    * the public key can then check the log without being able to sign it, so
-   * an auditor needs only `publicKey`. Keep `secret` while older
-   * checkpoints are signed with it.
+   * an auditor needs only `publicKey`. With a key set, `verify()` refuses
+   * what `secret` signed, except up to `secretUntil`.
    */
   privateKey?: string;
   /**
@@ -32,6 +32,13 @@ export interface CheckpointOptions {
    * rotate. With only `publicKey`, the instance verifies but can't make checkpoints.
    */
   publicKey?: string | readonly string[];
+  /**
+   * For a log that `secret` signed before you set a key pair: the hash of the
+   * last checkpoint it signed. `verify()` takes `secret`'s signature up to
+   * that checkpoint and never after it, so someone who learns the secret
+   * can't sign a changed log with it.
+   */
+  secretUntil?: string;
   /** The checkpoint table. Default `audit_checkpoint`. */
   tableName?: string;
   /** Renamed columns of the checkpoint table, by field name: `{ createdAt: "made_at" }`. */
@@ -80,6 +87,8 @@ export interface CheckpointConfig {
   privateKey?: Uint8Array<ArrayBuffer>;
   /** SPKI bytes. */
   publicKeys: Uint8Array<ArrayBuffer>[];
+  /** The hash of the last checkpoint `secrets` may have signed, when there is a key pair. */
+  secretUntil?: string;
   tableName: string;
   maxEvents: number;
   delay: number;
@@ -124,6 +133,14 @@ export function resolveCheckpointOptions(
   if (secrets.length === 0 && !privateKey && publicKeys.length === 0) {
     throw missingSecret("checkpoints, without a privateKey or publicKey,");
   }
+  if (options.secretUntil !== undefined) {
+    if (typeof options.secretUntil !== "string" || options.secretUntil === "") {
+      throw new OpentrailError("CONFIG", "checkpoints.secretUntil must be the hash of a checkpoint.");
+    }
+    if (!privateKey && publicKeys.length === 0) {
+      throw new OpentrailError("CONFIG", "checkpoints.secretUntil needs checkpoints.privateKey or publicKey.");
+    }
+  }
   const maxEvents = options.maxEvents ?? DEFAULT_MAX_EVENTS;
   if (!Number.isInteger(maxEvents) || maxEvents < 1 || maxEvents > MAX_MAX_EVENTS) {
     throw new OpentrailError("CONFIG", `checkpoints.maxEvents must be a whole number from 1 to ${MAX_MAX_EVENTS}.`);
@@ -132,6 +149,7 @@ export function resolveCheckpointOptions(
     secrets: [...secrets],
     ...(privateKey ? { privateKey } : {}),
     publicKeys,
+    ...(options.secretUntil === undefined ? {} : { secretUntil: options.secretUntil }),
     tableName: options.tableName ?? DEFAULT_CHECKPOINT_TABLE,
     maxEvents,
     delay: parseDuration(options.delay ?? "5m", "checkpoints.delay"),

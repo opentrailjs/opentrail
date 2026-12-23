@@ -129,7 +129,7 @@ Drop the old one only when nothing needs it anymore:
 - personal data keys need it until you run [`opentrail rewrap-keys`](/docs/personal-data#turn-it-on);
 - checkpoints signed with it need it to verify, for as long as you keep them.
 
-That last one is a reason to sign checkpoints with an [Ed25519 key pair](/docs/tamper-evident#sign-with-a-key-pair): the private key is separate from the secret, and auditors verify with the public key alone. If the secret leaks, a checkpoint signed with it proves nothing the leaker couldn't have forged.
+That last one is a reason to sign checkpoints with an [Ed25519 key pair](/docs/tamper-evident#sign-with-a-key-pair): the private key is separate from the secret, and auditors verify with the public key alone. With a key pair set, a checkpoint signed with the secret isn't accepted at all, so a leaked secret can't be used to sign a changed log. Without one, a checkpoint proves nothing against someone who has the secret.
 
 ## Personal data
 

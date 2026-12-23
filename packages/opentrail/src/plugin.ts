@@ -130,8 +130,14 @@ export interface OpentrailPlugin {
   /** Makes the plugin a sink: stored events are sent out by `audit.deliver()`. The plugin id names the sink. */
   sink?: OpentrailSink;
   hooks?: {
-    /** Runs before the write, in list order. Return a changed event, or `null` to drop it. */
-    before?: (event: AuditEvent, ctx: OpentrailContext) => AuditEvent | null | Promise<AuditEvent | null>;
+    /**
+     * Runs before the write, in list order. Return a changed event, or `null`
+     * to drop it. Returning nothing keeps the event you were given.
+     */
+    before?: (
+      event: AuditEvent,
+      ctx: OpentrailContext,
+    ) => AuditEvent | null | undefined | Promise<AuditEvent | null | undefined>;
     /**
      * Runs after the write, even inside a transaction that may still roll
      * back. Errors are logged and never reach the caller. To send events

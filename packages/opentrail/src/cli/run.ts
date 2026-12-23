@@ -88,6 +88,8 @@ Options:
   --json               health: print the result as JSON
   --reason <text>      erase: why, recorded in the personal_data.erased event.
                        accept-late: why the events are genuine, signed with them
+  --expect <hash>      verify: a checkpoint hash you kept outside the database. It
+                       must still be in the chain. Repeat it for more than one
   --ignore-holds       erase: erase even when a legal hold names the person
   --force              Overwrite the file if it exists
   -h, --help           Show this help
@@ -470,7 +472,7 @@ async function verify(values: Values, io: Io): Promise<number> {
   const audit = await requireInstance(values, io, "verify");
   if (!audit) return 1;
   try {
-    const report = await audit.verify();
+    const report = await audit.verify(values.expect === undefined ? {} : { expect: values.expect });
     if (!report.ok) {
       io.err(`Verification failed.\n${report.problem?.message ?? ""}\n`);
       if (report.checkpoints > 0) {
@@ -478,16 +480,19 @@ async function verify(values: Values, io: Io): Promise<number> {
       }
       return 1;
     }
+    // Nothing was proved. A cron job must hear of it: someone may have deleted them all.
     if (!report.head) {
-      io.out("There are no checkpoints yet. Run `opentrail checkpoint` first.\n");
-      return 0;
+      io.err("There are no checkpoints. If you haven't made one yet, run `opentrail checkpoint` first.\n");
+      return 1;
     }
     const accepted = report.accepted > 0 ? `, ${report.accepted} of them accepted late` : "";
     io.out(
       `Verified ${report.checkpoints} ${report.checkpoints === 1 ? "checkpoint" : "checkpoints"} and ${report.events} ${report.events === 1 ? "event" : "events"}${accepted}.\n` +
         `Covered up to ${report.coveredUntil?.toISOString()}. Newer events aren't covered yet.\n` +
         `Newest: checkpoint ${report.head.seq}, hash ${report.head.hash}\n` +
-        "Compare that with a copy kept outside the database to also catch checkpoints deleted from the end.\n",
+        (values.expect === undefined
+          ? "Keep that hash outside the database, and pass it as --expect next time to also catch checkpoints deleted from the end.\n"
+          : "Every hash you expected is in the chain.\n"),
     );
     return 0;
   } catch (error) {
@@ -813,6 +818,7 @@ function parse(argv: string[]) {
       json: { type: "boolean" },
       "dry-run": { type: "boolean" },
       reason: { type: "string" },
+      expect: { type: "string", multiple: true },
       "ignore-holds": { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },

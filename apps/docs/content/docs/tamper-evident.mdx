@@ -9,7 +9,7 @@ An audit log is only worth something if nobody can quietly change it. Opentrail 
 - **The guard** stops edits: database triggers refuse every `UPDATE` and `DELETE` on the audit tables, for the app's own database user too.
 - **Checkpoints** catch edits made anyway, by someone who could turn the guard off: every so often Opentrail hashes the new events, links the result to the last checkpoint and signs it. `opentrail verify` does the work again and names the first event that changed, appeared or went missing.
 
-Together they make the log tamper-evident. No log in a database is tamper-proof against someone who controls the server, but with both on, a change can't go unnoticed.
+Together they make the log tamper-evident. No log in a database is tamper-proof against someone who controls the server and its signing key, but someone who only gets into the database can't change a covered event without `verify` saying so.
 
 Neither one runs inside `log()`, so writing an event costs the same as before. See [Benchmarks](/docs/benchmarks).
 
@@ -48,6 +48,7 @@ Or from a terminal or a cron job, with the CLI:
 | -------------------- | ------------------ | ----------------------------------------------------------------------- |
 | `privateKey`         |                    | An Ed25519 private key that signs new checkpoints instead of the secret. See [Sign with a key pair](#sign-with-a-key-pair) |
 | `publicKey`          |                    | Ed25519 public keys `verify` accepts, besides the private key's own. A list rotates |
+| `secretUntil`        |                    | The hash of the last checkpoint the secret signed, when you move to a key pair |
 | `tableName`          | `audit_checkpoint` | The checkpoint table                                                    |
 | `fields`             |                    | Renamed columns of the checkpoint table, such as `{ createdAt: "made_at" }`. See [Table and column names](/docs/adapters#table-and-column-names) |
 | `maxEvents`          | `1000`             | Most events in one checkpoint, up to 10000                              |
@@ -81,7 +82,25 @@ export const audit = opentrail({
 });
 ```
 
-To move from a secret to a key pair, set `privateKey` and keep `secret`: new checkpoints are signed with the key, and the older ones still verify with the secret. Every runtime Opentrail supports has Ed25519: Node 22 and later, Bun, Deno and Cloudflare Workers.
+Once a key is set, a signature made with the secret no longer counts, so a leaked secret can't be used to sign a changed log.
+
+#### Move from a secret to a key pair
+
+Run `opentrail verify` one last time with the secret and copy the hash it prints. Then set `privateKey`, keep `secret`, and pass the hash as `secretUntil`:
+
+```ts title="lib/audit.ts"
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  checkpoints: {
+    privateKey: process.env.OPENTRAIL_CHECKPOINT_PRIVATE_KEY,
+    secretUntil: "3q2-7wX...", // the last checkpoint the secret signed
+  },
+});
+```
+
+New checkpoints are signed with the key. The older ones still verify with the secret, up to that hash and no further. For those older events only, the secret can still sign a [late event](#accept-a-late-event) or a [retention](/docs/retention) record, so go on keeping it safe.
+
+Every runtime Opentrail supports has Ed25519: Node 22 and later, Bun, Deno and Cloudflare Workers.
 
 ## Verify
 
@@ -93,7 +112,7 @@ Covered up to 2026-12-13T09:58:00.000Z. Newer events aren't covered yet.
 Newest: checkpoint 42, hash 3q2-7wX...
 ```
 
-When something doesn't match, the command exits with 1 and says what it found:
+When something doesn't match, or there is no checkpoint at all, the command exits with 1 and says what it found:
 
 ```txt
 Verification failed.
@@ -110,8 +129,8 @@ Everything before it checked out: 16 checkpoints and 15,904 events.
 | `late`         | Like `added`, but the event's id is from shortly before the checkpoint, so most likely its transaction committed late or its server's clock is slow. Raise `delay`. It still fails, because someone could have added it: [accept it](#accept-a-late-event) once you've checked |
 | `misdated`     | An event says it happened at another time than its id. Opentrail always writes the same time in both, so someone wrote the row another way, most likely to make it look older. No checkpoint covers it: keep a copy, remove the row, and `verify` passes again |
 | `deleted`      | An event a checkpoint covers is gone. `after` and `before` name its neighbours |
-| `checkpoint`   | A checkpoint is missing, was changed, or wasn't signed with your secret |
-| `retention`    | A record of events [retention](/docs/retention) removed was changed or wasn't signed with your secret |
+| `checkpoint`   | A checkpoint is missing, was changed, or wasn't signed with your key  |
+| `retention`    | A record of events [retention](/docs/retention) removed was changed or wasn't signed with your key |
 
 ### Accept a late event
 
@@ -134,7 +153,15 @@ The revision is a row in the checkpoint table, keyed by the checkpoint's key, a 
 
 ### Keep a copy of the newest hash
 
-Someone who can write to the database could delete the newest checkpoints and the events after them, and the rest would still verify. To catch that, keep the newest hash somewhere else: print it after each `checkpoint()` to your logs, send it to a sink, or save it in another system. When you verify, check that the hash you kept appears in the chain.
+Someone who can write to the database could delete the newest checkpoints and their events, and the rest would still verify. They could also delete every checkpoint and change what they like, and the next `checkpoint()` would sign the changed log from the start. To catch both, keep the newest hash somewhere else: `checkpoint()` returns it as `head.hash`, so print it to your logs, send it to a sink, or save it in another system. Then pass it when you verify:
+
+<Run command="opentrail verify --expect 3q2-7wX..." />
+
+```ts
+await audit.verify({ expect: keptHash }); // or a list of hashes
+```
+
+`verify` fails unless every hash you pass is still in the chain.
 
 ## What a checkpoint proves
 
