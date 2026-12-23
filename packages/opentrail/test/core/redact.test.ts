@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { OpentrailError } from "../../src/errors";
 import { createRedactor, REDACTED } from "../../src/redact";
+import { tableNameRedactor } from "../../src/redact-table";
 
 describe("redaction", () => {
   const r = createRedactor();
@@ -37,6 +39,10 @@ describe("redaction", () => {
     // Short spellings, and secrets with other names.
     "passwd",
     "pwd",
+    "pass",
+    "SMTP_PASS",
+    "dbPass",
+    "passcode",
     "jwt",
     "privateKey",
     "private_key",
@@ -55,6 +61,18 @@ describe("redaction", () => {
     "dsn",
     "sentryDsn",
     "ssn",
+    "socialSecurityNumber",
+    "creditCard",
+    "credit_card_number",
+    "bankAccountNumber",
+    "routingNumber",
+    // Codes sent to a person, and keys that sign or encrypt.
+    "mfaCode",
+    "mfa_code",
+    "verificationCode",
+    "securityCode",
+    "signingKey",
+    "encryption_key",
     // Backup and recovery codes, session ids, bearer tokens, PINs and IBANs.
     "backupCodes",
     "backup_codes",
@@ -94,6 +112,9 @@ describe("redaction", () => {
     "opinion",
     "shipping",
     "sessionCount",
+    "bankAccountId",
+    "bypass",
+    "boardingPass",
     "backupDate",
     "recoveryEmail",
   ])("keeps %s", async (key) => {
@@ -146,6 +167,69 @@ describe("redaction", () => {
     a.self = a;
     const out = await r.redactValue(a);
     expect(out.self).toBe("[Circular]");
+  });
+
+  it("keeps a yes or no, and a count of tokens, which are never secrets", async () => {
+    const kept = {
+      hasPassword: true,
+      cookieConsent: false,
+      maxTokens: 4096,
+      usage: { prompt_tokens: 12, completionTokens: 0, tokenCount: 12, tokens: 24 },
+    };
+    expect(await r.redactValue(kept)).toEqual(kept);
+    expect(await r.redactChanges({ passwordSet: { before: false, after: true } })).toEqual({
+      passwordSet: { before: false, after: true },
+    });
+    const hidden = { token: 482913, pin: 1234, otp: 482913, tokens: ["a"], maxTokens: "sk_live_1" };
+    expect(await r.redactValue(hidden)).toEqual(Object.fromEntries(Object.keys(hidden).map((k) => [k, REDACTED])));
+    // The app's own keys hide every value.
+    const own = createRedactor({ keys: ["maxTokens", "hasPassword"] });
+    expect(await own.redactValue({ maxTokens: 1, hasPassword: true })).toEqual({
+      maxTokens: REDACTED,
+      hasPassword: REDACTED,
+    });
+  });
+
+  it("matches app keys in any language, and only the fields they name", async () => {
+    const own = createRedactor({ keys: ["密码", "ስልክ", "Straße"], tables: { customer: ["téléphone"] } });
+    const row = {
+      密码: "a",
+      用户密码: "b",
+      ስልክ: "c",
+      straße: "d",
+      "te\u0301le\u0301phone": "e",
+      名字: "Li",
+      ስም: "Sara",
+      plan: "pro",
+    };
+    expect(await own.redactValue(row, "customer")).toEqual({
+      密码: REDACTED,
+      用户密码: REDACTED,
+      ስልክ: REDACTED,
+      straße: REDACTED,
+      "te\u0301le\u0301phone": REDACTED,
+      名字: "Li",
+      ስም: "Sara",
+      plan: "pro",
+    });
+  });
+
+  it("keeps a table's keys in any language apart from the keys for every event", async () => {
+    const redact = tableNameRedactor(
+      { keys: ["密码"], tables: { customers: ["电话"] } },
+      "customers",
+      "customer",
+      undefined,
+    );
+    expect(await redact?.({ 电话: { before: "1", after: "2" }, 名字: { before: "a", after: "b" } })).toEqual({
+      电话: { before: REDACTED, after: REDACTED },
+      名字: { before: "a", after: "b" },
+    });
+  });
+
+  it("refuses a key with no letters or digits, which would match nothing or everything", () => {
+    expect(() => createRedactor({ keys: ["_"] })).toThrow('The redact key "_" has no letters or digits.');
+    expect(() => createRedactor({ tables: { customer: [{ key: "", mode: "hash" }] } })).toThrow(OpentrailError);
   });
 
   it("adds app keys to every event, matching any spelling", async () => {

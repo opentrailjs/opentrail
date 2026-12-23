@@ -1,7 +1,6 @@
-import { createRedactor, type RedactKey, type RedactOptions } from "./redact";
+import { createRedactor, normalize, type RedactKey, type RedactOptions } from "./redact";
 import type { Changes } from "./types";
 
-const normalize = (key: string) => key.toLowerCase().replace(/[^a-z0-9]/g, "");
 const keyOf = (k: RedactKey) => normalize(typeof k === "string" ? k : k.key);
 
 /**

@@ -1,3 +1,4 @@
+import { OpentrailError } from "./errors";
 import { hmacKey } from "./secret";
 import type { Changes } from "./types";
 
@@ -9,20 +10,32 @@ export const REDACTED = "[REDACTED]";
  * all match, while `tokenizer` and `author` do not. A word written in one
  * piece also matches when it ends with one of them, so `newpassword`,
  * `accesstoken` and `apikey` match too.
+ *
+ * `true` and `false` are kept under these keys (`hasPassword: true`), and so
+ * is a number that counts tokens (`maxTokens: 4096`): neither is a secret.
  */
 export const DEFAULT_REDACT_KEYS = [
   "password",
   "passwd",
   "pwd",
+  "passcode",
+  "dbPass",
+  "smtpPass",
   "token",
   "jwt",
   "secret",
   "apiKey",
   "privateKey",
+  "signingKey",
+  "encryptionKey",
   "authorization",
   "cookie",
   "otp",
+  "mfaCode",
+  "verificationCode",
+  "securityCode",
   "cardNumber",
+  "creditCard",
   "cvv",
   "cvc",
   "credential",
@@ -31,6 +44,9 @@ export const DEFAULT_REDACT_KEYS = [
   "connectionString",
   "dsn",
   "ssn",
+  "socialSecurity",
+  "bankAccountNumber",
+  "routingNumber",
   "backupCode",
   "recoveryCode",
   "sessionId",
@@ -55,16 +71,22 @@ export interface RedactOptions {
 
 type Mode = "redact" | "hash";
 
+/** A key's words, in any script. One without upper and lower case, such as Amharic or Chinese, breaks only at other characters. */
 function words(key: string): string[] {
-  const parts = key.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+/g) ?? [];
+  const parts =
+    key.normalize("NFC").match(/\p{Lu}+(?!\p{Ll})|\p{Lu}?\p{Ll}+|\p{N}+|[\p{Lt}\p{Lo}\p{Lm}\p{M}]+/gu) ?? [];
   return parts.map((p) => {
     const w = p.toLowerCase();
     return w.length > 3 && w.endsWith("s") ? w.slice(0, -1) : w;
   });
 }
 
-function normalize(key: string): string {
-  return key.toLowerCase().replace(/[^a-z0-9]/g, "");
+/** A key in one piece: its letters and digits, in lower case. */
+export function normalize(key: string): string {
+  return key
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}]/gu, "");
 }
 
 /** A key to look for: its words, and the key in one piece. */
@@ -75,6 +97,10 @@ interface Matcher {
 }
 
 function matcher(key: string, mode: Mode): Matcher {
+  // With no words it would match every field, or none.
+  if (words(key).length === 0) {
+    throw new OpentrailError("CONFIG", `The redact key "${key}" has no letters or digits.`);
+  }
   return { words: words(key), joined: normalize(key), mode };
 }
 
@@ -102,6 +128,15 @@ function strictest(w: string[], matchers: readonly Matcher[]): Mode | undefined 
 }
 
 const DEFAULTS = DEFAULT_REDACT_KEYS.map((k) => matcher(k, "redact"));
+
+/** `maxTokens`, `prompt_tokens`, `tokenCount`: how many, when the value is a number. */
+const TOKEN_COUNT = /tokens|token[^a-z]?(count|limit|usage|budget)/i;
+
+/** Whether a default key hides this value. `pass` only as the whole key: `boardingPass` is no secret. */
+function isSecret(key: string, w: string[], value: unknown): boolean {
+  if (typeof value === "boolean" || (typeof value === "number" && TOKEN_COUNT.test(key))) return false;
+  return normalize(key) === "pass" || strictest(w, DEFAULTS) !== undefined;
+}
 
 function toMatchers(keys: RedactKey[] | undefined): Matcher[] {
   return (keys ?? []).map((k) => (typeof k === "string" ? matcher(k, "redact") : matcher(k.key, k.mode)));
@@ -150,9 +185,9 @@ export function createRedactor(options: RedactOptions = {}, secret?: string): Re
   for (const [table, keys] of Object.entries(options.tables ?? {})) tables.set(table, toMatchers(keys));
 
   // App keys match by word, as the defaults do. A table's own keys come first.
-  function modeFor(key: string, table: string | undefined): Mode | undefined {
+  function modeFor(key: string, value: unknown, table: string | undefined): Mode | undefined {
     const w = words(key);
-    if (strictest(w, DEFAULTS)) return "redact";
+    if (isSecret(key, w, value)) return "redact";
     return (table ? strictest(w, tables.get(table) ?? []) : undefined) ?? strictest(w, global);
   }
 
@@ -175,7 +210,7 @@ export function createRedactor(options: RedactOptions = {}, secret?: string): Re
       }
       const out: Record<string, unknown> = {};
       for (const [key, inner] of Object.entries(value)) {
-        const mode = modeFor(key, table);
+        const mode = modeFor(key, inner, table);
         put(out, key, mode ? await apply(mode, inner) : await walk(inner, table, seen));
       }
       return out;
@@ -188,16 +223,11 @@ export function createRedactor(options: RedactOptions = {}, secret?: string): Re
     async redactChanges(changes, table) {
       const out: Changes = {};
       for (const [field, change] of Object.entries(changes)) {
-        const mode = modeFor(field, table);
-        if (mode) {
-          put(out, field, { before: await apply(mode, change?.before), after: await apply(mode, change?.after) });
-        } else {
-          const seen = new WeakSet<object>();
-          put(out, field, {
-            before: await walk(change?.before, table, seen),
-            after: await walk(change?.after, table, seen),
-          });
-        }
+        const read = async (value: unknown) => {
+          const mode = modeFor(field, value, table);
+          return mode ? apply(mode, value) : walk(value, table, new WeakSet());
+        };
+        put(out, field, { before: await read(change?.before), after: await read(change?.after) });
       }
       return out;
     },
