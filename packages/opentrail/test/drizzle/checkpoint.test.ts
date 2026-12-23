@@ -199,7 +199,7 @@ for (const target of testDatabases) {
       // The revision of the newest checkpoint sorts after it; the next checkpoint follows the checkpoint.
       await logSome(audit, 1);
       expect((await audit.checkpoint()).created.map((c) => c.seq)).toEqual([2]);
-      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 5, accepted: 1 });
+      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 6, accepted: 1 });
     });
   });
 }

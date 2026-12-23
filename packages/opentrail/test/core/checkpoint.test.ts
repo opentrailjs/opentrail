@@ -291,7 +291,34 @@ describe("checkpoints", () => {
       await logEvents(audit, 2, 10);
       const { created } = await audit.checkpoint();
       expect(created.map((c) => c.seq)).toEqual([2]);
-      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 6, accepted: 1 });
+      // The late event, and the event that says it was accepted.
+      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 7, accepted: 1 });
+    });
+
+    it("logs who accepted it and why, so deleting the event and its revision shows", async () => {
+      const { audit, rows, checkpointRows, late } = await withLate();
+      await audit.withContext({ actor: { type: "user", id: "user_ops" } }, () =>
+        audit.acceptLate({ events: [late.id], reason: "A long import transaction" }),
+      );
+      const [event] = (await audit.query({ action: "audit_log.late_accepted" })).events;
+      expect(event).toMatchObject({
+        actor: { id: "user_ops" },
+        target: { type: "checkpoint", id: "1" },
+        metadata: { events: [late.id], reason: "A long import transaction" },
+      });
+      await new Promise((r) => setTimeout(r, 5));
+      await audit.checkpoint();
+      expect((await audit.verify()).ok).toBe(true);
+      // Someone removes the late event and the revision that covers it: checkpoint 1 matches again.
+      rows().splice(
+        rows().findIndex((r) => r.id === late.id),
+        1,
+      );
+      checkpointRows().delete("000000000001.000001");
+      const { ok, problem } = await audit.verify();
+      expect(ok).toBe(false);
+      expect(problem).toMatchObject({ kind: "checkpoint", checkpoint: 1 });
+      expect(problem?.message).toContain(late.id);
     });
 
     it("refuses what isn't late, and names what else is wrong", async () => {

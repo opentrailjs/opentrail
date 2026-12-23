@@ -144,12 +144,14 @@ await audit.acceptLate({ events: ["019b1b2e-..."], reason: "The nightly import r
 
 This signs a revision of the checkpoint's range with the event in, and your reason. From then on `verify` passes, counts the event in `accepted`, and catches a change to it like any other. The checkpoint itself and the chain stay as they were.
 
+It also logs an `audit_log.late_accepted` event with who accepted it, the ids and the reason. The next checkpoint covers that event, so if someone deletes the late event and its revision together, `verify` still says so.
+
 - It also takes events `verify` reports as `added`, for a clock that was off by more than an hour.
 - Everything else in the range must still match, so accepting can't hide a change or a deletion.
 - All the new events of one range go in the same call; `acceptLate` names any you left out.
 - An event isn't accepted when retention already removed events from its range, or when it isn't covered by a checkpoint yet.
 
-The revision is a row in the checkpoint table, keyed by the checkpoint's key, a dot and its number (`000000000017.000001`), signed with your secret like a checkpoint. Deleting it brings the `late` problem back. A revision that was changed or signed with another secret fails with `checkpoint`.
+The revision is a row in the checkpoint table, keyed by the checkpoint's key, a dot and its number (`000000000017.000001`), signed like a checkpoint. Deleting it brings the `late` problem back. A revision that was changed or signed with another key fails with `checkpoint`.
 
 ### Keep a copy of the newest hash
 
