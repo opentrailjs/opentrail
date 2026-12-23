@@ -799,8 +799,14 @@ async function loadInstance(file: string, cwd: string): Promise<Opentrail> {
 }
 
 function parse(argv: string[]) {
+  // A hash can start with a dash, which parseArgs would take for another option.
+  const args: string[] = [];
+  for (const arg of argv) {
+    if (args[args.length - 1] === "--expect") args[args.length - 1] = `--expect=${arg}`;
+    else args.push(arg);
+  }
   return parseArgs({
-    args: argv,
+    args,
     allowPositionals: true,
     options: {
       adapter: { type: "string" },

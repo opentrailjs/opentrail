@@ -12,7 +12,7 @@ import { BASE_ERROR_CODES } from "./error-codes";
 
 type CheckpointPrune = Pick<ReturnType<typeof import("./checkpoint").createCheckpoints>, "prune">;
 
-import { type CheckpointOptions, resolveCheckpointOptions } from "./checkpoint-config";
+import { type CheckpointOptions, LATE_ACTION, resolveCheckpointOptions } from "./checkpoint-config";
 import { asId, createContextStore, toActor } from "./context";
 import { decodeCursor, encodeCursor } from "./cursor";
 import {
@@ -556,6 +556,7 @@ function validate(event: AuditEvent, options: OpentrailOptions): void {
     !Object.hasOwn(options.actions ?? {}, event.action) &&
     !isRetentionAction(event.action) &&
     event.action !== ERASE_ACTION &&
+    event.action !== LATE_ACTION &&
     event.action !== EXPORT_ACTION
   ) {
     fail(`Action "${event.action}" is not declared, and strictActions is on.`);
@@ -1047,6 +1048,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         adapter,
         config: checkpointConfig,
         ensureInit,
+        log: (event) => audit.log(event as unknown as LogInput<O, ActionName<O>>),
         ...(retentionConfig ? { retentionTable: retentionConfig.tableName } : {}),
       }),
     );

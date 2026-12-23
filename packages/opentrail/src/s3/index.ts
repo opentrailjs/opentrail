@@ -63,6 +63,12 @@ export interface S3SinkOptions extends S3Options {
   startFrom?: "beginning" | "now";
   /** Waits between tries after a failure. Default 1s, doubling up to 5m. */
   retry?: { base?: Duration; max?: Duration };
+  /**
+   * What to do with an event the receiver refuses for good. `"stop"`, the
+   * default, keeps trying it and holds the events after it; `"skip"` keeps a
+   * dead letter (see `audit.deadLetters()`) and goes on.
+   */
+  onRejected?: "stop" | "skip";
 }
 
 /** Writes objects to one bucket. */
@@ -204,6 +210,7 @@ export function s3Sink(options: S3SinkOptions): OpentrailPlugin {
       maxWait: options.maxWait ?? "5m",
       startFrom: options.startFrom,
       retry: options.retry,
+      onRejected: options.onRejected,
       async send(events: AuditEvent[]) {
         const first = events[0];
         const last = events[events.length - 1];

@@ -14,6 +14,9 @@ import type { TableDef } from "./types";
 /** The checkpoint table's name when `checkpoints.tableName` isn't set. */
 export const DEFAULT_CHECKPOINT_TABLE = "audit_checkpoint";
 
+/** The action `acceptLate()` logs. It passes `strictActions` without being declared. */
+export const LATE_ACTION = "audit_log.late_accepted";
+
 const DEFAULT_MAX_EVENTS = 1000;
 const MAX_MAX_EVENTS = 10_000;
 

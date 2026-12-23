@@ -1,4 +1,4 @@
-import type { CheckpointConfig } from "./checkpoint-config";
+import { type CheckpointConfig, LATE_ACTION } from "./checkpoint-config";
 import { OpentrailError } from "./errors";
 import { idTimestamp, minIdAt } from "./id";
 import { fromBase64Url, toBase64Url } from "./propagation";
@@ -684,8 +684,21 @@ interface Deps {
   adapter: OpentrailAdapter;
   config: CheckpointConfig;
   ensureInit(): Promise<void>;
+  /** Logs that `acceptLate()` took events in, with the actor of the current context. */
+  log(event: {
+    action: typeof LATE_ACTION;
+    target: { type: "checkpoint"; id: string };
+    metadata: { events: string[]; reason: string };
+  }): Promise<unknown>;
   /** The retention record table, when retention is on. */
   retentionTable?: string;
+}
+
+/** The ids an `audit_log.late_accepted` event says were accepted. */
+function acceptedIn(e: StoredEvent): string[] {
+  if (e.action !== LATE_ACTION) return [];
+  const ids = (e.metadata as { events?: unknown } | null)?.events;
+  return Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : [];
 }
 
 type CheckpointAdapter = OpentrailAdapter &
@@ -922,8 +935,8 @@ export function createCheckpoints(deps: Deps) {
     digests: string[];
     /** The newest revision's number, 0 when there is none. */
     run: number;
-    /** Events its revisions took in. */
-    accepted: number;
+    /** The ids of the events its revisions took in. */
+    accepted: string[];
   }
 
   type CheckedRow = { covered: Covered } | { problem: VerifyProblem };
@@ -978,7 +991,7 @@ export function createCheckpoints(deps: Deps) {
     }
     const digests = splitDigests(parsed.digestData);
     if (!digests || digests.length !== cp.count) return bad(`Checkpoint ${cp.seq} has damaged digests.`);
-    return { covered: { cp, hash: cp.hash, count: cp.count, root: cp.root, digests, run: 0, accepted: 0 } };
+    return { covered: { cp, hash: cp.hash, count: cp.count, root: cp.root, digests, run: 0, accepted: [] } };
   }
 
   /** Checks one revision of `prev.cp`: its place, its link to `prev`, its hash, its signature, and that it only adds. */
@@ -1020,7 +1033,7 @@ export function createCheckpoints(deps: Deps) {
         root: r.root,
         digests,
         run: r.run,
-        accepted: prev.accepted + r.accepted.length,
+        accepted: [...prev.accepted, ...r.accepted],
       },
     };
   }
@@ -1274,6 +1287,9 @@ export function createCheckpoints(deps: Deps) {
     let events = 0;
     let removed = 0;
     let accepted = 0;
+    // The log says which late events were accepted, the revisions say it again: one can't go without the other.
+    const inRevisions = new Set<string>();
+    const logged = new Map<string, StoredEvent>();
     const report = (problem?: VerifyProblem): VerifyReport => ({
       ok: !problem,
       checkpoints,
@@ -1299,7 +1315,9 @@ export function createCheckpoints(deps: Deps) {
       if ("problem" in result) return report(result.problem);
       checkpoints++;
       events += result.range.length;
-      accepted += covered.accepted;
+      accepted += covered.accepted.length;
+      for (const id of covered.accepted) inRevisions.add(id);
+      for (const e of result.range) for (const id of acceptedIn(e)) logged.set(id, e);
       if (result.record) removed += covered.count - result.range.length;
       prev = cp;
       kept.delete(cp.hash);
@@ -1307,6 +1325,17 @@ export function createCheckpoints(deps: Deps) {
     const last = prev as Checkpoint | null;
     const unsigned = keyPair ? secretProblem(null, last) : undefined;
     if (unsigned) return report({ kind: "checkpoint", checkpoint: last?.seq ?? 1, message: unsigned });
+    for (const [id, e] of logged) {
+      if (inRevisions.has(id)) continue;
+      const seq = Number(e.targetId);
+      return report({
+        kind: "checkpoint",
+        checkpoint: seq,
+        message:
+          `Event ${id} was accepted into checkpoint ${seq}, as event ${e.id} says, ` +
+          "but the revision that covered it is gone. Someone deleted it, most likely with the event.",
+      });
+    }
     const [missing] = kept;
     if (missing !== undefined) {
       return report({
@@ -1550,6 +1579,12 @@ export function createCheckpoints(deps: Deps) {
         );
       }
       revisions.push({ checkpoint: cp.seq, events: accepted, hash });
+      // The next checkpoint covers this event, so nobody can delete the revision and the late event unseen.
+      await deps.log({
+        action: LATE_ACTION,
+        target: { type: "checkpoint", id: String(cp.seq) },
+        metadata: { events: accepted, reason },
+      });
     }
     return { revisions };
   }

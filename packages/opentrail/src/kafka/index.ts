@@ -162,6 +162,12 @@ export interface KafkaSinkOptions {
   /** Waits between tries after a failure. Default 1s, doubling up to 5m. */
   retry?: { base?: Duration; max?: Duration };
   /**
+   * What to do with an event the receiver refuses for good. `"stop"`, the
+   * default, keeps trying it and holds the events after it; `"skip"` keeps a
+   * dead letter (see `audit.deadLetters()`) and goes on.
+   */
+  onRejected?: "stop" | "skip";
+  /**
    * Writes each message's value in another shape, such as `ocsf()` or
    * `cloudEvents()` from `opentrail/formats`, and sets the `content-type`
    * header. Default Opentrail's own JSON.
@@ -219,6 +225,7 @@ export function kafkaSink(options: KafkaSinkOptions): OpentrailPlugin {
       timeout: 0,
       startFrom: options.startFrom,
       retry: options.retry,
+      onRejected: options.onRejected,
       async send(events) {
         try {
           const sent = options.producer.send({
