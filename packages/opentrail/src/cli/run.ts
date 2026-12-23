@@ -837,12 +837,20 @@ function isInstance(value: unknown): value is Opentrail {
   );
 }
 
-/** Imports the app's file and returns its opentrail() instance. */
 /** --config, or else the config found in the project. */
 function configFile(values: Values, io: Io): string | undefined {
   return values.config !== undefined ? resolve(io.cwd, values.config) : findConfig(io.cwd);
 }
 
+/** A new project has no Prisma client until `prisma generate` has run once, and the error only names a file. */
+function prismaHint(message: string): string {
+  const missing = /Cannot find module '([^']+)'/.exec(message)?.[1];
+  // A path, not a package such as @prisma/client, which has to be installed.
+  if (!missing || !/^(\.|@\/|~\/|#)/.test(missing) || !/prisma/i.test(missing)) return "";
+  return "\nThat looks like your Prisma client. Run `npx prisma generate` to create it, and import it from the folder that `output` names in your schema.prisma.";
+}
+
+/** Imports the app's file and returns its opentrail() instance. */
 async function loadInstance(file: string, cwd: string): Promise<Opentrail> {
   const name = shown(file, cwd);
   if (!existsSync(file)) throw new Error(`Couldn't find the config file ${name}.`);
@@ -851,7 +859,8 @@ async function loadInstance(file: string, cwd: string): Promise<Opentrail> {
   try {
     mod = await whileLoadingForCli(() => importConfig(file, cwd));
   } catch (error) {
-    throw new Error(`Couldn't load ${name}: ${(error as Error).message}`);
+    const { message } = error as Error;
+    throw new Error(`Couldn't load ${name}: ${message}${prismaHint(message)}`);
   }
   const fallback = mod.default as Record<string, unknown> | undefined;
   const candidates = [mod.audit, fallback?.audit, fallback, mod, ...Object.values(mod)];

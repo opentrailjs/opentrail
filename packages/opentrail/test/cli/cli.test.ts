@@ -424,6 +424,25 @@ export const audit = opentrail({ database, checkpoints: { delay: 0 } });
     expect(t.stderr.join("")).toMatch(/Couldn't load .*audit\.ts/);
   });
 
+  it("says how to make a Prisma client that isn't there yet", async () => {
+    const load = async (from: string) => {
+      const t = io(
+        project({
+          "lib/audit.ts": 'import { prisma } from "./prisma";\nexport const audit = prisma;\n',
+          "lib/prisma.ts": `import { PrismaClient } from "${from}";\nexport const prisma = new PrismaClient();\n`,
+        }),
+      );
+      expect(await run(["generate"], t)).toBe(1);
+      return t.stderr.join("");
+    };
+    const missing = await load("../generated/prisma/client");
+    expect(missing).toContain("Cannot find module '../generated/prisma/client'");
+    expect(missing).toContain("npx prisma generate");
+    expect(missing).toContain("`output`");
+    // Another file that isn't there has nothing to do with Prisma.
+    expect(await load("../other/client")).not.toContain("prisma generate");
+  });
+
   it("prefers --config to the one it would find", async () => {
     const cwd = project({
       "lib/audit.mjs":
