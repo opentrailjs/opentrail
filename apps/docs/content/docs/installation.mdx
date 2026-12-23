@@ -230,7 +230,10 @@ export const audit = opentrail({
   authorize: async (request) => {
     const user = await getSessionUser(request); // your auth library's session lookup
     if (!user) return false; // signed out: 403
-    return { organizationId: user.organizationId }; // everything in their organization
+    return {
+      organizationId: user.organizationId, // everything in their organization
+      viewer: { id: user.id, name: user.name }, // who is reading, for the record of a download
+    };
   },
 });
 ```

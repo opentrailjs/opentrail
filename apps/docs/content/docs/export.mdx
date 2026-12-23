@@ -52,7 +52,7 @@ As `audit_log.exported`, so you can see who took a copy of the log:
 
 | Field            | Value                                                                                    |
 | ---------------- | ---------------------------------------------------------------------------------------- |
-| `actor`          | The `viewer` your `authorize` returns, or else the actor in the [context](/docs/concepts#context) |
+| `actor`          | The `viewer` your `authorize` returns, or else the actor in the [context](/docs/concepts#context). With neither it says `system`, and your logger gets a warning |
 | `organizationId` | The organization the person could read                                                    |
 | `metadata`       | `format`, `count`, the `filters`, `cut` when there was more than one file holds, and `hidden`: what `authorize` [left out](/docs/feed#hiding-fields-from-some-readers) |
 

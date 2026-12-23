@@ -80,7 +80,7 @@ export type AuthorizeResult =
       /**
        * Who is reading. Not a limit: it names the actor of the
        * `audit_log.exported` event a download through `/export` logs.
-       * Without it, that event has the request's context actor.
+       * Without it, that event has the request's context actor, or `system` and a warning.
        */
       viewer?: { type?: ActorType; id: string | number; name?: string; onBehalfOf?: string | number } | undefined;
       /**
