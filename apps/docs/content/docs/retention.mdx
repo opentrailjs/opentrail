@@ -199,10 +199,10 @@ Each download logs an `audit_log.exported` event, so you can see who took a copy
 | ---------------- | --------------------------------------------------------------------------------------------- |
 | `actor`          | The `viewer` that `authorize` returns, else the request's [context](/docs/concepts#context) actor, else `system` |
 | `organizationId` | The organization `authorize` limited the read to                                              |
-| `context`        | The request's IP, user agent and ids                                                          |
+| `context`        | The IP, user agent and ids from the request's [context](/docs/concepts#context), else read from the request, with the IP as [`rateLimit.clientIp`](/docs/security#rate-limiting) says |
 | `metadata`       | `format`, `count`, `cut` (more events matched than the file holds), the `filters` it was read with, and `hidden`: what `authorize` [hid](/docs/feed#hiding-fields-from-some-readers) from it, when it hid anything |
 
-It works with `strictActions` without being declared. Like any event, a write that fails follows `onError`: with `"warn"` the file is still sent, and with `"throw"` the download answers 500. `audit.export()` and the CLI's `opentrail export` run in your own code, so they don't log one: log your own if your policy asks for it.
+When the client leaves before the file is ready, the reading stops and nothing is logged. The event works with `strictActions` without being declared. Like any event, a write that fails follows `onError`: with `"warn"` the file is still sent, and with `"throw"` the download answers 500. `audit.export()` and the CLI's `opentrail export` run in your own code, so they don't log one: log your own if your policy asks for it.
 
 ## Your own adapter
 

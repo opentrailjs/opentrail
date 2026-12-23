@@ -754,6 +754,44 @@ describe("export record", () => {
     expect(record?.organizationId).toBeUndefined();
   });
 
+  it("records the IP and trace the app's middleware set, and reads the IP as the rate limit does", async () => {
+    const headers = { "x-forwarded-for": "203.0.113.7", "cf-connecting-ip": "198.51.100.2", "user-agent": "Firefox" };
+    const setups = {
+      "198.51.100.2": { rateLimit: { clientIp: { header: "cf-connecting-ip" } } },
+      "203.0.113.7": {},
+    };
+    for (const [ip, options] of Object.entries(setups)) {
+      const { audit } = setup({ authorize: () => ({ all: true }), ...options });
+      await audit.handler(get("/api/audit/export", { headers }));
+      const middleware = { ip: "192.0.2.1", traceId: "a".repeat(32) };
+      await audit.withContext(middleware, () => audit.handler(get("/api/audit/export", { headers })));
+      const contexts = (await audit.query({ action: "audit_log.exported" })).events.map((e) => e.context);
+      expect(contexts).toMatchObject([
+        { ...middleware, userAgent: "Firefox" },
+        { ip, userAgent: "Firefox" },
+      ]);
+    }
+  });
+
+  it("stops reading, and records nothing, when the client leaves", async () => {
+    const database = memoryAdapter();
+    const logger = { warn: vi.fn() };
+    const audit = opentrail({ database, logger, authorize: () => ({ all: true, viewer: abebe }) });
+    await audit.logMany(Array.from({ length: 450 }, () => ({ action: "invoice.paid" })));
+    const query = database.query.bind(database);
+    const client = new AbortController();
+    const read = vi.fn(async (q: Parameters<typeof query>[0]) => {
+      if (read.mock.calls.length === 2) client.abort();
+      return query(q);
+    });
+    database.query = read;
+    const res = await audit.handler(get("/api/audit/export", { signal: client.signal }));
+    expect(res.status).toBe(499);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect((await audit.query({ action: "audit_log.exported" })).events).toEqual([]);
+  });
+
   it("logs nothing when authorize refuses or the export fails", async () => {
     const database = memoryAdapter();
     let allow = false;

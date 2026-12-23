@@ -1128,11 +1128,19 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         query: async (q) => audit.query(q as QueryInput<ActionName<O>>),
         get: async (id) => audit.get(id),
         recordExport: async (request, scope, { format, count, cut, filters, hidden }) => {
+          // What the app's own middleware found out about the request comes first, as for any event in it.
+          const { ip, userAgent, requestId, traceId } = store.get() ?? {};
+          const seen = requestContext(request, { clientIp: options.rateLimit?.clientIp });
           await audit.log({
             action: EXPORT_ACTION,
             ...(scope.viewer ? { actor: scope.viewer } : {}),
             ...(scope.organizationId !== undefined ? { organizationId: scope.organizationId } : {}),
-            context: requestContext(request),
+            context: {
+              ip: ip ?? seen.ip,
+              userAgent: userAgent ?? seen.userAgent,
+              requestId: requestId ?? seen.requestId,
+              traceId: traceId ?? seen.traceId,
+            },
             // Dates as ISO text, and nothing undefined: metadata is plain JSON.
             metadata: {
               format,
@@ -1143,10 +1151,12 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
             },
           } as unknown as LogInput<O, ActionName<O>>);
         },
-        export: async ({ format, max, hide, ...q }) => {
+        export: async ({ format, max, hide, signal, ...q }) => {
           const filters = q as QueryInput<string>;
           normalizeQuery({ ...filters, limit: MAX_LIMIT });
           return (await import("./export")).exportFile(format, max, MAX_LIMIT, async (cursor, limit) => {
+            // The client has left: reading on would only load the database.
+            signal?.throwIfAborted();
             const page = await audit.query({ ...filters, limit, cursor: cursor ?? filters.cursor } as QueryInput<
               ActionName<O>
             >);
