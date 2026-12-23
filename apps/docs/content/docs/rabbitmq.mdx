@@ -4,15 +4,17 @@ description: Keep the person who started the work on every event a RabbitMQ cons
 icon: Rabbit
 ---
 
-`opentrail/rabbitmq` adds the encrypted context header to the messages you publish and checks it in the consumer, so a worker's events show the person who started the work and share the API call's trace id. It works with [amqplib](https://amqp-node.github.io/amqplib/), which you install yourself. Opentrail doesn't depend on it.
+`opentrail/rabbitmq` sends the [context](/docs/queues) along with each message, so a worker's events show the person who started the work. It works with [amqplib](https://amqp-node.github.io/amqplib/).
 
 <Install packages="opentrail amqplib" />
 
-Set the same `OPENTRAIL_SECRET` in the API and the worker first. See [Queues and jobs](/docs/queues).
+Set the same `OPENTRAIL_SECRET` in the API and the worker first. See [The secret](/docs/security#the-secret).
+
+<Callout>Looking to send your audit events to RabbitMQ? That is the [RabbitMQ sink](/docs/security-tools#rabbitmq-sink).</Callout>
 
 ## Publish
 
-`rabbitPublisher` gives you `publish` and `sendToQueue` that add the `opentrail-context` header for the current context, next to your own headers:
+Wrap the channel once:
 
 ```ts title="lib/rabbit.ts"
 import amqp from "amqplib";
@@ -25,14 +27,14 @@ await channel.assertQueue("invoice-jobs", { durable: true });
 export const publisher = rabbitPublisher(audit, channel);
 ```
 
+Then publish as usual. Both methods add an `opentrail-context` header, next to your own:
+
 ```ts
 await publisher.sendToQueue("invoice-jobs", Buffer.from(JSON.stringify(job)), { persistent: true });
 await publisher.publish("billing", "invoice.pay", Buffer.from(JSON.stringify(job)));
 ```
 
-They resolve to the `boolean` amqplib returns, which says whether to wait for the channel's `drain` event. On a confirm channel, pass the callback as the last argument as usual. Calls you don't await reach the channel in the order you made them, as they do with amqplib.
-
-To make the header work only in one service, name that service's `contextAudience`: `rabbitPublisher(audit, channel, { audience: "billing-worker" })`. See [Who a header is for](/docs/queues#who-a-header-is-for).
+To make the header work in one service only, name it: `rabbitPublisher(audit, channel, { audience: "billing-worker" })`. See [Who a header is for](/docs/queues#who-a-header-is-for).
 
 ## Consume
 
@@ -47,7 +49,7 @@ await channel.consume(
     audit,
     async (msg) => {
       const { invoiceId } = JSON.parse(msg.content.toString());
-      await payInvoice(invoiceId); // its events, and withAudit's row changes, get the original actor
+      await payInvoice(invoiceId); // its events have the person who sent the message
     },
     { channel },
   ),
@@ -60,27 +62,32 @@ await channel.consume(
 | Header changed or too old       | `{ type: "system", id: "system" }` | `"invalid"` or `"expired"` |
 | No header                       | The system actor, with a new trace id | not set        |
 
-Events get `context.source` set to `"rabbitmq:<queue>"`, or `"rabbitmq:<exchange>:<routing key>"` for a message published to an exchange. Pass `source` to change it, as a string or a function of the message.
-
 ## When a job fails
 
-With `channel` passed, a handler that throws is nacked and logged, and the error doesn't become an unhandled rejection. By default the message doesn't go back on the queue, so a job that always fails can't loop forever. Give the queue a dead-letter exchange to keep failed jobs:
+When your handler throws, the error is logged and the message is refused. It doesn't go back on the queue, so a job that always fails can't loop forever. Give the queue a dead-letter exchange to keep failed jobs:
 
 ```ts
 await channel.assertQueue("invoice-jobs", {
   durable: true,
-  arguments: { "x-dead-letter-exchange": "", "x-dead-letter-routing-key": "invoice-jobs-failed" },
+  arguments: {
+    "x-dead-letter-exchange": "",
+    "x-dead-letter-routing-key": "invoice-jobs-failed",
+  },
 });
 ```
 
-`requeue` changes that, as `true` or a function. This one tries each job one more time:
+To try a job again instead, pass `requeue`, as `true` or a function. This one tries each job one more time:
 
 ```ts
 rabbitSource(audit, handler, { channel, requeue: (msg) => !msg.fields.redelivered });
 ```
 
-Without `channel`, acking is up to you. Either way a handler that throws is logged, never left as an unhandled rejection. `onCancel` is called when the broker cancels the consumer, which amqplib reports as a `null` message.
+To log nothing twice when a job runs again, see [The duplicate guard](/docs/queues#the-duplicate-guard).
 
-amqplib is tested against a real RabbitMQ 4 broker in CI.
+## Details
 
-To send your audit events to RabbitMQ, the other way round, see the [RabbitMQ sink](/docs/security-tools#rabbitmq-sink).
+- **`context.source`** on the events is `"rabbitmq:<queue>"`, or `"rabbitmq:<exchange>:<routing key>"` for a message published to an exchange. Pass `source` to change it, as a string or a function of the message.
+- **Without `channel`**, acking the message is up to you.
+- **`onCancel`** is called when the broker cancels the consumer.
+- **`publish` and `sendToQueue`** resolve to what amqplib returns, which says whether to wait for the channel's `drain` event. On a confirm channel, pass the callback last, as usual. Calls you don't await reach the channel in the order you made them.
+- **Tested** with amqplib against a real RabbitMQ 4 broker.

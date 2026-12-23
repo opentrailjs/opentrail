@@ -1,209 +1,279 @@
 ---
 title: Better Auth
-description: Record sign-ins, password changes and team changes with no code in your routes, and use the session as the actor everywhere else.
+description: Record sign-ins, password changes and team changes for you, and let people read their own activity.
 icon: KeyRound
 ---
 
-`opentrail/better-auth` is a Better Auth plugin. It records who signed in, who changed their password and who joined or left an organization. Works with `better-auth` 1.7 or later.
+`opentrail/better-auth` is a Better Auth plugin. It records who signed in, who changed their password and who joined a team, with no code in your routes. Works with `better-auth` 1.7 or later.
 
-<Install packages="opentrail better-auth" />
+## Installation
 
-## Add the plugin
+<Steps>
 
-```ts title="lib/auth.ts"
-import { authActions, opentrailAudit } from "opentrail/better-auth";
+<Step>
+
+### Declare the actions
+
+`authActions` holds the actions the plugin records. Add them to your own:
+
+```ts title="lib/audit.ts"
 import { defineActions, opentrail } from "opentrail";
-import { betterAuth } from "better-auth";
-import { organization } from "better-auth/plugins";
+import { authActions } from "opentrail/better-auth";
+import { drizzleAdapter } from "opentrail/drizzle";
+import { db } from "@/db";
 
 export const audit = opentrail({
   database: drizzleAdapter(db),
-  actions: defineActions({ ...authActions, ...appActions }),
+  actions: defineActions({
+    ...authActions,
+    "invoice.sent": { target: "invoice" },
+  }),
 });
+```
+
+</Step>
+
+<Step>
+
+### Add the plugin
+
+```ts title="lib/auth.ts"
+import { betterAuth } from "better-auth";
+import { opentrailAudit } from "opentrail/better-auth";
+import { audit } from "@/lib/audit";
 
 export const auth = betterAuth({
   // ...
-  plugins: [organization(), opentrailAudit({ audit })],
+  plugins: [opentrailAudit({ audit })],
 });
 ```
 
-With Better Auth's `twoFactor()` plugin, list `opentrailAudit` after it: `plugins: [twoFactor(), opentrailAudit({ audit })]`. Better Auth runs plugin hooks in that order, and two-factor's hook is what turns a password into "now enter your code". Listed before it, Better Auth doesn't start, with an error that says so.
+If you use Better Auth's `twoFactor()` plugin, put `opentrailAudit` after it.
 
-## What it records
+</Step>
 
-| Action                             | When                                                             |
-| ---------------------------------- | ---------------------------------------------------------------- |
-| `user.signed_up`                   | An account is created, by any method                             |
-| `user.signed_in`                   | A sign-in by any method, with the `method`: a password, a provider, SSO, a passkey, another device's code, or a plugin of your own that starts a session. For SSO, with the `provider`. Failed sign-ins with a password or a code too, as `failure` |
-| `user.signed_out`                  | A signed-in user signs out                                       |
-| `user.password_changed`            | The user changes their password                                  |
-| `user.password_reset`              | A password is reset with a link, or a code by email or phone     |
-| `user.email_verified`              | An email address is verified                                     |
-| `user.email_changed`               | The email changes, with the before and after address, by the user or by an admin through `adminUpdateUser` |
-| `user.two_factor_enabled`          | Two-factor sign-in is turned on, with Better Auth's `twoFactor()` plugin |
-| `user.two_factor_disabled`         | Two-factor sign-in is turned off                                 |
-| `user.impersonation_started`       | An admin starts impersonating a user, with the `admin()` plugin  |
-| `user.impersonation_stopped`       | The admin stops impersonating                                    |
-| `user.banned`                      | An admin bans a user, with the reason and when the ban ends, from `banUser` or `adminUpdateUser` |
-| `user.unbanned`                    | An admin lifts a ban                                             |
-| `user.role_changed`                | An admin changes a user's role, with the before and after role, from `setRole` or `adminUpdateUser` |
-| `user.password_set`                | An admin sets a user's password, or a user adds one to an account without, with `setPassword`. Never the password |
-| `user.session_revoked`             | Sessions end: one, the person's other ones, or all of them, by the person or an admin, with how many. Never a token |
-| `user.account_linked`              | A provider's account is linked to someone who already had an account, while signed in or by signing in through it with their verified email, with the provider. Not the account a sign-up makes |
-| `user.account_unlinked`            | A linked account is removed, with the provider                   |
-| `user.passkey_added`               | A passkey is registered, with `@better-auth/passkey`, with its id and name. Never its key |
-| `user.passkey_removed`             | A passkey is deleted                                             |
-| `api_key.created`                  | An API key is created, with `@better-auth/api-key`, with its name and when it expires. Never the key. An organization's key is in that organization |
-| `api_key.updated`                  | An API key changes, with the before and after name, on or off, and expiry |
-| `api_key.deleted`                  | An API key is deleted                                            |
-| `user.deleted`                     | An account is deleted, by the user or an admin                   |
-| `organization.created`             | An organization is created, with its slug. On the server for a user you name, the actor is `system` |
-| `organization.updated`             | An organization changes, with the before and after name, slug and logo |
-| `organization.deleted`             | An organization is deleted                                       |
-| `organization.invitation_sent`     | Someone is invited, with the role                                |
-| `organization.invitation_canceled` | The organization cancels an invitation                           |
-| `organization.invitation_rejected` | The person invited turns it down                                 |
-| `organization.member_added`        | An invitation is accepted, or a member is added on the server    |
-| `organization.member_removed`      | A member is removed or leaves                                    |
-| `organization.member_role_changed` | A role changes, with the before and after role                   |
+<Step>
 
-Each event has the actor (the signed-in user, or `system` for server calls), the user it happened to, the organization, IP and user agent. What people do with their own account, such as signing in or changing their password, is in the organization that is active in their session, so it shows in that organization's feed. Better Auth starts a session without one: set `activeOrganizationId` in its `databaseHooks.session.create.before` to have sign-ins there too. With impersonation, the actor is the admin and `onBehalfOf` is the user. The IP is read the way Better Auth reads it for the session, following its `advanced.ipAddress` settings: `ipAddressHeaders` (default `x-forwarded-for`), `trustedProxies` and `disableIpTracking`. Without `trustedProxies`, a header with more than one address gives no IP, since nothing says which one to trust. Opentrail keeps the whole address, where Better Auth cuts an IPv6 address to its /64.
+### Sign in
 
-When your app's own Opentrail middleware runs before Better Auth, the IP it worked out is kept instead. Express, Fastify and NestJS use `req.ip`, which knows the connection's address, so behind no proxy nobody can choose the IP their own failed sign-ins are recorded with. Give the middleware a `clientIp` that matches your proxies (see [Client IP](/docs/frameworks#client-ip)).
-
-### What counts as a sign-in
-
-A sign-in is a request that ends with a new session for someone who wasn't signed in as them:
-
-- **With two-factor on**, the password step records nothing. The sign-in is recorded when the code is accepted. A wrong code is a failed sign-in, recorded against the person whose password was right, read from Better Auth's two-factor cookie.
-- **Renewing a session isn't a sign-in.** Someone signed in who turns two-factor on, confirms a new email or verifies their email gets a fresh session from Better Auth. That records `user.two_factor_enabled`, `user.email_changed` or `user.email_verified`, not a sign-in. A wrong code while turning two-factor on isn't a failed sign-in either.
-- **Verifying an email while signed out**, with `autoSignInAfterVerification`, is a sign-in, with `method: "email-verification"`.
-
-Passwords and tokens are never recorded. A failed sign-in for an email, username or phone number with no account is stored without it, so a typo doesn't put someone else's address in your log. Pass `logUnknownEmails: true` to keep the email.
-
-## Options
+That's all. Sign in to your app, and read what was recorded:
 
 ```ts
-opentrailAudit({
-  audit,
-  events: { "user.signed_out": false }, // turn off what you don't want
-  logUnknownEmails: false,
-  source: "better-auth", // context.source on every event
-  feed: { access: "own" }, // serve the feed at /api/auth/audit, see below
-});
+const { events } = await audit.query({ action: "user.signed_in" });
 ```
 
-A failed audit write never blocks a sign-in. It logs a warning, unless you set `onError: "throw"` on `opentrail()`.
+</Step>
 
-## The session as the actor
+</Steps>
 
-`betterAuthContext(auth)` gives the [framework helpers](/docs/frameworks) the signed-in user and active organization, reading the session once per request:
+## Use the session as the actor
 
-```ts
+`betterAuthContext(auth)` tells the [framework helpers](/docs/frameworks) who is signed in, so your own events have the same actor and organization:
+
+```ts title="app/api/invoices/[id]/route.ts"
 import { betterAuthContext } from "opentrail/better-auth";
 import { withOpentrail } from "opentrail/next";
+import { audit } from "@/lib/audit";
+import { auth } from "@/lib/auth";
 
 export const PATCH = withOpentrail(audit, updateInvoice, betterAuthContext(auth));
 ```
 
+It works the same with Express, Fastify, Hono and NestJS: `opentrailExpress(audit, betterAuthContext(auth))`.
+
 ## The feed, served by Better Auth
 
-Better Auth can serve the [feed](/docs/feed) itself, at `/api/auth/audit`, with the session it already has. Then there is no route of your own and no `authorize` to write, and `lib/audit.ts` doesn't import `lib/auth.ts`:
+Better Auth can serve the [feed](/docs/feed) at `/api/auth/audit`, with the session it already has. You need no route of your own, and no `authorize`:
 
 ```ts title="lib/auth.ts"
-export const auth = betterAuth({
-  plugins: [organization(), opentrailAudit({ audit, feed: { access: "organization" } })],
-});
+opentrailAudit({ audit, feed: { access: "own" } });
 ```
-
-| Endpoint                         | `auth.api`        | What it answers                                                          |
-| -------------------------------- | ----------------- | ------------------------------------------------------------------------ |
-| `GET /api/auth/audit/feed`       | `getAuditFeed`    | A page of events, newest first, with the feed's filters                  |
-| `GET /api/auth/audit/events/:id` | `getAuditEvent`   | One event, or 404 when it is outside the reader's scope                  |
-| `GET /api/auth/audit/actions`    | `getAuditActions` | The actions, with their messages                                         |
-| `GET /api/auth/audit/export`     | `exportAuditLog`  | A CSV or NDJSON file, logged as `audit_log.exported` by the person reading |
 
 `access` says who reads what:
 
-- `"own"`, the default: each person their own activity, with what an agent or an admin impersonating them did for them.
-- `"organization"`: everything in the person's active organization. Without one, the request gets 403.
-- `{ roles }`: by the person's role in their active organization. See [Access by role](#access-by-role).
-- A function of the session and the request's query, returning what `authorize` returns:
+| `access`                                                       | Each person reads                                                   |
+| -------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `"own"` (the default)                                          | Their own activity, with what agents and admins did for them        |
+| `"organization"`                                               | Everything in their active organization                              |
+| `{ roles: { owner: "organization", member: "own" } }`          | One or the other, by their role in the active organization          |
+| `(session) => ({ actorId: session.user.id })`                  | What your function returns, as from [`authorize`](/docs/feed)       |
+
+For the last one, a function that lets admins read everything:
 
 ```ts
 opentrailAudit({
   audit,
-  feed: { access: (session) => (session.user.role === "admin" ? { all: true } : { actorId: session.user.id }) },
+  feed: {
+    access: (session) =>
+      session.user.role === "admin" ? { all: true } : { actorId: session.user.id },
+  },
 });
 ```
 
-The two organization levels need Better Auth's `organization()` plugin, and Better Auth fails to start without it. They look the person up in its `member` table on each request, so someone you remove from the organization gets 403 at once, even while they are still signed in.
+### Read it in the browser
 
-### Access by role
-
-```ts
-opentrailAudit({
-  audit,
-  feed: { access: { roles: { owner: "organization", admin: "organization", member: "own" } } },
-});
-```
-
-Each role reads one of two things, always inside the person's active organization:
-
-- `"organization"`: everything in it;
-- `"own"`: their own activity in it, and what an agent or an admin impersonating them did for them.
-
-A change of role applies at once too. A person with several roles, which Better Auth keeps as `"member,admin"`, reads what the widest one allows. A role you don't list reads nothing: set `otherRoles: "own"` or `"organization"` to change that. Without an active organization, or outside it, the request gets 403. `opentrailAudit` throws when a level is misspelled.
-
-A request without a session gets Better Auth's 401, and Better Auth's rate limit and hooks apply as for its own endpoints. The reader is the `viewer`, so each download is logged with them as the actor; an admin impersonating someone is logged as the admin, on their behalf. Answers carry `cache-control: no-store`. Your `opentrail({ authorize })` isn't asked here: `audit.handler` and `audit.api` still use it.
-
-The endpoints sit at the same paths as `audit.handler`'s, so the feed components read them with the [client](/docs/client):
-
-```tsx
-const opentrailClient = createOpentrailClient<typeof audit>({ baseURL: "/api/auth/audit" });
-
-<ActivityFeed client={opentrailClient} />;
-```
-
-The auth client reads them with `opentrailAuditClient()`:
+Add the client plugin to your auth client:
 
 ```ts title="lib/auth-client.ts"
 import { createAuthClient } from "better-auth/react";
 import { opentrailAuditClient } from "opentrail/better-auth/client";
 
 export const authClient = createAuthClient({ plugins: [opentrailAuditClient()] });
+```
 
+```ts
 const { data, error } = await authClient.audit.feed({ query: { limit: 20 } });
-const one = await authClient.audit.event(id);
-const file = await authClient.audit.export({ query: { format: "csv" } }); // file.data is the CSV text
+const file = await authClient.audit.export({ query: { format: "csv" } }); // file.data is the CSV
 ```
 
-## Who can read the feed, from your own route
+Or show it with the [React components](/docs/react):
 
-When the feed is served by `audit.handler` on a route of your own, `ownActivity(auth)` is a ready-made `authorize` for the [feed](/docs/feed). Each person sees what they did themselves, and what an agent or an admin impersonating them did for them. Pass `{ organization: true }` to also keep them inside their active organization, for as long as they are a member of it.
+```tsx title="components/my-activity.tsx"
+"use client";
+import { createOpentrailClient } from "opentrail/client";
+import { ActivityFeed } from "opentrail/react";
+import type { audit } from "@/lib/audit";
 
-```ts
+const opentrailClient = createOpentrailClient<typeof audit>({ baseURL: "/api/auth/audit" });
+
+export function MyActivity() {
+  return <ActivityFeed client={opentrailClient} />;
+}
+```
+
+### The endpoints
+
+| Endpoint                         | On the server     | What it answers                                                   |
+| -------------------------------- | ----------------- | ----------------------------------------------------------------- |
+| `GET /api/auth/audit/feed`       | `getAuditFeed`    | A page of events, newest first, with the feed's filters           |
+| `GET /api/auth/audit/events/:id` | `getAuditEvent`   | One event, or 404 when this person may not read it                |
+| `GET /api/auth/audit/actions`    | `getAuditActions` | Your actions, with their messages                                 |
+| `GET /api/auth/audit/export`     | `exportAuditLog`  | A CSV or NDJSON file. The download itself is logged               |
+
+Call them on the server through `auth.api`, such as `auth.api.getAuditFeed({ headers })`. Without a session they answer 401.
+
+## Without the plugin
+
+You can use Better Auth only to decide who reads the feed, and record nothing from it. Then your app serves the feed with [`audit.handler`](/docs/feed), and one of these is its `authorize`:
+
+```ts title="lib/audit.ts"
+import { opentrail } from "opentrail";
 import { ownActivity } from "opentrail/better-auth";
+import { auth } from "@/lib/auth";
 
 export const audit = opentrail({
   database: drizzleAdapter(db),
-  actions,
-  authorize: ownActivity(auth, { organization: true }),
+  authorize: ownActivity(auth),
 });
 ```
 
-Without a session it answers 403. The signed-in user is the `viewer`, so each download is logged with them as the actor. An admin impersonating the user is logged as the admin, on the user's behalf.
+- `ownActivity(auth)`: each person reads their own activity. With `{ organization: true }`, only inside their active organization.
+- `accessByRole(auth, { roles: { owner: "organization", member: "own" } })`: by their role in the active organization.
 
-`accessByRole(auth, { roles })` decides by the person's role in their active organization, as `access: { roles }` does at the plugin's endpoints. It reads the role through `auth.api.getActiveMember`, so it needs Better Auth's `organization()` plugin:
+Both answer 403 without a session, and 500 when the session can't be read, so an outage doesn't look like a refusal.
+
+Don't use them together with the plugin: `lib/audit.ts` and `lib/auth.ts` would import each other, and your app wouldn't start. With the plugin, let [Better Auth serve the feed](#the-feed-served-by-better-auth).
+
+## What it records
+
+**Signing in and out**
+
+| Action                | When                                                                                  |
+| --------------------- | ------------------------------------------------------------------------------------- |
+| `user.signed_up`      | An account is created, by any method                                                  |
+| `user.signed_in`      | Someone signs in, with the `method`: a password, a provider, SSO, a passkey or a code. A wrong password or code is recorded too, as `failure` |
+| `user.signed_out`     | Someone signs out                                                                     |
+| `user.session_revoked` | Sessions are ended, by the person or an admin, with how many                         |
+
+**The account**
+
+| Action                                             | When                                                          |
+| -------------------------------------------------- | ------------------------------------------------------------- |
+| `user.password_changed`, `user.password_reset`     | The person changes their password, or resets it with a link or code |
+| `user.password_set`                                | An admin sets it, or a person without one adds it             |
+| `user.email_changed`                               | The email changes, with the address before and after          |
+| `user.email_verified`                              | An email is verified                                          |
+| `user.two_factor_enabled`, `user.two_factor_disabled` | Two-factor sign-in is turned on or off                     |
+| `user.account_linked`, `user.account_unlinked`     | A provider is linked or removed, with its name                |
+| `user.passkey_added`, `user.passkey_removed`       | A passkey is added or removed, with its name                  |
+| `user.deleted`                                     | The account is deleted, by the person or an admin             |
+
+**What admins do**, with Better Auth's `admin()` plugin
+
+| Action                                                      | When                                             |
+| ----------------------------------------------------------- | ------------------------------------------------ |
+| `user.impersonation_started`, `user.impersonation_stopped`  | An admin starts or stops acting as someone       |
+| `user.banned`, `user.unbanned`                              | A ban, with its reason and when it ends          |
+| `user.role_changed`                                         | A role changes, with the role before and after   |
+
+**Teams**, with the `organization()` plugin
+
+| Action                                                                   | When                                                  |
+| ------------------------------------------------------------------------ | ----------------------------------------------------- |
+| `organization.created`, `organization.updated`, `organization.deleted`   | An organization changes, with its name, slug and logo before and after |
+| `organization.invitation_sent`                                           | Someone is invited, with the role                     |
+| `organization.invitation_canceled`, `organization.invitation_rejected`   | The team takes the invitation back, or the person turns it down |
+| `organization.member_added`, `organization.member_removed`               | Someone joins, leaves or is removed                   |
+| `organization.member_role_changed`                                       | A role changes, with the role before and after        |
+
+**API keys**, with `@better-auth/api-key`
+
+| Action                                                    | When                                                       |
+| --------------------------------------------------------- | ---------------------------------------------------------- |
+| `api_key.created`, `api_key.updated`, `api_key.deleted`   | A key is made, changed or deleted, with its name and expiry |
+
+Passwords, tokens and keys are never recorded.
+
+## Options
 
 ```ts
-import { accessByRole } from "opentrail/better-auth";
-
-export const audit = opentrail({
-  database: drizzleAdapter(db),
-  actions,
-  authorize: accessByRole(auth, { roles: { owner: "organization", admin: "organization", member: "own" } }),
+opentrailAudit({
+  audit,
+  events: { "user.signed_out": false }, // leave out what you don't want
+  logUnknownEmails: true,
+  feed: { access: "own" },
 });
 ```
 
-A role you don't list, no active organization, or no session gets 403. A database error while reading the role answers 500, not 403, so an outage doesn't look like a refusal.
+| Option             | What it does                                                                        |
+| ------------------ | ----------------------------------------------------------------------------------- |
+| `events`           | `false` for an action turns it off                                                  |
+| `logUnknownEmails` | Keeps the email of a failed sign-in for which there is no account. Off by default, so a typo doesn't put someone else's address in your log |
+| `source`           | `context.source` on each event. Default `"better-auth"`                             |
+| `feed`             | Serves the [feed](#the-feed-served-by-better-auth)                                  |
+
+A failed audit write never blocks a sign-in: it logs a warning, unless you set `onError: "throw"` on `opentrail()`.
+
+## Details
+
+You don't need these to start. They say exactly what happens in the less common cases.
+
+### The organization on an event
+
+What people do with their own account, such as signing in, is in the organization that is active in their session, so it shows in that team's feed. Better Auth starts a session without one. To have sign-ins in the team's feed too, set `activeOrganizationId` in its `databaseHooks.session.create.before`.
+
+### Who the actor is
+
+The signed-in person, or `system` for a call you make on the server without a session. While an admin acts as someone, the actor is the admin and `onBehalfOf` is that person.
+
+### What counts as a sign-in
+
+A request that ends with a new session for someone who wasn't signed in as them.
+
+- **With two-factor on**, it is recorded when the code is accepted, not after the password. A wrong code is a failed sign-in of the person whose password was right.
+- **A renewed session isn't a sign-in.** Better Auth makes one when someone turns two-factor on or verifies their email while signed in.
+- **Verifying an email while signed out**, with `autoSignInAfterVerification`, is one, with `method: "email-verification"`.
+
+### Who can read a team's feed
+
+- `"organization"` and `roles` need the `organization()` plugin. Better Auth doesn't start without it.
+- The member and the role are looked up on each request. Someone you remove gets 403 at once, even while signed in, and a new role works at once.
+- Someone with several roles reads what the widest one allows. A role you don't list reads nothing, unless you set `otherRoles`.
+- Without an active organization, the answer is 403.
+- `opentrail({ authorize })` isn't used by these endpoints, only by `audit.handler` and `audit.api`. Better Auth's own rate limit and hooks do apply.
+
+### The IP address
+
+It is read as Better Auth reads it for the session, with its `advanced.ipAddress` settings. Without `trustedProxies`, a header with more than one address gives no IP, since nothing says which one to trust. Opentrail keeps the whole address, where Better Auth shortens an IPv6 one.
+
+When your own Opentrail middleware runs before Better Auth, its IP is used instead. See [Client IP](/docs/frameworks#client-ip).

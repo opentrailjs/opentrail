@@ -4,17 +4,17 @@ description: Keep the person who started the work on every event a Kafka consume
 icon: Waypoints
 ---
 
-`opentrail/kafka` adds the encrypted context header to the messages you send and checks it in the consumer, so a worker's events show the person who started the work and share the API call's trace id. It works with [KafkaJS](https://kafka.js.org) and with Confluent's [KafkaJS-compatible client](https://github.com/confluentinc/confluent-kafka-javascript), which you install yourself. Opentrail doesn't depend on either.
+`opentrail/kafka` sends the [context](/docs/queues) along with each message, so a worker's events show the person who started the work. It works with [KafkaJS](https://kafka.js.org) and with [Confluent's client](#confluents-client).
 
 <Install packages="opentrail kafkajs" />
 
-Set the same `OPENTRAIL_SECRET` in the API and the worker first. See [Queues and jobs](/docs/queues).
+Set the same `OPENTRAIL_SECRET` in the API and the worker first. See [The secret](/docs/security#the-secret).
 
-To send every audit event to a Kafka topic, use `kafkaSink`. See [Sinks and delivery](/docs/delivery#kafka-sink).
+<Callout>Looking to send your audit events to a Kafka topic? That is the [Kafka sink](/docs/delivery#kafka-sink).</Callout>
 
 ## Send
 
-Wrap the producer once. Every `send` and `sendBatch` then adds the `opentrail-context` header for the current context, next to your own headers:
+Wrap the producer once:
 
 ```ts title="lib/kafka.ts"
 import { Kafka } from "kafkajs";
@@ -26,21 +26,32 @@ export const producer = kafkaProducer(audit, kafka.producer());
 await producer.connect();
 ```
 
+Then send as usual. Every `send` and `sendBatch` adds an `opentrail-context` header, next to your own:
+
 ```ts title="app/api/invoices/[id]/pay/route.ts"
-export const POST = withOpentrail(audit, async (_req, { params }: { params: Promise<{ id: string }> }) => {
+import { betterAuthContext } from "opentrail/better-auth";
+import { withOpentrail } from "opentrail/next";
+import { audit } from "@/lib/audit";
+import { auth } from "@/lib/auth";
+import { producer } from "@/lib/kafka";
+
+type Params = { params: Promise<{ id: string }> };
+
+export const POST = withOpentrail(audit, async (_request, { params }: Params) => {
   const { id } = await params;
-  await producer.send({ topic: "invoice-jobs", messages: [{ value: JSON.stringify({ invoiceId: id }) }] });
+  await producer.send({
+    topic: "invoice-jobs",
+    messages: [{ value: JSON.stringify({ invoiceId: id }) }],
+  });
   return Response.json({ queued: true });
-});
+}, betterAuthContext(auth));
 ```
 
-Sends you don't await reach the producer in the order you made them, as without the wrapper. Everything else on the producer works as before. An `opentrail-context` header already on a message is replaced, so a job a worker passes on carries the worker's context, never an old one.
-
-To make the header work only in one service, name that service's `contextAudience`: `kafkaProducer(audit, kafka.producer(), { audience: "billing-worker" })`. See [Who a header is for](/docs/queues#who-a-header-is-for).
+Everything else on the producer works as before. To make the header work in one service only, name it: `kafkaProducer(audit, kafka.producer(), { audience: "billing-worker" })`. See [Who a header is for](/docs/queues#who-a-header-is-for).
 
 ## Consume
 
-Wrap the `eachMessage` handler with `kafkaSource`. The payload keeps its KafkaJS type:
+Wrap the `eachMessage` handler with `kafkaSource`:
 
 ```ts title="worker.ts"
 import { kafkaSource } from "opentrail/kafka";
@@ -49,7 +60,7 @@ await consumer.subscribe({ topic: "invoice-jobs" });
 await consumer.run({
   eachMessage: kafkaSource(audit, async ({ message }) => {
     const { invoiceId } = JSON.parse(String(message.value));
-    await payInvoice(invoiceId); // its events, and withAudit's row changes, get the original actor
+    await payInvoice(invoiceId); // its events have the person who sent the message
   }),
 });
 ```
@@ -60,13 +71,7 @@ await consumer.run({
 | Header changed or too old       | `{ type: "system", id: "system" }` | `"invalid"` or `"expired"` |
 | No header                       | The system actor, with a new trace id | not set        |
 
-Events get `context.source` set to `"kafka:<topic>"`. Pass `source` to change it, as a string or a function of the payload:
-
-```ts
-kafkaSource(audit, handler, { source: ({ topic, partition }) => `kafka:${topic}/${partition}` });
-```
-
-Errors from your handler are passed on unchanged, so the client retries the message as it normally would.
+An error from your handler is passed on, so the client retries the message as it normally would. To log nothing twice when it does, see [The duplicate guard](/docs/queues#the-duplicate-guard).
 
 ## Confluent's client
 
@@ -81,8 +86,6 @@ const consumer = kafka.consumer({ kafkaJS: { groupId: "billing" } });
 await consumer.run({ eachMessage: kafkaSource(audit, handler) });
 ```
 
-On Node 23 and later, KafkaJS 2.2.4, its last release, prints `TimeoutNegativeWarning: ... is a negative number` once its producer or consumer starts. It comes from KafkaJS's request queue, not from Opentrail, and is harmless: Node waits 1 ms, which is what KafkaJS meant. Confluent's client doesn't use that code.
-
 ## Batches
 
 With `eachBatch`, each message can come from a different person, so restore the context per message with `audit.withHeaders`:
@@ -91,11 +94,19 @@ With `eachBatch`, each message can come from a different person, so restore the 
 await consumer.run({
   eachBatch: async ({ batch, resolveOffset }) => {
     for (const message of batch.messages) {
-      await audit.withHeaders(message.headers, () => handle(message), { source: `kafka:${batch.topic}` });
+      await audit.withHeaders(message.headers, () => handle(message), {
+        source: `kafka:${batch.topic}`,
+      });
       resolveOffset(message.offset);
     }
   },
 });
 ```
 
-Both clients are tested against a real Kafka 4 broker in CI.
+## Details
+
+- **`context.source`** on the events is `"kafka:<topic>"`. Pass `source` to change it, as a string or a function of the payload: `kafkaSource(audit, handler, { source: ({ topic }) => topic })`.
+- **Order:** sends you don't await reach the producer in the order you made them.
+- **An `opentrail-context` header already on a message** is replaced, so a job a worker passes on has the worker's context, never an old one.
+- **`TimeoutNegativeWarning` on Node 23 and later** comes from KafkaJS 2.2.4, not from Opentrail, and is harmless. Confluent's client doesn't print it.
+- **Tested** with both clients against a real Kafka 4 broker.

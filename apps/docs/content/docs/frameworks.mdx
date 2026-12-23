@@ -1,25 +1,39 @@
 ---
 title: Frameworks
-description: Who is acting, in Next.js, Hono, Express, Fastify, NestJS, tRPC and anything else.
+description: Tell Opentrail who is acting, in Next.js, Express, Fastify, Hono, NestJS, tRPC and anything else.
 icon: Layers
 ---
 
-Two things connect Opentrail to a web framework: **context**, so events know who is acting, and **the feed endpoint**, so the browser can read them. The feed endpoint has [its own page](/docs/feed). Each helper below sets the context for one request: the actor you return, the IP, user agent and request id, and a trace id from the W3C `traceparent` header when there is one.
+Each helper on this page sets the [context](/docs/concepts#context) for a request. Every event logged inside it then has the actor and organization you return, the IP address, the user agent, the request id and the trace id.
+
+To let the browser read events, each framework also needs [the feed endpoint](/docs/feed). It is one line, shown with each.
+
+If you use Better Auth, `betterAuthContext(auth)` finds the actor and the organization for every helper here:
+
+```ts
+import { betterAuthContext } from "opentrail/better-auth";
+
+app.use(opentrailExpress(audit, betterAuthContext(auth)));
+```
 
 ## Next.js
 
 ### Route handlers
 
-`withOpentrail` runs the handler inside `audit.withContext` with the IP, user agent, request id and the actor you return:
+Wrap the handler with `withOpentrail`:
 
 ```ts title="app/api/invoices/[id]/route.ts"
 import { withOpentrail } from "opentrail/next";
-import { audit, db } from "@/lib/audit";
+import { audit } from "@/lib/audit";
+import { getUser } from "@/lib/session"; // your session lookup
+
+type Params = { params: Promise<{ id: string }> };
 
 export const PATCH = withOpentrail(
   audit,
-  async (request: Request) => {
-    await db.update(invoices).set(await request.json()).where(eq(invoices.id, id));
+  async (request: Request, { params }: Params) => {
+    const { id } = await params;
+    await updateInvoice(id, await request.json());
     return Response.json({ ok: true });
   },
   {
@@ -32,31 +46,32 @@ export const PATCH = withOpentrail(
 );
 ```
 
-With Better Auth, `betterAuthContext(auth)` gives you `getActor` and `getOrganizationId`, here and in the Hono, Express, Fastify and NestJS helpers below: `withOpentrail(audit, handler, betterAuthContext(auth))`.
-
 ### Server actions
 
-Server actions don't receive a `Request`, so read the headers and call `audit.withContext`:
+A server action gets no `Request`, so read the headers and use `audit.withContext`:
 
-```ts
+```ts title="app/invoices/actions.ts"
 "use server";
-import { headersContext } from "opentrail";
 import { headers } from "next/headers";
+import { headersContext } from "opentrail";
+import { audit } from "@/lib/audit";
 
 export async function sendInvoice(id: string) {
-  const user = await requireUser();
+  const user = await requireUser(); // your session lookup
   await audit.withContext(
-    { ...headersContext(await headers()), actor: { type: "user", id: user.id, name: user.name }, organizationId: user.organizationId },
+    {
+      ...headersContext(await headers()), // IP, user agent, request id
+      actor: { type: "user", id: user.id, name: user.name },
+      organizationId: user.organizationId,
+    },
     () => markSent(id),
   );
 }
 ```
 
-A small helper keeps this to one line per action. The [invoices example](https://github.com/opentrailjs/opentrail/blob/main/examples/next-drizzle-better-auth/lib/session.ts) has one.
+Put this in a small helper and each action needs one line. The [Next.js example](https://github.com/opentrailjs/opentrail/blob/main/examples/next-drizzle-better-auth/lib/session.ts) has one.
 
-### The feed endpoint
-
-`toNextJsHandler` gives the route every method, each served by `audit.handler`:
+### The feed
 
 ```ts title="app/api/audit/[...path]/route.ts"
 import { toNextJsHandler } from "opentrail/next";
@@ -65,136 +80,112 @@ import { audit } from "@/lib/audit";
 export const { GET, POST, PATCH, PUT, DELETE, OPTIONS } = toNextJsHandler(audit);
 ```
 
-In a Server Component, read as the signed-in person with `audit.api.feed({ headers: await headers() })`. See [Reading on the server](/docs/feed#reading-on-the-server).
+In a Server Component, read it with `audit.api.feed({ headers: await headers() })`. See [Reading on the server](/docs/feed#reading-on-the-server).
+
+## Express
+
+Add the middleware after your auth middleware, so it can read the user. Works with Express 4 and 5:
+
+```ts title="server.ts"
+import { opentrailExpress } from "opentrail/express";
+import { toNodeHandler } from "opentrail/node";
+
+app.use(
+  opentrailExpress(audit, {
+    getActor: (req) => (req.user ? { type: "user", id: req.user.id } : null),
+    getOrganizationId: (req) => req.user?.organizationId,
+  }),
+);
+
+// The feed
+app.all("/api/audit/*splat", toNodeHandler(audit)); // Express 4: "/api/audit/*"
+```
+
+Behind a proxy or load balancer, set Express's [`trust proxy`](https://expressjs.com/en/guide/behind-proxies.html). The IP is `req.ip`, and without it that is the proxy's address.
+
+Both lines can go before or after `express.json()`. In TypeScript, the type of `req.user` comes from your auth library, or from a [declaration of your own](https://www.typescriptlang.org/docs/handbook/declaration-merging.html#global-augmentation). The same goes for `request.user` in Fastify.
+
+## Fastify
+
+Register the plugin before your routes:
+
+```ts title="server.ts"
+import { opentrailFastify, toFastifyHandler } from "opentrail/fastify";
+
+await app.register(
+  opentrailFastify(audit, {
+    getActor: (request) => (request.user ? { type: "user", id: request.user.id } : null),
+    getOrganizationId: (request) => request.user?.organizationId,
+  }),
+);
+
+// The feed
+app.all("/api/audit/*", toFastifyHandler(audit));
+```
+
+`getActor` can read the user that any auth hook sets, also one on a single route, such as `{ preHandler: [authenticate] }`. Behind a proxy, set Fastify's `trustProxy`: the IP is `request.ip`.
 
 ## Hono
 
-```ts
+```ts title="src/index.ts"
 import { opentrailHono } from "opentrail/hono";
 
 app.use(
   opentrailHono(audit, {
     getActor: (c) => (c.get("user") ? { type: "user", id: c.get("user").id } : null),
     getOrganizationId: (c) => c.get("user")?.organizationId,
-    source: "api",
   }),
 );
 
+// The feed
 app.all("/api/audit/*", (c) => audit.handler(c.req.raw));
 ```
 
-As in Hono's `createMiddleware`, `c` is untyped until you pass your app's context type: `opentrailHono<Context<Env>>(audit, { … })`, with `Context` from `hono` and `Env` the type you gave `new Hono<Env>()`.
-
-## Express
-
-Add the middleware after your session or auth middleware, so `getActor` can read the user. It can go before or after `express.json()`: the context lasts through the rest of the request either way.
-
-```ts
-import { opentrailExpress } from "opentrail/express";
-
-app.use(
-  opentrailExpress(audit, {
-    getActor: (req) => (req.user ? { type: "user", id: req.user.id, name: req.user.name } : null),
-    getOrganizationId: (req) => req.user?.organizationId,
-  }),
-);
-```
-
-The IP is `req.ip`. Behind a load balancer or proxy, set Express's [`trust proxy`](https://expressjs.com/en/guide/behind-proxies.html) so it is the client's address and not the proxy's. Works with Express 4 and 5.
-
-Serve the feed with `toNodeHandler`. It can go before or after `express.json()`: a body Express already parsed is passed on. Without a parser, only a [plugin endpoint](/docs/plugins) that takes a body reads it, up to 1 MB: `toNodeHandler(audit, { bodyLimit: 5_000_000 })` allows more.
-
-```ts
-import { toNodeHandler } from "opentrail/node";
-
-app.all("/api/audit/*splat", toNodeHandler(audit)); // Express 4: "/api/audit/*"
-```
-
-## Fastify
-
-Register the plugin before your routes. It applies to every route in the app:
-
-```ts
-import { opentrailFastify } from "opentrail/fastify";
-
-await app.register(
-  opentrailFastify(audit, {
-    getActor: (request) => (request.user ? { type: "user", id: request.user.id } : null),
-  }),
-);
-```
-
-`getActor` can read the user any auth hook sets: one of the app, of the plugin a route is in, or of the route itself, such as `{ preHandler: [authenticate] }`. The IP is `request.ip`: set Fastify's `trustProxy` behind a proxy.
-
-Serve the feed with `toFastifyHandler`. It takes the body Fastify parsed, and the reply goes through Fastify, so hooks such as CORS still apply:
-
-```ts
-import { toFastifyHandler } from "opentrail/fastify";
-
-app.all("/api/audit/*", toFastifyHandler(audit));
-```
+To have `c` typed, pass your app's context: `opentrailHono<Context<Env>>(audit, { ... })`, with `Context` from `hono` and `Env` the type you gave `new Hono<Env>()`.
 
 ## NestJS
 
-An interceptor, because Nest runs interceptors after guards, so the user your auth guard sets is there:
-
 ```ts title="main.ts"
 import { OpentrailInterceptor } from "opentrail/nestjs";
+import { toNodeHandler } from "opentrail/node";
 
 app.useGlobalInterceptors(
   new OpentrailInterceptor(audit, {
     getActor: (req) => (req.user ? { type: "user", id: req.user.id } : null),
+    getOrganizationId: (req) => req.user?.organizationId,
   }),
 );
-```
 
-Serve the feed from `main.ts` with `toNodeHandler`, which takes the body Nest's parser read:
-
-```ts title="main.ts"
-import { toNodeHandler } from "opentrail/node";
-
+// The feed
 app.use("/api/audit", toNodeHandler(audit));
 ```
 
-On the Fastify platform, use `toFastifyHandler` on `app.getHttpAdapter().getInstance()` instead.
+Nest runs interceptors after guards, so the user your auth guard sets is there.
 
-The interceptor works on the Express and Fastify platforms. To use it in a module instead, provide it as `{ provide: APP_INTERCEPTOR, useFactory: () => new OpentrailInterceptor(audit, options) }`. Calls that aren't HTTP, such as microservice messages, pass through unchanged.
+- **In a module** instead of `main.ts`: `{ provide: APP_INTERCEPTOR, useFactory: () => new OpentrailInterceptor(audit, options) }`.
+- **On Nest's Fastify platform**, serve the feed with `toFastifyHandler(audit)` on `app.getHttpAdapter().getInstance()`.
+- **Calls that aren't HTTP**, such as microservice messages, pass through unchanged.
 
 ## tRPC
 
-A middleware for your procedures. `getActor` and `getOrganizationId` get the tRPC context:
+Add the middleware after the one that checks the session. Both functions get your tRPC context:
 
-```ts
+```ts title="server/trpc.ts"
 import { opentrailTrpc } from "opentrail/trpc";
 
 export const protectedProcedure = t.procedure.use(isAuthed).use(
   opentrailTrpc(audit, {
     getActor: (ctx) => ({ type: "user", id: ctx.user.id }),
+    getOrganizationId: (ctx) => ctx.user.organizationId,
   }),
 );
 ```
 
-Events logged in a subscription, or in a query that streams its answer, get the same person for as long as it runs.
-
-IP, user agent and request id come from `ctx.req` or `ctx.request`, whether it is a standard `Request` (the fetch adapter, Next.js) or a Node request (the standalone, Express and Fastify adapters). If your context keeps it elsewhere, pass `getRequest: (ctx) => ctx.httpRequest`.
-
-## Client IP
-
-Forwarded headers can be set by anyone, so only the entries your own proxies add can be trusted. By default the helpers read `x-forwarded-for` counting from the right, one hop, which is the address the proxy in front of your app saw. With no `x-forwarded-for`, they read `x-real-ip`. `cf-connecting-ip` is read only when you name it.
-
-Every helper takes `clientIp` to match your setup:
-
-```ts
-opentrailHono(audit, { getActor, clientIp: { hops: 2 } }); // behind two proxies you run
-opentrailHono(audit, { getActor, clientIp: { header: "cf-connecting-ip" } }); // behind Cloudflare
-opentrailHono(audit, { getActor, clientIp: (headers) => headers.get("fly-client-ip") }); // your own rule
-```
-
-Express, Fastify and NestJS use the framework's `req.ip`, which follows its trust proxy setting, unless you set `clientIp`. `requestContext(request, { clientIp })` and `headersContext(headers, { clientIp })` take it too.
+The IP, user agent and request id come from `ctx.req` or `ctx.request`. If your context keeps the request elsewhere, pass `getRequest: (ctx) => ctx.httpRequest`. A subscription, or a query that streams its answer, keeps the same person for as long as it runs.
 
 ## Anything else
 
-Bun, Deno, Cloudflare Workers, Koa, jobs and scripts:
+Bun, Deno, Cloudflare Workers, Koa, a job or a script: wrap the work in `audit.withContext` yourself.
 
 ```ts
 import { requestContext } from "opentrail";
@@ -204,14 +195,39 @@ await audit.withContext({ ...requestContext(request), actor }, () => handle(requ
 
 // A background job
 await audit.withContext({ actor: { type: "system", id: "billing-job" } }, () => runBilling());
+```
 
-// The feed: any server that takes a Request and returns a Response
-const response = await audit.handler(request);
+`audit.handler` serves the feed on any server that takes a `Request` and returns a `Response`. For Node's own server, use `toNodeHandler`:
 
-// The feed from Node's own http server
+```ts
 import { createServer } from "node:http";
 import { toNodeHandler } from "opentrail/node";
+
 createServer(toNodeHandler(audit)).listen(3000);
 ```
 
-On Cloudflare Workers, turn on the `nodejs_als` or `nodejs_compat` compatibility flag for AsyncLocalStorage.
+On Cloudflare Workers, turn on the `nodejs_als` or `nodejs_compat` flag.
+
+## Client IP
+
+Anyone can send an `x-forwarded-for` header, so only the part your own proxies add can be trusted. By default the helpers take the address that the one proxy in front of your app saw. If your setup is different, say so with `clientIp`, which every helper takes:
+
+```ts
+// Behind two proxies you run
+opentrailHono(audit, { getActor, clientIp: { hops: 2 } });
+
+// Behind Cloudflare
+opentrailHono(audit, { getActor, clientIp: { header: "cf-connecting-ip" } });
+
+// Your own rule
+opentrailHono(audit, { getActor, clientIp: (headers) => headers.get("fly-client-ip") });
+```
+
+Express, Fastify and NestJS use the framework's `req.ip`, which follows its trust proxy setting, unless you set `clientIp`. `requestContext(request, { clientIp })` and `headersContext(headers, { clientIp })` take it too.
+
+## Details
+
+- **Trace ids** come from the W3C `traceparent` header when there is one, so events line up with your OpenTelemetry traces. Otherwise each request gets a new one. See [Trace ids](/docs/queues#trace-ids).
+- **`source`** on any helper sets `context.source` on its events, such as `source: "api"`.
+- **A response you stream** keeps sending after your handler has returned. Events you log in a `ReadableStream`'s `pull()` are outside the context by then, so wrap that work in `audit.withContext`.
+- **A body your framework already parsed** is passed on by `toNodeHandler` and `toFastifyHandler`. Otherwise only a [plugin endpoint](/docs/plugins) that takes a body reads it, up to 1 MB: `toNodeHandler(audit, { bodyLimit: 5_000_000 })` allows more.
