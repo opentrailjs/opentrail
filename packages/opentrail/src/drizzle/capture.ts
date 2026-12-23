@@ -15,9 +15,9 @@ import {
   SQL,
   Table,
 } from "drizzle-orm";
-import { getTableConfig as mysqlTableConfig } from "drizzle-orm/mysql-core";
-import { getTableConfig as pgTableConfig } from "drizzle-orm/pg-core";
-import { getTableConfig as sqliteTableConfig } from "drizzle-orm/sqlite-core";
+import { MySqlTransaction, getTableConfig as mysqlTableConfig } from "drizzle-orm/mysql-core";
+import { PgTransaction, getTableConfig as pgTableConfig } from "drizzle-orm/pg-core";
+import { SQLiteTransaction, getTableConfig as sqliteTableConfig } from "drizzle-orm/sqlite-core";
 import { diff, normalize, stableString } from "../capture-values";
 import { type Changes, type LogInput, type Opentrail, OpentrailError } from "../index";
 import { tableNameRedactor } from "../redact-table";
@@ -1538,5 +1538,12 @@ export function withAudit<TDb extends object>(db: TDb, audit: Opentrail<AnyDrizz
         "onError decides what happens. libSQL writes the change and its event in one transaction.",
     );
   }
-  return wrapSource(shared, db, false);
+  // A transaction the app opened and wrapped afterwards: its events go in it, as in auditedDb.transaction(),
+  // so they roll back with it. Written on another connection, they would outlive a rollback, or wait for
+  // a lock the transaction holds on a database with one connection.
+  return wrapSource(shared, db, isDrizzleTransaction(db));
+}
+
+function isDrizzleTransaction(db: unknown): boolean {
+  return is(db, PgTransaction) || is(db, MySqlTransaction) || is(db, SQLiteTransaction);
 }

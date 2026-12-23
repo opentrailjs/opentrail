@@ -400,6 +400,28 @@ for (const target of testDatabases) {
         expect(await all()).toEqual([]);
       });
 
+      it("writes in a transaction it wraps, so the event rolls back with the change", async ({ skip }) => {
+        if (tdb.syncTransactions) skip();
+        // A transaction the app opened on the plain db, wrapped afterwards.
+        const wrapped = (tx: Any) => withAudit(tx, audit, { tables: { invoices: true } });
+        await raw
+          .transaction(async (tx: Any) => {
+            await wrapped(tx)
+              .insert(schema.invoices)
+              .values({ id: "inv_a", ...newInvoice() });
+            throw new Error("roll back");
+          })
+          .catch(() => {});
+        expect(await raw.select().from(schema.invoices)).toEqual([]);
+        expect(await all()).toEqual([]);
+        await raw.transaction(async (tx: Any) => {
+          await wrapped(tx)
+            .insert(schema.invoices)
+            .values({ id: "inv_b", ...newInvoice() });
+        });
+        expect((await all()).map((e) => e.target?.id)).toEqual(["inv_b"]);
+      });
+
       it("rolls back the change when its event can't be written", async ({ skip }) => {
         if (tdb.syncTransactions) skip();
         const strict = makeAudit({
