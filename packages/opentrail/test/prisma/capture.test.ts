@@ -179,6 +179,66 @@ for (const target of testDatabases) {
       ]);
     });
 
+    describe("fields the client leaves out of every result", () => {
+      let hiding: Any;
+      let cdb: Any;
+      beforeAll(() => {
+        hiding = tdb.client({
+          omit: { invoice: { apiToken: true, id: true }, badge: { label: true }, member: { id: true } },
+        });
+      });
+      const captured = { Invoice: { ignore: ["updatedAt"] }, Member: true as const, Badge: true as const };
+      const last = async () => (await all()).at(-1);
+
+      it("records them, and leaves them out of the app's results", async () => {
+        cdb = hiding.$extends(opentrailExtension(audit, { models: captured }));
+        const created = await cdb.invoice.create({ data: { ...newInvoice(), id: "inv_h", apiToken: "one" } });
+        expect(created).toMatchObject({ number: "INV-001" });
+        expect(created).not.toHaveProperty("id");
+        expect(created).not.toHaveProperty("apiToken");
+        expect((await last())?.target?.id).toBe("inv_h");
+        const where = { id: "inv_h" };
+        const writes = [
+          () => cdb.invoice.update({ where, data: { apiToken: "two" } }),
+          () => cdb.invoice.updateMany({ data: { apiToken: "three" } }),
+          () => cdb.invoice.upsert({ where, create: newInvoice(), update: { apiToken: "four" } }),
+          () => cdb.$transaction((tx: Any) => tx.invoice.update({ where, data: { apiToken: "five" } })),
+        ];
+        for (const write of writes) {
+          const before = (await all()).length;
+          const result = await write();
+          expect(result).not.toHaveProperty("id");
+          expect(result).not.toHaveProperty("apiToken");
+          const events = (await all()).slice(before);
+          expect(events.map((e) => [e.action, e.target?.id, Object.keys(e.changes ?? {})])).toEqual([
+            ["invoice.updated", "inv_h", ["apiToken"]],
+          ]);
+        }
+        await cdb.invoice.delete({ where });
+        expect(Object.keys((await last())?.changes ?? {})).toContain("apiToken");
+      });
+
+      it("records them in rows a nested write or a foreign key changes", async () => {
+        cdb = hiding.$extends(opentrailExtension(audit, { models: captured }));
+        await raw.team.create({ data: { id: "t1", code: "red", name: "Red" } });
+        await raw.member.create({ data: { id: "m1", teamId: "t1", name: "Abebe" } });
+        await raw.badge.create({ data: { id: "b1", memberId: "m1", label: "Lead" } });
+        await cdb.member.update({
+          where: { id: "m1" },
+          data: { badges: { update: { where: { id: "b1" }, data: { label: "Captain" } } } },
+        });
+        expect(await last()).toMatchObject({
+          action: "badge.updated",
+          changes: { label: { before: "Lead", after: "Captain" } },
+        });
+        await cdb.team.delete({ where: { id: "t1" } });
+        expect((await all()).slice(-2).map((e) => `${e.action} ${e.target?.id}`)).toEqual([
+          "member.deleted m1",
+          "badge.updated b1",
+        ]);
+      });
+    });
+
     it("records one event per row for a bulk update and delete", async () => {
       await raw.invoice.createMany({
         data: [

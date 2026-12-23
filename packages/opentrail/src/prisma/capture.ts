@@ -198,7 +198,7 @@ function describeModels(
 
 // ---------- rows and keys ----------
 
-function keyOf(info: ModelInfo, row: unknown): unknown[] | undefined {
+function keyOf(info: Pick<ModelInfo, "id">, row: unknown): unknown[] | undefined {
   if (!row || typeof row !== "object") return undefined;
   const key = info.id.map((f) => (row as Row)[f]);
   return key.some((v) => v === undefined || v === null) ? undefined : key;
@@ -220,14 +220,29 @@ function keyWhere(info: ModelInfo, keys: unknown[][]): Row {
   return fieldsWhere(info.id, keys);
 }
 
-function delegate(client: AnyPrisma, info: ModelInfo): AnyPrisma {
-  return client[delegateName(info.model)];
+/** The fields the app's client leaves out of every result of a model: `new PrismaClient({ omit })`. */
+function hiddenFields(client: AnyPrisma, model: string): string[] {
+  const omit: Record<string, unknown> = client._globalOmit?.[delegateName(model)] ?? {};
+  return Object.keys(omit).filter((field) => omit[field] === true);
+}
+
+/** A model's reads, for Opentrail's own use: with every field, those the app's client leaves out too. */
+function rowsOf(client: AnyPrisma, model: string): AnyPrisma {
+  const rows = client[delegateName(model)];
+  const hidden = hiddenFields(client, model);
+  if (hidden.length === 0) return rows;
+  const omit = Object.fromEntries(hidden.map((field) => [field, false]));
+  return {
+    findMany: (args: Row) => rows.findMany({ ...args, omit }),
+    findUnique: (args: Row) => rows.findUnique({ ...args, omit }),
+    count: (args: Row) => rows.count(args),
+  };
 }
 
 async function rowsByKey(scope: Scope, info: ModelInfo, keys: unknown[][]): Promise<Map<string, Row>> {
   const map = new Map<string, Row>();
   if (keys.length === 0) return map;
-  const rows: Row[] = await delegate(scope.reader, info).findMany({ where: keyWhere(info, keys) });
+  const rows: Row[] = await rowsOf(scope.reader, info.model).findMany({ where: keyWhere(info, keys) });
   for (const row of rows) {
     const key = keyOf(info, row);
     if (key) map.set(keyString(key), row);
@@ -257,7 +272,7 @@ async function rowsForKeys(scope: Scope, info: ModelInfo, keys: unknown[][]): Pr
  * Makes sure the operation returns the key fields, so Opentrail can find the row
  * again. Returns the fields it added, to take back out of the result.
  */
-function withKeys(info: ModelInfo, args: Row): { args: Row; added: string[] } {
+function withKeys(client: AnyPrisma, info: Pick<ModelInfo, "model" | "id">, args: Row): { args: Row; added: string[] } {
   const added: string[] = [];
   if (args.select && typeof args.select === "object") {
     const select = { ...(args.select as Row) };
@@ -269,17 +284,16 @@ function withKeys(info: ModelInfo, args: Row): { args: Row; added: string[] } {
     }
     return added.length > 0 ? { args: { ...args, select }, added } : { args, added };
   }
-  if (args.omit && typeof args.omit === "object") {
-    const omit = { ...(args.omit as Row) };
-    for (const f of info.id) {
-      if (omit[f]) {
-        omit[f] = false;
-        added.push(f);
-      }
+  // Left out by this call, or by the client in every call that doesn't say otherwise.
+  const hidden = Object.fromEntries(hiddenFields(client, info.model).map((f) => [f, true]));
+  const omit: Row = { ...hidden, ...(args.omit as Row | undefined) };
+  for (const f of info.id) {
+    if (omit[f]) {
+      omit[f] = false;
+      added.push(f);
     }
-    return added.length > 0 ? { args: { ...args, omit }, added } : { args, added };
   }
-  return { args, added };
+  return added.length > 0 ? { args: { ...args, omit }, added } : { args, added };
 }
 
 function strip(result: unknown, added: string[]): void {
@@ -704,7 +718,7 @@ async function readCascade(
         const keys = distinctKeys(parents, ref.to);
         if (keys.length === 0) continue;
         const where = fieldsWhere(ref.fields, keys);
-        const reader = scope.reader[delegateName(ref.model)];
+        const reader = rowsOf(scope.reader, ref.model);
         let found: Row[] = await reader.findMany({ where, take: shared.maxRows + 1 });
         if (found.length <= shared.maxRows && child) {
           const lock = lockFor(shared, ref.model, verb === "deleted" ? "delete" : "update", ref.fields);
@@ -815,7 +829,7 @@ async function followOnly(shared: Shared, scope: Scope, info: ModelInfo, operati
     ? [await findLocked(shared, scope, info, args.where, lock, operation === "upsert")].filter((r): r is Row =>
         Boolean(r),
       )
-    : await delegate(scope.reader, info).findMany({ where: args.where ?? {}, take: shared.maxRows + 1 });
+    : await rowsOf(scope.reader, info.model).findMany({ where: args.where ?? {}, take: shared.maxRows + 1 });
   if (before.length > shared.maxRows) {
     const result = await run(args);
     await writeCascade(shared, scope, info.model, sumAll(shared, kind, refs));
@@ -1024,7 +1038,7 @@ async function readLevel(
   const end = level.models.at(-1) as string;
   const info = shared.models.get(end);
   const plan: LevelPlan = { level, info, before: new Map(), summed: undefined, cascades: [] };
-  const reader = scope.reader[delegateName(end)];
+  const reader = rowsOf(scope.reader, end);
   const take = shared.maxRows + 1;
   const idOf = (row: Row) => (info ? keyString(keyOf(info, row) ?? []) : JSON.stringify(normalize(row)));
   const add = (rows: Row[]) => {
@@ -1046,7 +1060,9 @@ async function readLevel(
     const step = levels.get(level.fields.slice(0, j).join("."));
     const model = level.models[j] as string;
     for (const where of step?.brings ?? []) {
-      const brought: Row | null = await scope.reader[delegateName(model)].findUnique({ where }).catch(() => null);
+      const brought: Row | null = await rowsOf(scope.reader, model)
+        .findUnique({ where })
+        .catch(() => null);
       if (brought) add(await under(j, rowWhere(keyFieldsOf(shared, model), brought)));
     }
   }
@@ -1110,7 +1126,7 @@ async function writeLevel(shared: Shared, scope: Scope, plan: LevelPlan, top: Ro
     const topWhere = top ? rowWhere(keyFieldsOf(shared, level.models[0] as string), top) : undefined;
     const filter = plan.summed ? undefined : chainWhere(shared, level, 0, topWhere);
     const after: Row[] = filter
-      ? await delegate(scope.reader, info).findMany({ where: filter, take: shared.maxRows + 1 })
+      ? await rowsOf(scope.reader, info.model).findMany({ where: filter, take: shared.maxRows + 1 })
       : [];
     const summed =
       plan.summed ??
@@ -1182,12 +1198,14 @@ async function captureNested(
   const top: Row | undefined =
     operation === "create"
       ? undefined
-      : ((await scope.reader[delegateName(model)].findUnique({ where: args.where }).catch(() => null)) ?? undefined);
+      : ((await rowsOf(scope.reader, model)
+          .findUnique({ where: args.where })
+          .catch(() => null)) ?? undefined);
   const plans: LevelPlan[] = [];
   for (const level of followedLevels) plans.push(await readLevel(shared, scope, level, levels, top));
   // The call's row after the write: its key comes back with the result, even under a select.
-  const self = { id } as unknown as ModelInfo;
-  const k = withKeys(self, args);
+  const self = { model, id };
+  const k = withKeys(scope.reader, self, args);
   const result = await run(k.args);
   const key = id.length > 0 ? keyOf(self, result) : undefined;
   strip(result, k.added);
@@ -1201,7 +1219,7 @@ async function captureNested(
 type Run = (args: Row) => Promise<unknown>;
 
 async function captureCreate(shared: Shared, scope: Scope, info: ModelInfo, args: Row, run: Run) {
-  const k = withKeys(info, args);
+  const k = withKeys(scope.reader, info, args);
   const result = await run(k.args);
   const key = keyOf(info, result);
   strip(result, k.added);
@@ -1236,7 +1254,7 @@ async function captureCreateMany(
   const existing = known && args.skipDuplicates ? await rowsForKeys(scope, info, known) : new Map<string, Row>();
   const existed = new Set([...existing.values()].map((row) => keyString(keyOf(info, row) as unknown[])));
 
-  const k = returning ? withKeys(info, args) : { args, added: [] };
+  const k = returning ? withKeys(scope.reader, info, args) : { args, added: [] };
   const result = await run(k.args);
   const keys = returning && Array.isArray(result) ? result.map((r) => keyOf(info, r)) : undefined;
   strip(result, k.added);
@@ -1280,7 +1298,7 @@ async function captureCreateMany(
 
 async function findUnique(scope: Scope, info: ModelInfo, where: unknown): Promise<Row | null> {
   if (!where || typeof where !== "object") return null;
-  return delegate(scope.reader, info).findUnique({ where });
+  return rowsOf(scope.reader, info.model).findUnique({ where });
 }
 
 async function captureUpdate(shared: Shared, scope: Scope, info: ModelInfo, args: Row, run: Run) {
@@ -1290,7 +1308,7 @@ async function captureUpdate(shared: Shared, scope: Scope, info: ModelInfo, args
   if (!before) return run(args); // Prisma throws "record not found".
   const refs = followed(shared, info.model, "update", args.data);
   const cascade = refs.length > 0 ? await readCascade(shared, scope, "update", [before], refs) : undefined;
-  const k = withKeys(info, args);
+  const k = withKeys(scope.reader, info, args);
   const result = await run(k.args);
   const resultKey = keyOf(info, result);
   strip(result, k.added);
@@ -1318,7 +1336,7 @@ async function captureUpsert(shared: Shared, scope: Scope, info: ModelInfo, args
 }
 
 async function upsertEvents(shared: Shared, scope: Scope, info: ModelInfo, args: Row, run: Run, before: Row | null) {
-  const k = withKeys(info, args);
+  const k = withKeys(scope.reader, info, args);
   const result = await run(k.args);
   const key = keyOf(info, result) ?? (before ? keyOf(info, before) : undefined);
   strip(result, k.added);
@@ -1362,7 +1380,7 @@ async function captureMany(
   const verb: Verb = kind === "update" ? "updated" : "deleted";
   warnWithoutSchema(shared);
   const refs = followed(shared, info.model, kind, args.data);
-  let before: Row[] = await delegate(scope.reader, info).findMany({
+  let before: Row[] = await rowsOf(scope.reader, info.model).findMany({
     where: args.where ?? {},
     take: shared.maxRows + 1,
   });
@@ -1379,7 +1397,7 @@ async function captureMany(
   }
   const cascade =
     before.length > 0 && refs.length > 0 ? await readCascade(shared, scope, kind, before, refs) : undefined;
-  const k = returning ? withKeys(info, args) : { args, added: [] };
+  const k = returning ? withKeys(scope.reader, info, args) : { args, added: [] };
   const result = await run(k.args);
   strip(result, k.added);
   const unread = unreadRows(countOf(result), before.length);
