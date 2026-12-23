@@ -41,7 +41,11 @@ export interface CaptureTableOptions {
 }
 
 export interface WithAuditOptions {
-  /** Tables to capture, by database table name. `true` uses the defaults. */
+  /**
+   * Tables to capture, by database table name. `true` uses the defaults. A
+   * table in a database schema is `"crm.users"`, or just `"users"` when no
+   * other table in your Drizzle schema has that name.
+   */
   tables: Record<string, true | CaptureTableOptions>;
   /**
    * The most rows one statement records with values. Above it, Opentrail records
@@ -77,6 +81,7 @@ type KeyAction = "cascade" | "set null" | "set default" | "none";
 /** A foreign key that deletes or changes its rows when a row it points at goes or changes key. */
 interface Reference {
   table: Table;
+  /** The database name of `table`, as `tableName` gives it. */
   name: string;
   /** The foreign key's columns, with their key in the table object. */
   columns: { key: string; column: Column }[];
@@ -88,6 +93,7 @@ interface Reference {
 
 interface TableInfo {
   table: Table;
+  /** The table's database name, with its schema when it has one: `users`, `crm.users`. */
   name: string;
   target: string;
   ignore: Set<string>;
@@ -114,7 +120,9 @@ interface Shared {
   provider: DrizzleProvider;
   audit: Opentrail<AnyDrizzle>;
   maxRows: number;
-  tables: Map<string, TableInfo | null>;
+  tables: WeakMap<Table, TableInfo | null>;
+  /** The full names of the tables in the app's schema, by their name without one. */
+  fullNames: Map<string, Set<string>>;
   options: WithAuditOptions;
   /** Foreign keys that change rows, by the table they point at. Undefined without a schema. */
   references: Map<string, Reference[]> | undefined;
@@ -196,16 +204,39 @@ function keyColumns(
   return { pk, unique, autoId };
 }
 
+/** A table's name in the database without its schema, also through an alias. */
+function shortName(table: Table): string {
+  return (table as AnyDrizzle)[(Table as AnyDrizzle).Symbol.OriginalName] ?? getTableName(table);
+}
+
+/** A table's name in the database, with its schema when it has one. */
+function tableName(table: Table): string {
+  const schema: string | undefined = (table as AnyDrizzle)[(Table as AnyDrizzle).Symbol.Schema];
+  return schema ? `${schema}.${shortName(table)}` : shortName(table);
+}
+
+/** The app's options for a table: listed by its full name, or by its short one when no other table has it. */
+function optionsFor(shared: Shared, table: Table): true | CaptureTableOptions | undefined {
+  const { tables } = shared.options;
+  const name = tableName(table);
+  const short = shortName(table);
+  if (name === short || tables[name]) return tables[name];
+  const known = shared.fullNames.get(short);
+  return !known || (known.size === 1 && known.has(name)) ? tables[short] : undefined;
+}
+
 function describeTable(shared: Shared, table: Table): TableInfo | null {
-  const name = getTableName(table);
-  if (shared.tables.has(name)) return shared.tables.get(name) ?? null;
-  const opts = shared.options.tables[name];
+  // By the table object, not its name: an alias has columns of its own.
+  const memo = shared.tables.get(table);
+  if (memo !== undefined) return memo;
+  const name = tableName(table);
+  const opts = optionsFor(shared, table);
   if (!opts) {
-    shared.tables.set(name, null);
+    shared.tables.set(table, null);
     return null;
   }
   const o: CaptureTableOptions = opts === true ? {} : opts;
-  const target = o.target ?? singularTarget(name);
+  const target = o.target ?? singularTarget(shortName(table));
   if (!SEGMENT_PATTERN.test(target)) {
     throw new OpentrailError(
       "CONFIG",
@@ -228,7 +259,7 @@ function describeTable(shared: Shared, table: Table): TableInfo | null {
     redact: tableNameRedactor(shared.audit.options.redact, name, target, resolveSecret(shared.audit.options.secret)),
     captured: true,
   };
-  shared.tables.set(name, info);
+  shared.tables.set(table, info);
   return info;
 }
 
@@ -249,12 +280,12 @@ function keyAction(value: unknown): KeyAction {
   return value === "cascade" || value === "set null" || value === "set default" ? value : "none";
 }
 
+function schemaTables(schema: Record<string, unknown> | undefined): Set<Table> {
+  return new Set(Object.values(schema ?? {}).filter((v): v is Table => is(v, Table)));
+}
+
 /** The foreign keys in the schema that delete or change rows, by the table they point at. */
-function readReferences(
-  provider: DrizzleProvider,
-  schema: Record<string, unknown> | undefined,
-): Map<string, Reference[]> | undefined {
-  const tables = new Set(Object.values(schema ?? {}).filter((v): v is Table => is(v, Table)));
+function readReferences(provider: DrizzleProvider, tables: Set<Table>): Map<string, Reference[]> | undefined {
   if (tables.size === 0) return undefined;
   const out = new Map<string, Reference[]>();
   for (const table of tables) {
@@ -268,11 +299,11 @@ function readReferences(
       const columns = (ref.columns as Column[]).map((c) => own.get(c.name));
       const referenced = (ref.foreignColumns as Column[]).map((c) => theirs.get(c.name));
       if (columns.some((c) => !c) || referenced.some((c) => !c)) continue;
-      const parent = getTableName(ref.foreignTable);
+      const parent = tableName(ref.foreignTable);
       const list = out.get(parent) ?? [];
       list.push({
         table,
-        name: getTableName(table),
+        name: tableName(table),
         columns: columns as Reference["columns"],
         referenced: referenced as Reference["referenced"],
         onDelete,
@@ -358,7 +389,7 @@ function otherTable(shared: Shared, table: Table): TableInfo {
   const { pk, unique, autoId } = keyColumns(shared, table);
   return {
     table,
-    name: getTableName(table),
+    name: tableName(table),
     target: "",
     ignore: new Set(),
     label: undefined,
@@ -376,7 +407,7 @@ function infoFor(shared: Shared, table: Table, kind: "insert" | "update" | "dele
   if (info) return info;
   // An insert changes other rows only as an upsert's update.
   const change: Change = kind === "delete" ? { kind } : { kind: "update" };
-  return reaches(shared, getTableName(table), change) ? otherTable(shared, table) : null;
+  return reaches(shared, tableName(table), change) ? otherTable(shared, table) : null;
 }
 
 function warnWithoutSchema(shared: Shared, info: TableInfo): void {
@@ -1612,13 +1643,20 @@ export function withAudit<TDb extends object>(db: TDb, audit: Opentrail<AnyDrizz
     throw new OpentrailError("CONFIG", "withAudit needs at least one table in `tables`.");
   }
   const provider = detectProvider(db);
+  const tables = schemaTables(options.schema ?? (db as AnyDrizzle)._?.fullSchema);
+  const fullNames = new Map<string, Set<string>>();
+  for (const table of tables) {
+    const short = shortName(table);
+    fullNames.set(short, (fullNames.get(short) ?? new Set()).add(tableName(table)));
+  }
   const shared: Shared = {
     provider,
     audit,
     maxRows,
-    tables: new Map(),
+    tables: new WeakMap(),
+    fullNames,
     options,
-    references: readReferences(provider, options.schema ?? (db as AnyDrizzle)._?.fullSchema),
+    references: readReferences(provider, tables),
     reaches: new Map(),
     warnedNoSchema: false,
     warnedNoTransaction: false,
