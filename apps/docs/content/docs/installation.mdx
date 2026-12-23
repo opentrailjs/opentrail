@@ -18,6 +18,8 @@ Add Opentrail to your project:
 
 One package holds everything. Your ORM, React, Better Auth and your framework are peer dependencies, so Opentrail uses the versions your app already has. If your client and server are separate projects, install it in both.
 
+No ORM in your app yet? Set one up first: [Drizzle](/docs/drizzle#new-to-drizzle), [Prisma](/docs/prisma#new-to-prisma) or [Kysely](/docs/kysely#new-to-kysely).
+
 </Step>
 
 <Step>
@@ -76,7 +78,7 @@ export const audit = opentrail({
 });
 ```
 
-The adapter reads the database from `db`, so there is nothing more to set. See [Drizzle](/docs/drizzle).
+The adapter reads the database from `db`, so there is nothing more to set. Not using Drizzle yet? [Set it up](/docs/drizzle#new-to-drizzle).
 
 </Tab>
 
@@ -92,7 +94,7 @@ export const audit = opentrail({
 });
 ```
 
-Prisma 7, with the `prisma-client` generator and a driver adapter. See [Prisma](/docs/prisma).
+It works with Prisma 7, the `prisma-client` generator and a driver adapter. Not using Prisma yet? [Set it up](/docs/prisma#new-to-prisma).
 
 </Tab>
 
@@ -108,20 +110,7 @@ export const audit = opentrail({
 });
 ```
 
-No ORM yet? Kysely is the lightest way in. With Postgres:
-
-<Install packages="kysely pg" />
-
-```ts title="db/index.ts"
-import { Kysely, PostgresDialect } from "kysely";
-import { Pool } from "pg";
-
-export const db = new Kysely({
-  dialect: new PostgresDialect({ pool: new Pool({ connectionString: process.env.DATABASE_URL }) }),
-});
-```
-
-See [Kysely](/docs/kysely) for MySQL, SQLite and SQL Server.
+Not using Kysely yet? [Set it up](/docs/kysely#new-to-kysely), for Postgres, MySQL, SQLite or SQL Server.
 
 </Tab>
 
@@ -381,4 +370,4 @@ Add Opentrail audit logs to this app. Read https://opentrail.dev/llms-full.txt f
 Don't log passwords or tokens by hand; Opentrail redacts them anyway. Ask before changing auth code.
 ```
 
-Every page of these docs is also available as Markdown: add `.md` to the address under `/llms.mdx`, or use the copy button at the top of the page. [`/llms.txt`](/llms.txt) lists them all.
+Every page of these docs is also available as Markdown: add `.md` to the address under `/llms.mdx`, or use the copy button at the top of the page. [llms.txt](https://opentrail.dev/llms.txt) lists them all.

@@ -6,6 +6,86 @@ icon: Database
 
 Works with Prisma 7 on Postgres, MySQL and SQLite, with the `prisma-client` generator and a driver adapter.
 
+## Install
+
+<Install packages="opentrail" />
+
+If your app already uses Prisma 7, go on to [Connect your database](#connect-your-database).
+
+### New to Prisma?
+
+Install version 7 of each package. The `prisma` command is at version 8 already and the client isn't, so without `@7` you get two versions that don't work together:
+
+<Tabs groupId="database" persist items={["Postgres", "MySQL", "SQLite"]}>
+<Tab value="Postgres">
+
+<Install packages="@prisma/client@7 @prisma/adapter-pg@7 dotenv" />
+
+<Install dev packages="prisma@7" />
+
+<Run command="prisma init --datasource-provider postgresql --output ../generated/prisma" />
+
+This creates `prisma/schema.prisma` and `.env`. Put your database's address in `DATABASE_URL` in `.env`, and create the client:
+
+```ts title="lib/prisma.ts"
+import "dotenv/config";
+import { PrismaPg } from "@prisma/adapter-pg";
+import { PrismaClient } from "../generated/prisma/client";
+
+const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL });
+
+export const prisma = new PrismaClient({ adapter });
+```
+
+</Tab>
+<Tab value="MySQL">
+
+<Install packages="@prisma/client@7 @prisma/adapter-mariadb@7 dotenv" />
+
+<Install dev packages="prisma@7" />
+
+<Run command="prisma init --datasource-provider mysql --output ../generated/prisma" />
+
+This creates `prisma/schema.prisma` and `.env`. Put your database's address in `DATABASE_URL` in `.env`, and create the client:
+
+```ts title="lib/prisma.ts"
+import "dotenv/config";
+import { PrismaMariaDb } from "@prisma/adapter-mariadb";
+import { PrismaClient } from "../generated/prisma/client";
+
+const adapter = new PrismaMariaDb(process.env.DATABASE_URL!);
+
+export const prisma = new PrismaClient({ adapter });
+```
+
+</Tab>
+<Tab value="SQLite">
+
+<Install packages="@prisma/client@7 @prisma/adapter-better-sqlite3@7 dotenv" />
+
+<Install dev packages="prisma@7" />
+
+<Run command="prisma init --datasource-provider sqlite --output ../generated/prisma" />
+
+This creates `prisma/schema.prisma` and `.env`, with `DATABASE_URL="file:./dev.db"`. Create the client:
+
+```ts title="lib/prisma.ts"
+import "dotenv/config";
+import { PrismaBetterSqlite3 } from "@prisma/adapter-better-sqlite3";
+import { PrismaClient } from "../generated/prisma/client";
+
+const adapter = new PrismaBetterSqlite3({ url: process.env.DATABASE_URL! });
+
+export const prisma = new PrismaClient({ adapter });
+```
+
+</Tab>
+</Tabs>
+
+Add your own models to `prisma/schema.prisma`, and generate the client once, so the file it imports is there:
+
+<Run command="prisma generate" />
+
 ## Connect your database
 
 Pass your Prisma client to the adapter. It reads from it which database you use:

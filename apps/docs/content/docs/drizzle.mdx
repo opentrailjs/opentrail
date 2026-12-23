@@ -6,6 +6,96 @@ icon: Database
 
 Works with Postgres, MySQL and SQLite, on `drizzle-orm` 0.40 or later.
 
+## Install
+
+<Install packages="opentrail" />
+
+If your app already uses Drizzle, go on to [Connect your database](#connect-your-database).
+
+### New to Drizzle?
+
+Install it with the driver for your database, and create the connection:
+
+<Tabs groupId="database" persist items={["Postgres", "MySQL", "SQLite"]}>
+<Tab value="Postgres">
+
+<Install packages="drizzle-orm pg dotenv" />
+
+<Install dev packages="drizzle-kit @types/pg" />
+
+```ts title="db/index.ts"
+import "dotenv/config";
+import { drizzle } from "drizzle-orm/node-postgres";
+
+export const db = drizzle(process.env.DATABASE_URL!);
+```
+
+```ts title="drizzle.config.ts"
+import "dotenv/config";
+import { defineConfig } from "drizzle-kit";
+
+export default defineConfig({
+  dialect: "postgresql",
+  schema: ["./db/schema.ts"],
+  dbCredentials: { url: process.env.DATABASE_URL! },
+});
+```
+
+</Tab>
+<Tab value="MySQL">
+
+<Install packages="drizzle-orm mysql2 dotenv" />
+
+<Install dev packages="drizzle-kit" />
+
+```ts title="db/index.ts"
+import "dotenv/config";
+import { drizzle } from "drizzle-orm/mysql2";
+
+export const db = drizzle(process.env.DATABASE_URL!);
+```
+
+```ts title="drizzle.config.ts"
+import "dotenv/config";
+import { defineConfig } from "drizzle-kit";
+
+export default defineConfig({
+  dialect: "mysql",
+  schema: ["./db/schema.ts"],
+  dbCredentials: { url: process.env.DATABASE_URL! },
+});
+```
+
+</Tab>
+<Tab value="SQLite">
+
+<Install packages="drizzle-orm @libsql/client dotenv" />
+
+<Install dev packages="drizzle-kit" />
+
+```ts title="db/index.ts"
+import "dotenv/config";
+import { drizzle } from "drizzle-orm/libsql";
+
+export const db = drizzle(process.env.DATABASE_URL!); // such as file:local.db
+```
+
+```ts title="drizzle.config.ts"
+import "dotenv/config";
+import { defineConfig } from "drizzle-kit";
+
+export default defineConfig({
+  dialect: "turso",
+  schema: ["./db/schema.ts"],
+  dbCredentials: { url: process.env.DATABASE_URL! },
+});
+```
+
+</Tab>
+</Tabs>
+
+Put your database's address in `DATABASE_URL` in `.env`, and your own tables in `db/schema.ts`.
+
 ## Connect your database
 
 Pass your Drizzle instance to the adapter. It reads from it which database you use:
