@@ -112,6 +112,19 @@ describe("auditTool", () => {
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('the "bad" tool call'), expect.any(Error));
   });
 
+  it("logs only the reason when the database refuses the event", async () => {
+    const logger = { warn: vi.fn() };
+    const database = {
+      ...memoryAdapter(),
+      insert: async () => {
+        throw Object.assign(new Error("disk full"), { detail: "Failing row contains (Sara Private)" });
+      },
+    };
+    const audit = opentrail({ database, onError: "throw", logger });
+    await expect(auditTool(audit, "ok", () => "done", { agent: bot })({})).resolves.toBe("done");
+    expect(logger.warn.mock.calls).toEqual([['[opentrail] Could not record the "ok" tool call.', "disk full"]]);
+  });
+
   it("names actions per tool, adds a target and metadata, and can leave out arguments", async () => {
     const audit = opentrail({
       database: memoryAdapter(),

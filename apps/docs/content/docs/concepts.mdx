@@ -148,7 +148,7 @@ const abebe = await audit.query({ actor: { id: "u_abebe", includeOnBehalfOf: tru
 
 ## Errors and transactions
 
-An audit write should not take your app down, so by default a failed write logs a warning and the request goes on. Two ways to make it strict:
+An audit write should not take your app down, so by default a failed write logs a warning and the request goes on. The warning names the action and says why the write failed, and leaves out what was in the event. Two ways to make it strict:
 
 - `onError: "throw"` on `opentrail()` makes every failed write throw.
 - `audit.log(event, { tx })` writes in your transaction. The event commits or rolls back with the change, and a failed write throws.

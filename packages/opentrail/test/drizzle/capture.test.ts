@@ -538,8 +538,7 @@ for (const target of testDatabases) {
       await downDb.insert(schema.invoices).values(newInvoice());
       expect(await raw.select().from(schema.invoices)).toHaveLength(1);
       expect(warn).toHaveBeenCalledWith(
-        "[opentrail] Failed to write audit event.",
-        expect.objectContaining({ message: "database down" }),
+        '[opentrail] Failed to write audit event. Not stored: "invoice.created". Reason: database down',
       );
     });
 
