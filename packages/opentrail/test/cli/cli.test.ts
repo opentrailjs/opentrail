@@ -932,6 +932,30 @@ export const audit = opentrail({ database, secret: "a-personal-data-secret-of-32
     expect(again.stdout.join("")).toContain("was already erased");
   });
 
+  it("refuses an option the command doesn't have, before it does anything", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    writeFileSync(join(cwd, "audit.mjs"), config);
+    const { audit } = await import(join(cwd, "audit.mjs"));
+    await audit.log({ action: "user.updated", actor: { type: "user", id: "user_1", name: "Ada" } });
+    // It would erase for good, though a rehearsal was asked for.
+    const t = io(cwd);
+    expect(await run(["erase", "user_1", "--config", "audit.mjs", "--dry-run", "--yes"], t)).toBe(1);
+    expect(t.stderr.join("")).toContain("opentrail erase has no --dry-run option.");
+    expect(t.stderr.join("")).toContain("--config, --yes, --reason, --ignore-holds");
+    expect((await audit.query()).events[0].actor.name).toBe("Ada");
+    const cases: [argv: string[], message: string][] = [
+      [["verify", "--from", "2026-01-01"], "opentrail verify has no --from option."],
+      [["migrate", "--table", "events"], "opentrail migrate has no --table option."],
+      [["secret", "--json"], "opentrail secret has no --json option. It takes none."],
+      [["prune", "org_1", "--yes"], 'opentrail prune doesn\'t take "org_1".'],
+    ];
+    for (const [argv, message] of cases) {
+      const other = io(cwd);
+      expect(await run(argv, other), argv.join(" ")).toBe(1);
+      expect(other.stderr.join(""), argv.join(" ")).toContain(message);
+    }
+  });
+
   it("needs the personalData option", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
     writeFileSync(join(cwd, "plain.mjs"), "export const audit = { log() {}, options: {} };\n");
