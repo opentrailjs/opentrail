@@ -51,8 +51,9 @@ export interface OpentrailSink {
   /**
    * Sends one batch. Delivery is at least once: the same event can arrive
    * twice, so receivers should drop an event id they have already seen.
+   * `signal` aborts after `timeout`: pass it to `fetch`, for example.
    */
-  send(events: AuditEvent[], info: { attempt: number }): Promise<void>;
+  send(events: AuditEvent[], info: { attempt: number; signal: AbortSignal }): Promise<void>;
   /** Most events per batch. Default 100. */
   batchSize?: number;
   /**
@@ -61,6 +62,12 @@ export interface OpentrailSink {
    * The report counts the events held in `held`. Default `0`: send at once.
    */
   maxWait?: Duration;
+  /**
+   * How long one `send` may take. After that its `signal` aborts, and the
+   * batch counts as failed and is sent again later. Default `"2m"`. `0` sets
+   * no limit, for a `send` that limits its own requests.
+   */
+  timeout?: Duration;
   /**
    * Where a new sink starts: every event already in the table, or only
    * events from about now on. Default `"beginning"`.
@@ -123,8 +130,14 @@ export interface OpentrailPlugin {
   /** Makes the plugin a sink: stored events are sent out by `audit.deliver()`. The plugin id names the sink. */
   sink?: OpentrailSink;
   hooks?: {
-    /** Runs before the write, in list order. Return a changed event, or `null` to drop it. */
-    before?: (event: AuditEvent, ctx: OpentrailContext) => AuditEvent | null | Promise<AuditEvent | null>;
+    /**
+     * Runs before the write, in list order. Return a changed event, or `null`
+     * to drop it. Returning nothing keeps the event you were given.
+     */
+    before?: (
+      event: AuditEvent,
+      ctx: OpentrailContext,
+    ) => AuditEvent | null | undefined | Promise<AuditEvent | null | undefined>;
     /**
      * Runs after the write, even inside a transaction that may still roll
      * back. Errors are logged and never reach the caller. To send events

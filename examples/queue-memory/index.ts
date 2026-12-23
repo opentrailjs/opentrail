@@ -36,9 +36,11 @@ await audit.withContext(
     source: "api",
   },
   async () => {
-    const invoice = { type: "invoice", id: "inv_1", name: "INV-001" };
-    await audit.log({ action: "invoice.payment_requested", target: invoice });
-    queue.push({ headers: await audit.contextHeaders(), body: { invoiceId: invoice.id } });
+    await audit.log({
+      action: "invoice.payment_requested",
+      target: { type: "invoice", id: "inv_1", name: "INV-001" },
+    });
+    queue.push({ headers: await audit.contextHeaders(), body: { invoiceId: "inv_1" } });
   },
 );
 

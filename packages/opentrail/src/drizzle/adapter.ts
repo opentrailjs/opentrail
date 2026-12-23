@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNull, lt, lte, or, type SQL, sql } from "drizzle-orm";
 import { checkMaxParameters, chunks } from "../adapter";
+import { readById } from "../feed-order";
 import { TABLE_NAME_PATTERN } from "../identifier";
 import {
   type AdapterOptions,
@@ -13,7 +14,7 @@ import {
   SEARCH_FIELDS,
   searchPattern,
 } from "../index";
-import { type AnyDrizzle, detectProvider } from "./dialect";
+import { type AnyDrizzle, detectProvider, primaryOf } from "./dialect";
 import { pluginTable } from "./fields";
 import { generateDrizzleSchema } from "./generate";
 import { auditTable, type DrizzleProvider } from "./schema";
@@ -52,7 +53,8 @@ const MAX_PARAMETERS: Record<DrizzleProvider, number> = { pg: 65535, mysql: 6553
  * export const audit = opentrail({ database: drizzleAdapter(db, { provider: "pg" }) });
  * ```
  */
-export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = {}): OpentrailAdapter {
+export function drizzleAdapter(database: AnyDrizzle, options: DrizzleAdapterOptions = {}): OpentrailAdapter {
+  const db = primaryOf(database);
   const provider = detectProvider(db, options.provider);
   const tableName = options.tableName ?? "audit_event";
   if (!TABLE_NAME_PATTERN.test(tableName)) {
@@ -158,11 +160,17 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
         where.push(lte(table.occurredAt, new Date(idTimestamp(q.cursor))));
         where.push(lt(table.id, q.cursor));
       }
+      const ids = readById(q);
+      // Drizzle makes a descending Postgres index with NULLS LAST, while DESC alone means nulls first:
+      // sorted that way, the database can't use the index and sorts every event of the organization.
+      const newestFirst = provider === "pg" ? sql`${table.occurredAt} desc nulls last` : desc(table.occurredAt);
+      if (ids?.from !== undefined) where.push(gte(table.id, ids.from));
+      if (ids?.before !== undefined) where.push(lt(table.id, ids.before));
       return db
         .select(events())
         .from(table)
         .where(and(...where))
-        .orderBy(desc(table.occurredAt), desc(table.id))
+        .orderBy(...(ids ? [] : [newestFirst]), desc(table.id))
         .limit(q.limit);
     },
     async get(id) {
@@ -179,16 +187,11 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
       pluginTables.clear();
     },
     async readAfter({ after, limit }) {
-      const where: SQL[] = [];
-      if (after !== undefined) {
-        // The time bound lets the database start from the time indexes as well as the primary key.
-        where.push(gte(table.occurredAt, new Date(idTimestamp(after))));
-        where.push(gt(table.id, after));
-      }
+      // By id alone: a time bound would leave out a row whose time isn't the one in its id, so verify() would never see it.
       return db
         .select(events())
         .from(table)
-        .where(where.length > 0 ? and(...where) : undefined)
+        .where(after === undefined ? undefined : gt(table.id, after))
         .orderBy(asc(table.id))
         .limit(limit);
     },

@@ -1,3 +1,4 @@
+import { CamelCasePlugin } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { appendOnlyGuard } from "../../src/guard";
 import { idTimestamp, minIdAt } from "../../src/id";
@@ -13,6 +14,7 @@ import { opentrailSchema } from "../../src/schema";
 import type { AuditEvent } from "../../src/types";
 import { RENAMED_CHECKS, RENAMED_EVENT_FIELDS, renamedOptions, renamedTables } from "../core/column-checks";
 import { checkDeadLetters, skippingSink } from "../core/dead-letter-checks";
+import { checkHoldGuard } from "../core/hold-guard-checks";
 import { checkJsonNull, checkJsonValues, notesPlugin } from "../core/json-checks";
 import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
 import { oldEvents } from "../core/old-events";
@@ -65,6 +67,7 @@ const TABLES = [
   "k_event_no_truncate",
   "k_checkpoint_no_truncate",
   "k_retention_no_truncate",
+  "k_hold_no_truncate",
   "audit_event",
   "team_audit",
   "k_event",
@@ -127,6 +130,51 @@ for (const target of kyselyDatabases) {
   };
   const q = (name: string) =>
     target.provider === "mysql" ? `\`${name}\`` : target.provider === "mssql" ? `[${name}]` : `"${name}"`;
+
+  describe(`migrate with Kysely on ${target.name}`, () => {
+    it("works on a db with CamelCasePlugin", async () => {
+      const { db, drop } = await connect();
+      await drop(["k_event"]);
+      const database = kyselyAdapter(db.withPlugin(new CamelCasePlugin()), { tableName: "k_event" });
+      const audit = opentrail({ database, onError: "throw" });
+      await (await database.schema?.migrate?.())?.run();
+      expect((await database.schema?.migrate?.())?.statements).toEqual([]);
+      const metadata = { snake_key: 1, camelKey: { a_b: 2 } };
+      await audit.log({ action: "invoice.sent", target: { type: "invoice", id: "i1" }, metadata, idempotencyKey: "k" });
+      const [event] = (await audit.query({})).events;
+      expect(event).toMatchObject({ target: { type: "invoice", id: "i1" }, metadata, idempotencyKey: "k" });
+      expect(event?.occurredAt).toBeInstanceOf(Date);
+    });
+
+    it.skipIf(target.provider !== "pg" && target.provider !== "mssql")(
+      "looks at the table the app's queries reach, not one of the same name in another schema",
+      async () => {
+        const { db, drop, exec } = await connect();
+        await drop(["k_event"]);
+        await exec(`DROP TABLE IF EXISTS other_app.k_event`).catch(() => {});
+        await exec("CREATE SCHEMA other_app").catch(() => {});
+        await exec("CREATE TABLE other_app.k_event (id varchar(64) PRIMARY KEY)");
+        await exec(`CREATE INDEX k_event_occurred_at_idx ON other_app.k_event (id)`);
+        try {
+          const database = kyselyAdapter(db, { tableName: "k_event" });
+          const plan = await database.schema?.migrate?.();
+          expect(plan?.statements[0]).toMatch(/^CREATE TABLE/);
+          await plan?.run();
+          await opentrail({ database, onError: "throw" }).log({ action: "invoice.sent" });
+          expect((await database.schema?.migrate?.())?.statements).toEqual([]);
+        } finally {
+          await exec("DROP TABLE other_app.k_event");
+          await exec("DROP SCHEMA other_app");
+        }
+      },
+    );
+
+    it("says so when the db writes to a schema of its own", async () => {
+      const { db } = await connect();
+      const database = kyselyAdapter(db.withSchema("audit"), { tableName: "k_event" });
+      await expect(database.schema?.migrate?.()).rejects.toThrow(/withSchema\("audit"\)/);
+    });
+  });
 
   describe(`renamed columns with Kysely on ${target.name}`, () => {
     // SQL Server's guard adds a table with a foreign key to each guarded one: those go first.
@@ -368,7 +416,7 @@ for (const target of kyselyDatabases) {
       await audit.log({ action: "invoice.updated", fields: { score: 9 } });
       await sleep(5);
       expect((await audit.checkpoint()).created.map((c) => c.seq)).toEqual([2]);
-      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 5, accepted: 1 });
+      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 6, accepted: 1 });
     });
 
     it("locks one person's data, erases it, and verify still passes", async () => {
@@ -449,6 +497,12 @@ for (const target of kyselyDatabases) {
       expect(await audit.get(old[4]?.id as string)).not.toBeNull();
       const csv = await new Response(await audit.export({ format: "csv" })).text();
       expect(csv.trim().split("\r\n").length).toBeGreaterThan(3);
+    });
+
+    it("lets a legal hold be released and nothing else under the guard", async () => {
+      const audit = await fresh({ retention: { keep: "365d", holdTableName: "k_hold" } }, "k_event");
+      await runGuard(appendOnlyGuard({ provider: target.provider, tableName: "k_event", holdTable: "k_hold" }));
+      await checkHoldGuard(audit, (await connect()).exec, "k_hold", target.provider);
     });
 
     it("creates the indexes and the guard of a table with a long name", async () => {

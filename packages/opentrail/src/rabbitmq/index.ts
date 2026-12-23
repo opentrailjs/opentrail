@@ -250,6 +250,12 @@ export interface RabbitSinkOptions {
   timeout?: Duration;
   /** Waits between tries after a failure. Default 1s, doubling up to 5m. */
   retry?: { base?: Duration; max?: Duration };
+  /**
+   * What to do with an event the receiver refuses for good. `"stop"`, the
+   * default, keeps trying it and holds the events after it; `"skip"` keeps a
+   * dead letter (see `audit.deadLetters()`) and goes on.
+   */
+  onRejected?: "stop" | "skip";
 }
 
 const encoder = new TextEncoder();
@@ -320,8 +326,11 @@ export function rabbitSink(options: RabbitSinkOptions): OpentrailPlugin {
     id: options.id ?? "rabbitmq",
     sink: {
       batchSize: options.batchSize ?? 100,
+      // Every request has its own limit, `timeout`.
+      timeout: 0,
       startFrom: options.startFrom,
       retry: options.retry,
+      onRejected: options.onRejected,
       async send(events) {
         if (closed) {
           throw new Error(

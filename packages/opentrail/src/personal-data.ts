@@ -34,6 +34,11 @@ const REWRAP_PAGE = 200;
 const MAX_CACHED_KEYS = 10_000;
 /** A whole token: prefix, key id, then the IV and ciphertext (empty once erased at write). */
 const TOKEN = /^ote1\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]*$/;
+/**
+ * Put before plain text that starts like a token, so a name someone chose
+ * can't read as encrypted, or as erased. No key id is this short.
+ */
+const PLAIN_PREFIX = "ote1.~.";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -43,8 +48,9 @@ export interface EraseOptions {
   reason?: string;
   /**
    * Erase even when an active legal hold names this person, or covers an
-   * event with them as the actor or target. Without it, `erase()` throws,
-   * because a hold means the data must be kept for a legal claim.
+   * event they did, that is about them, or done on their behalf. Without it,
+   * `erase()` throws, because a hold means the data must be kept for a legal
+   * claim.
    */
   ignoreHolds?: boolean;
 }
@@ -71,7 +77,7 @@ interface Deps {
   config: PersonalDataConfig;
   ensureInit(): Promise<void>;
   logger: Logger;
-  /** Active legal holds, when retention is on. */
+  /** Active legal holds, when retention is on. Throws when one was removed or ended without a trace. */
   holds?: () => Promise<LegalHold[]>;
   /** Logs the `personal_data.erased` event. */
   log(event: {
@@ -105,6 +111,20 @@ function isJsonToken(value: unknown): value is { [JSON_KEY]: string } {
   return keys.length === 1 && keys[0] === JSON_KEY && isToken((value as Record<string, unknown>)[JSON_KEY]);
 }
 
+const escapePlain = (value: string) => (value.startsWith(TOKEN_PREFIX) ? PLAIN_PREFIX + value : value);
+const unescapePlain = (value: string) => (value.startsWith(PLAIN_PREFIX) ? value.slice(PLAIN_PREFIX.length) : value);
+
+/** Changes the texts of an event that could be taken for a token, in place. */
+function mapPlain(event: AuditEvent, change: (value: string) => string): void {
+  const { actor, target, context, metadata } = event;
+  if (actor.name !== undefined) actor.name = change(actor.name);
+  if (target?.name !== undefined) target.name = change(target.name);
+  if (context?.ip !== undefined) context.ip = change(context.ip);
+  if (context?.userAgent !== undefined) context.userAgent = change(context.userAgent);
+  const text = metadata?.[JSON_KEY];
+  if (typeof text === "string") event.metadata = { ...metadata, [JSON_KEY]: change(text) };
+}
+
 /** Splits a token into its key id and its IV and ciphertext. An erased token has no payload. */
 function parseToken(token: string): { keyId: string; payload: string } | null {
   const rest = token.slice(TOKEN_PREFIX.length);
@@ -122,6 +142,17 @@ export function hasEncryptedParts(event: AuditEvent): boolean {
   }
   if (isJsonToken(event.metadata)) return true;
   return Object.values(event.changes ?? {}).some((v) => isToken(v));
+}
+
+/** True when the event holds an encrypted value, or plain text `encrypt` marked. */
+function startsLikeToken(event: AuditEvent): boolean {
+  const { actor, target, context, metadata } = event;
+  return (
+    hasEncryptedParts(event) ||
+    [actor.name, target?.name, context?.ip, context?.userAgent, metadata?.[JSON_KEY]].some(
+      (v) => typeof v === "string" && v.startsWith(PLAIN_PREFIX),
+    )
+  );
 }
 
 export function createPersonalData(deps: Deps) {
@@ -393,6 +424,7 @@ export function createPersonalData(deps: Deps) {
         ...(event.context ? { context: { ...event.context } } : {}),
         ...(event.changes ? { changes: { ...event.changes } } : {}),
       };
+      mapPlain(sealed, escapePlain);
       for (const part of ["actor", "target"] as const) {
         const subject = subjects[part];
         if (subject === undefined || subject === null) continue;
@@ -434,7 +466,7 @@ export function createPersonalData(deps: Deps) {
    * and `event.erased` names the parts. `tx` reads keys inside the caller's transaction.
    */
   async function decrypt<E extends AuditEvent>(events: E[], tx?: unknown): Promise<E[]> {
-    if (!events.some(hasEncryptedParts)) return events;
+    if (!events.some(startsLikeToken)) return events;
     const keys = new Map<string, Promise<KeyState | null>>();
     const keyFor = (keyId: string) => {
       let pending = keys.get(keyId);
@@ -446,7 +478,7 @@ export function createPersonalData(deps: Deps) {
     };
     const out: E[] = [];
     for (const event of events) {
-      if (!hasEncryptedParts(event)) {
+      if (!startsLikeToken(event)) {
         out.push(event);
         continue;
       }
@@ -457,6 +489,7 @@ export function createPersonalData(deps: Deps) {
         ...(event.context ? { context: { ...event.context } } : {}),
         ...(event.changes ? { changes: { ...event.changes } } : {}),
       };
+      mapPlain(opened, unescapePlain);
       const erased = new Set<PersonalPart>(event.erased ?? []);
       const read = async (slot: string, part: PersonalPart, token: string) => {
         const parsed = parseToken(token);
@@ -498,8 +531,9 @@ export function createPersonalData(deps: Deps) {
 
   /**
    * Erases one person: their key is emptied, so the personal parts of every
-   * event about them can never be read again, wherever a copy of the
-   * ciphertext is. The events stay, unchanged, so `verify()` still passes.
+   * event about them can't be read again, wherever a copy of the ciphertext
+   * is. Only a backup of the key table from before still can. The events
+   * stay, unchanged, so `verify()` still passes.
    */
   async function erase(subjectId: string, opts: EraseOptions = {}): Promise<EraseResult> {
     await deps.ensureInit();
@@ -559,11 +593,12 @@ export function createPersonalData(deps: Deps) {
   }
 
   /**
-   * The first active hold that names the subject, or covers an event with
-   * them as the actor or target. Each hold becomes a query with its own
-   * filters plus the subject's id, so the database does the matching and
-   * only one event per hold and part is read. Events whose subject
-   * `personalData.subjects` takes from elsewhere, such as `onBehalfOf`, aren't found this way.
+   * The first active hold that names the subject, or covers an event they
+   * did, that is about them, or done on their behalf. Each hold becomes a
+   * query with its own filters plus the subject's id, so the database does the
+   * matching and only one event per query is read. Events whose subject
+   * `personalData.subjects` takes from elsewhere, such as `metadata`, aren't
+   * found this way.
    */
   async function holdOn(subjectId: string, holds: LegalHold[]): Promise<LegalHold | undefined> {
     const named = holds.find((h) => h.actor?.id === subjectId || h.target?.id === subjectId);
@@ -582,6 +617,8 @@ export function createPersonalData(deps: Deps) {
       const asTarget = actor ? { ...q, actorId: actor.id } : q;
       if (!target?.id && (await deps.adapter.query({ ...asTarget, targetId: subjectId })).events.length > 0)
         return hold;
+      const forThem = { ...asActor, ...asTarget, onBehalfOf: subjectId };
+      if ((await deps.adapter.query(forThem)).events.length > 0) return hold;
     }
     return undefined;
   }

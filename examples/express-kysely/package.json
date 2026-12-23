@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "start": "node index.ts",
-    "example": "node index.ts"
+    "example": "node index.ts",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "opentrail": "workspace:*",
@@ -17,6 +18,8 @@
     "tedious": "^20.6.0"
   },
   "devDependencies": {
-    "@types/express": "^5.0.6"
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/express": "^5.0.6",
+    "@types/pg": "^8.23.1"
   }
 }

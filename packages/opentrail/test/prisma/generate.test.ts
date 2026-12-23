@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { generatePrismaModel, modelNameFor } from "../../src/prisma/generate";
-import { backField, readModelKeys, readRelationFields, readRelations } from "../../src/prisma/schema";
+import {
+  backField,
+  readEnumValues,
+  readKeyFields,
+  readModelKeys,
+  readRelationFields,
+  readRelations,
+} from "../../src/prisma/schema";
 
 // The generated model is also the one the adapter tests run against: test/setup/prepare.ts
 // puts it in each test schema and creates the tables from it with `prisma migrate diff`.
@@ -72,6 +79,43 @@ model Loose {
     expect(readModelKeys(schema, "Customer")).toEqual({ id: ["email"], table: "Customer" });
     expect(readModelKeys(schema, "Pair")).toEqual({ id: ["a", "b"], table: "Pair" });
     expect(readModelKeys(schema, "Loose")).toEqual({ id: [], table: "Loose" });
+  });
+
+  it("reads a key's fields wherever they are among its arguments", () => {
+    const model = (attribute: string) =>
+      `model Seat {\n  code String @unique\n  row String\n  no Int\n  ${attribute}\n}`;
+    for (const attribute of [
+      '@@id(name: "place", fields: [row, no])',
+      '@@id(map: "pk[seat](row)", fields: [row, no])',
+      '@@id([row, no], name: "place")',
+      "@@id([row(length: 100, sort: Desc), no(sort: Desc)])",
+    ]) {
+      expect(readModelKeys(model(attribute), "Seat"), attribute).toEqual({ id: ["row", "no"], table: "Seat" });
+      expect([...readKeyFields(model(attribute), "Seat")], attribute).toEqual(["code", "row", "no"]);
+    }
+  });
+
+  it("finds the database's names for enum values", () => {
+    const enums = readEnumValues(`
+enum Plan {
+  FREE // the default
+  PRO  @map("pro-2024") /// was "pro"
+  @@map("plans")
+}
+enum Side { LEFT }
+model Account { id String @id }`);
+    expect(Object.fromEntries(enums.get("Plan") ?? [])).toEqual({ FREE: "FREE", PRO: "pro-2024" });
+    expect([...enums.keys()]).toEqual(["Plan", "Side"]);
+  });
+
+  it("finds every field that is in a key", () => {
+    expect([...readKeyFields(schema, "Invoice")]).toEqual(["id", "number"]);
+    expect([...readKeyFields(schema, "LineItem")]).toEqual(["invoiceId", "lineNo"]);
+    expect([...readKeyFields(schema, "Pair")]).toEqual(["a", "b"]);
+    expect([...readKeyFields(schema, "Loose")]).toEqual([]);
+    const named =
+      'model Seat {\n  id Int @id\n  row Int\n  no Int\n  @@unique(name: "place", fields: [row, no(sort: Desc)])\n}';
+    expect([...readKeyFields(named, "Seat")]).toEqual(["id", "row", "no"]);
   });
 
   it("ignores models in comments and missing models", () => {

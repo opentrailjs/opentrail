@@ -50,6 +50,12 @@ export interface DatadogSinkOptions {
   timeout?: Duration;
   /** Waits between tries after a failure. Default 1s, doubling up to 5m. */
   retry?: { base?: Duration; max?: Duration };
+  /**
+   * What to do with an event the receiver refuses for good. `"stop"`, the
+   * default, keeps trying it and holds the events after it; `"skip"` keeps a
+   * dead letter (see `audit.deadLetters()`) and goes on.
+   */
+  onRejected?: "stop" | "skip";
   /** The fetch to use. Default the global `fetch`. */
   fetch?: typeof fetch;
 }
@@ -173,8 +179,11 @@ export function datadogSink(options: DatadogSinkOptions): OpentrailPlugin {
     id: options.id ?? "datadog",
     sink: {
       batchSize,
+      // Every request has its own limit, `timeout`.
+      timeout: 0,
       startFrom: options.startFrom ?? "now",
       retry: options.retry,
+      onRejected: options.onRejected,
       async send(events) {
         const logs = events.map((event) => JSON.stringify(toDatadogLog(event, options)));
         for (const body of bodies(logs, DATADOG_MAX_BYTES)) {

@@ -1,7 +1,9 @@
-import { eq, inArray, sql } from "drizzle-orm";
+import { DrizzleQueryError, eq, inArray, sql } from "drizzle-orm";
+import { withReplicas as mysqlReplicas } from "drizzle-orm/mysql-core";
 import * as pg from "drizzle-orm/pg-core";
+import { withReplicas as sqliteReplicas } from "drizzle-orm/sqlite-core";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { drizzleAdapter, withAudit } from "../../src/drizzle/index";
+import { drizzleAdapter, type WithAuditOptions, withAudit } from "../../src/drizzle/index";
 import { auditTable } from "../../src/drizzle/schema";
 import { type AuditEvent, defineActions, opentrail } from "../../src/index";
 import { accountsWithoutUnique, appSchema, cascadeSchema } from "./setup/app-schema";
@@ -312,6 +314,36 @@ for (const target of testDatabases) {
       expect(found[2]?.changes).toEqual({ name: { before: "Almaz", after: "Sara" } });
     });
 
+    it("finds an upsert's row by its unique column when the database makes the id", async () => {
+      const table = schema.subscribers;
+      const cdb = withAudit(raw, audit, { tables: { subscribers: true } });
+      const insert = (...rows: [email: string, plan: string][]) =>
+        cdb.insert(table).values(rows.map(([email, plan]) => ({ email, plan })));
+      const upsert = (email: string, plan: string) =>
+        provider === "mysql"
+          ? insert([email, plan]).onDuplicateKeyUpdate({ set: { plan } })
+          : insert([email, plan]).onConflictDoUpdate({ target: table.email, set: { plan } });
+      const orIgnore = (...rows: [string, string][]) =>
+        provider === "mysql"
+          ? cdb
+              .insert(table)
+              .ignore()
+              .values(rows.map(([email, plan]) => ({ email, plan })))
+          : insert(...rows).onConflictDoNothing();
+      await upsert("a@x.et", "free");
+      await upsert("a@x.et", "pro");
+      await orIgnore(["a@x.et", "team"]);
+      await orIgnore(["a@x.et", "team"], ["b@x.et", "team"]);
+      const id = Object.fromEntries((await raw.select().from(table)).map((r: Any) => [r.email, String(r.id)]));
+      const events = await all();
+      expect(events.map((e) => `${e.action} ${e.target?.id}`)).toEqual([
+        `subscriber.created ${id["a@x.et"]}`,
+        `subscriber.updated ${id["a@x.et"]}`,
+        `subscriber.created ${id["b@x.et"]}`,
+      ]);
+      expect(events[1]?.changes).toEqual({ plan: { before: "free", after: "pro" } });
+    });
+
     it("records a summary when an upsert conflicts on a unique index Opentrail can't see", async () => {
       // The same table, described the way an app that declares the unique index only in SQL would.
       const loose: Any = accountsWithoutUnique(provider);
@@ -326,7 +358,9 @@ for (const target of testDatabases) {
       await upsert("Almaz");
       const found = await all();
       expect(found.map((e) => e.action)).toEqual(["account.created", "account.updated"]);
-      expect(found[1]?.metadata).toMatchObject({ summary: true, rows: 1, reason: "upserted rows not identified" });
+      // Postgres and SQLite name the column in the statement itself.
+      if (provider !== "mysql") expect(found[1]?.changes).toEqual({ name: { before: "Abebe", after: "Almaz" } });
+      else expect(found[1]?.metadata).toMatchObject({ summary: true, rows: 1, reason: "upserted rows not identified" });
     });
 
     it("keeps composite ids apart when a part holds a colon", async () => {
@@ -482,6 +516,83 @@ for (const target of testDatabases) {
         expect(warn.mock.calls.filter(([m]) => String(m).includes("no transactions"))).toHaveLength(1);
       });
 
+      it("reads from the primary of a db with replicas, which may lag behind", async () => {
+        const withReplicas = { pg: pg.withReplicas, mysql: mysqlReplicas, sqlite: sqliteReplicas }[target.provider] as (
+          primary: Any,
+          replicas: [Any],
+        ) => Any;
+        const replica = new Proxy(raw, {
+          get(t, prop) {
+            if (prop === "select") {
+              return () => {
+                throw new Error("read from a replica");
+              };
+            }
+            const value = Reflect.get(t, prop, t);
+            return typeof value === "function" ? value.bind(t) : value;
+          },
+        });
+        const spread = withReplicas(raw, [replica]);
+        const own = makeAudit({ database: drizzleAdapter(spread) });
+        const byId = eq(schema.invoices.id, "inv_a");
+        for (const transaction of [undefined, false] as const) {
+          const cdb = withAudit(spread, own, {
+            tables: { invoices: true },
+            ...(transaction === false && { transaction }),
+          });
+          await cdb.insert(schema.invoices).values({ id: "inv_a", ...newInvoice() });
+          await cdb.update(schema.invoices).set({ amount: 110 }).where(byId);
+          // The app's way to read or write on the primary is recorded too.
+          await cdb.$primary.update(schema.invoices).set({ amount: 120 }).where(byId);
+          await cdb.delete(schema.invoices).where(byId);
+          // The app's own reads still go to a replica.
+          expect(() => cdb.select()).toThrow("read from a replica");
+          const recorded = (await own.query({ limit: 100 })).events.reverse();
+          expect(recorded.map((e) => [e.action, e.changes?.amount])).toEqual([
+            ["invoice.created", { before: null, after: 100 }],
+            ["invoice.updated", { before: 100, after: 110 }],
+            ["invoice.updated", { before: 110, after: 120 }],
+            ["invoice.deleted", { before: 120, after: null }],
+          ]);
+          await tdb.truncate([events]);
+        }
+      });
+
+      it("throws when a transaction can't start, instead of going on without one", async ({ skip }) => {
+        if (tdb.syncTransactions) skip();
+        await raw.insert(schema.invoices).values({ id: "inv_a", ...newInvoice() });
+        const failing = (error: Error) =>
+          new Proxy(raw, {
+            get(t, prop) {
+              if (prop === "transaction") return async () => Promise.reject(error);
+              const value = Reflect.get(t, prop, t);
+              return typeof value === "function" ? value.bind(t) : value;
+            },
+          });
+        const byId = eq(schema.invoices.id, "inv_a");
+        const set = { amount: 110 };
+        // A busy pool. Drizzle's own message holds the query, which says "transaction" on MySQL.
+        const busy = new DrizzleQueryError(
+          "start transaction",
+          [],
+          new Error("timeout exceeded when trying to connect"),
+        );
+        const cdb = withAudit(failing(busy), audit, { tables: { invoices: true } });
+        await expect(cdb.update(schema.invoices).set(set).where(byId)).rejects.toBe(busy);
+        expect((await raw.select().from(schema.invoices))[0]).toMatchObject({ amount: 100 });
+        expect(await all()).toHaveLength(0);
+        expect(warn).not.toHaveBeenCalled();
+        // As Cloudflare D1 refuses it.
+        const d1 = new DrizzleQueryError(
+          "begin",
+          [],
+          new Error("D1_ERROR: To execute a transaction, please use the API"),
+        );
+        const ddb = withAudit(failing(d1), audit, { tables: { invoices: true } });
+        await ddb.update(schema.invoices).set(set).where(byId);
+        expect((await all()).map((e) => e.changes?.amount)).toEqual([{ before: 100, after: 110 }]);
+      });
+
       it("captures writes in nested transactions", async ({ skip }) => {
         if (tdb.syncTransactions) skip();
         await db.transaction(async (tx: Any) => {
@@ -491,6 +602,20 @@ for (const target of testDatabases) {
         });
         expect((await all()).map((e) => e.action)).toEqual(["invoice.created"]);
       });
+    });
+
+    it("refuses a write inside another query, which it can't record", async () => {
+      await raw.insert(schema.invoices).values({ id: "inv_a", ...newInvoice() });
+      const byId = eq(schema.invoices.id, "inv_a");
+      const update = () => db.update(schema.invoices).set({ amount: 999 }).where(byId);
+      const refused = /change to "invoices" inside another query/;
+      expect(() => db.$with("changed").as(update())).toThrow(refused);
+      expect(() => sql`explain ${update()}`.getSQL().toQuery(raw.dialect)).toThrow(refused);
+      expect(await raw.select().from(schema.invoices)).toMatchObject([{ amount: 100 }]);
+      // Its SQL can still be read, and other queries go in as before.
+      expect(update().toSQL().sql).toMatch(/update/i);
+      const cheap = db.$with("cheap").as(raw.select().from(schema.invoices));
+      expect(await db.with(cheap).select().from(cheap)).toHaveLength(1);
     });
 
     it("warns instead of throwing when the event write fails outside a transaction", async () => {
@@ -506,8 +631,7 @@ for (const target of testDatabases) {
       await downDb.insert(schema.invoices).values(newInvoice());
       expect(await raw.select().from(schema.invoices)).toHaveLength(1);
       expect(warn).toHaveBeenCalledWith(
-        "[opentrail] Failed to write audit event.",
-        expect.objectContaining({ message: "database down" }),
+        '[opentrail] Failed to write audit event. Not stored: "invoice.created". Reason: database down',
       );
     });
 
@@ -831,10 +955,109 @@ for (const target of testDatabases) {
       });
     });
 
+    // Biome doesn't take describe.skipIf for a describe, and calls hooks in it duplicates.
+    if (provider === "pg")
+      describe("tables in schemas, and aliases", () => {
+        const users = pg.pgTable("users", { id: pg.integer("id").primaryKey(), email: pg.text("email") });
+        const crmUsers = pg
+          .pgSchema("crm")
+          .table("users", { id: pg.text("code").primaryKey(), email: pg.text("email") });
+        const crmNotes = pg.pgSchema("crm").table("notes", {
+          id: pg.integer("id").primaryKey(),
+          userId: pg.text("user_id").references(() => crmUsers.id, { onDelete: "cascade" }),
+        });
+        const both = { users, crmUsers, crmNotes };
+        const list = async () =>
+          (await all()).map((e) => {
+            const changes = Object.entries(e.changes ?? {}).map(([k, c]) => `${k}: ${c.before} -> ${c.after}`);
+            return `${e.action} ${e.target?.id} (${changes.sort().join(", ")})`;
+          });
+
+        beforeEach(async () => {
+          for (const statement of [
+            "DROP SCHEMA IF EXISTS crm CASCADE",
+            "DROP TABLE IF EXISTS users",
+            "CREATE SCHEMA crm",
+            "CREATE TABLE users (id int PRIMARY KEY, email text)",
+            "CREATE TABLE crm.users (code text PRIMARY KEY, email text)",
+            "CREATE TABLE crm.notes (id int PRIMARY KEY, user_id text REFERENCES crm.users ON DELETE CASCADE)",
+            "INSERT INTO users VALUES (1, 'old')",
+            "INSERT INTO crm.users VALUES ('a', 'old')",
+            "INSERT INTO crm.notes VALUES (7, 'a')",
+          ])
+            await tdb.exec(statement);
+        });
+        afterAll(async () => {
+          await tdb.exec("DROP SCHEMA IF EXISTS crm CASCADE");
+          await tdb.exec("DROP TABLE IF EXISTS users");
+        });
+
+        it("records only the listed one of two tables with the same name", async () => {
+          const cdb = withAudit(raw, audit, { tables: { users: true }, schema: both });
+          // Whichever is written first.
+          await cdb.update(crmUsers).set({ email: "new" }).where(eq(crmUsers.id, "a"));
+          await cdb.insert(crmUsers).values({ id: "b", email: "b" });
+          await cdb.update(users).set({ email: "new" }).where(eq(users.id, 1));
+          await cdb.delete(crmUsers);
+          expect(await list()).toEqual(["user.updated 1 (email: old -> new)"]);
+          expect(await raw.select().from(crmUsers)).toEqual([]);
+        });
+
+        it("records a table in a schema by its full name, with what its foreign keys change", async () => {
+          const cdb = withAudit(raw, audit, {
+            tables: { users: true, "crm.users": { target: "contact" }, "crm.notes": true },
+            schema: both,
+          });
+          await cdb.update(crmUsers).set({ email: "new" }).where(eq(crmUsers.id, "a"));
+          await cdb.update(users).set({ email: "new" }).where(eq(users.id, 1));
+          await cdb.delete(crmUsers).where(eq(crmUsers.id, "a"));
+          expect(await list()).toEqual([
+            "contact.updated a (email: old -> new)",
+            "user.updated 1 (email: old -> new)",
+            "contact.deleted a (email: new -> null, id: a -> null)",
+            "note.deleted 7 (id: 7 -> null, userId: a -> null)",
+          ]);
+          expect((await all())[3]?.metadata).toEqual({ cascadeFrom: "crm.users" });
+        });
+
+        it("records a table in a schema by its short name when no other table has it", async () => {
+          const cdb = withAudit(raw, audit, { tables: { users: true }, schema: { crmUsers, crmNotes } });
+          await cdb.update(crmUsers).set({ email: "new" }).where(eq(crmUsers.id, "a"));
+          expect(await list()).toEqual(["user.updated a (email: old -> new)"]);
+        });
+
+        it("applies redact.tables rules listed by either name of a table in a schema", async () => {
+          for (const listed of ["crm.users", "users"]) {
+            const redacting = makeAudit({ redact: { tables: { [listed]: ["email"] } } });
+            const cdb = withAudit(raw, redacting, {
+              tables: { "crm.users": { target: "contact" } },
+              schema: { crmUsers },
+            });
+            await cdb.update(crmUsers).set({ email: listed }).where(eq(crmUsers.id, "a"));
+          }
+          expect(await list()).toEqual([
+            "contact.updated a (email: [REDACTED] -> [REDACTED])",
+            "contact.updated a (email: [REDACTED] -> [REDACTED])",
+          ]);
+        });
+
+        it("records an update through an alias", async () => {
+          const cdb = withAudit(raw, audit, { tables: { users: true }, schema: both });
+          const u = pg.alias(users, "u");
+          await cdb.update(users).set({ email: "first" }).where(eq(users.id, 1));
+          await cdb.update(u).set({ email: "new" }).where(eq(u.id, 1));
+          expect(await list()).toEqual([
+            "user.updated 1 (email: old -> first)",
+            "user.updated 1 (email: first -> new)",
+          ]);
+        });
+      });
+
     describe("writes at the same time", () => {
       let rdb: RacingDb | undefined;
       beforeAll(async () => {
         rdb = await racingDb(target.name);
+        if (rdb) await tdb.createTables(cascadeSchema(provider));
       });
       afterAll(async () => {
         await rdb?.close();
@@ -911,6 +1134,180 @@ for (const target of testDatabases) {
         });
       }
 
+      describe.skipIf(provider !== "pg")("rows that point at the row", () => {
+        const c = cascadeSchema("pg") as Any;
+        const teams = { teams: true, members: true } as const;
+        const t1 = eq(c.teams.id, "t1");
+        const addMember = (db: Any, id: string) => db.insert(c.members).values({ id, teamId: "t1", name: "Sara" });
+        const captured = (r: RacingDb) => withAudit(r.db, audit, { tables: teams, schema: c });
+        const readyTeams = async (skip: () => void): Promise<RacingDb> => {
+          if (!rdb) skip();
+          await tdb.truncate(Object.values(c));
+          await raw.insert(c.teams).values({ id: "t1", code: "red", name: "Red" });
+          return rdb as RacingDb;
+        };
+
+        it("doesn't deadlock two transactions that each add a row and then update its parent", async ({ skip }) => {
+          const cdb = captured(await readyTeams(skip));
+          let added = 0;
+          let bothAdded = () => {};
+          const both = new Promise<void>((resolve) => (bothAdded = resolve));
+          const join = (id: string) =>
+            cdb.transaction(async (tx: Any) => {
+              await addMember(tx, id);
+              if (++added === 2) bothAdded();
+              await both;
+              await tx
+                .update(c.teams)
+                .set({ name: `Red, joined by ${id}` })
+                .where(t1);
+            });
+          await Promise.all([join("m1"), join("m2")]);
+          expect((await all()).map((e) => `${e.action} ${e.target?.id}`).sort()).toEqual([
+            "member.created m1",
+            "member.created m2",
+            "team.updated t1",
+            "team.updated t1",
+          ]);
+        });
+
+        it("lets another transaction add one while the row's name changes, and an upsert's", async ({ skip }) => {
+          const r = await readyTeams(skip);
+          const cdb = captured(r);
+          const update = r.arm("teams", () => addMember(raw, "m1"));
+          await cdb.update(c.teams).set({ name: "Crimson" }).where(t1);
+          expect(update.blocked).toBe(false);
+          const upsert = r.arm("teams", () => addMember(raw, "m2"));
+          await cdb
+            .insert(c.teams)
+            .values({ id: "t1", code: "red", name: "Scarlet" })
+            .onConflictDoUpdate({ target: c.teams.id, set: { name: "Scarlet" } });
+          expect(upsert.blocked).toBe(false);
+        });
+
+        it("holds them back while the row's key changes or it is deleted", async ({ skip }) => {
+          const r = await readyTeams(skip);
+          const cdb = captured(r);
+          const update = r.arm("teams", () => addMember(raw, "m1"));
+          await cdb.update(c.teams).set({ code: "crimson" }).where(t1);
+          expect(await update.other).toBe("done");
+          expect(update.blocked).toBe(true);
+          const remove = r.arm("teams", () => addMember(raw, "m2"));
+          await cdb.delete(c.teams).where(t1);
+          expect(await remove.other).toBeInstanceOf(Error);
+          expect(remove.blocked).toBe(true);
+        });
+
+        it("locks nothing for an insert that leaves existing rows alone", async ({ skip }) => {
+          const r = await readyTeams(skip);
+          const race = r.arm("teams", () => raw.update(c.teams).set({ name: "Crimson" }).where(t1));
+          await captured(r).insert(c.teams).values({ id: "t1", code: "red", name: "Red" }).onConflictDoNothing();
+          expect(await race.other).toBe("done");
+          expect(race.blocked).toBe(false);
+        });
+      });
+
+      for (const inApp of [true, false]) {
+        const where = inApp ? "in the app's transaction" : "outside a transaction";
+        const within = (cdb: Any, fn: (c: Any) => Promise<unknown>) => (inApp ? cdb.transaction(fn) : fn(cdb));
+
+        it(`doesn't take a row another transaction just added for one an upsert created (${where})`, async ({
+          skip,
+        }) => {
+          const r = await ready(skip);
+          const race = r.arm("invoices", () => raw.insert(schema.invoices).values({ id: "inv_n", ...newInvoice() }));
+          await within(withAudit(r.db, audit, { tables: invoices }), (c) => {
+            const q = c.insert(schema.invoices).values({ id: "inv_n", ...newInvoice({ amount: 120 }) });
+            const set = { amount: 120 };
+            return provider === "mysql"
+              ? q.onDuplicateKeyUpdate({ set })
+              : q.onConflictDoUpdate({ target: schema.invoices.id, set });
+          });
+          expect(await race.other).toBe("done");
+          const events = await all();
+          expect(events.map((e) => `${e.action} ${e.target?.id}`)).toEqual(["invoice.updated inv_n"]);
+          // Its old values were never read.
+          expect(events[0]?.changes).toBeUndefined();
+          expect(events[0]?.metadata?.reason).toMatch(/another transaction added/);
+        });
+
+        it(`records nothing for a row another transaction added before an insert that skips it (${where})`, async ({
+          skip,
+        }) => {
+          const r = await ready(skip);
+          const race = r.arm("invoices", () => raw.insert(schema.invoices).values({ id: "inv_n", ...newInvoice() }));
+          await within(withAudit(r.db, audit, { tables: invoices }), (c) => {
+            const row = { id: "inv_n", ...newInvoice({ amount: 120 }) };
+            return provider === "mysql"
+              ? c.insert(schema.invoices).ignore().values(row)
+              : c.insert(schema.invoices).values(row).onConflictDoNothing();
+          });
+          expect(await race.other).toBe("done");
+          expect(await all()).toEqual([]);
+        });
+      }
+
+      // REPEATABLE READ is what a MySQL transaction gets unless the app asks for another level.
+      describe.skipIf(provider !== "mysql")("in MySQL's REPEATABLE READ", () => {
+        const c = cascadeSchema("mysql") as Any;
+        const upsert = (db: Any, id: string, amount: number) =>
+          db
+            .insert(schema.invoices)
+            .values({ id, ...newInvoice({ amount }) })
+            .onDuplicateKeyUpdate({ set: { amount } });
+
+        it("doesn't deadlock transactions that upsert different new rows", async ({ skip }) => {
+          const r = await ready(skip);
+          const race = r.arm("invoices", () => raw.insert(schema.invoices).values({ id: "inv_y", ...newInvoice() }));
+          await withAudit(r.db, audit, { tables: invoices }).transaction((tx: Any) => upsert(tx, "inv_x", 120));
+          expect(await race.other).toBe("done");
+          expect(race.blocked).toBe(false);
+          expect((await all()).map((e) => `${e.action} ${e.target?.id}`)).toEqual(["invoice.created inv_x"]);
+        });
+
+        it("records what an upsert changed in a row another transaction changed first", async ({ skip }) => {
+          const r = await ready(skip);
+          await withAudit(r.db, audit, { tables: invoices }).transaction(async (tx: Any) => {
+            await tx.select().from(schema.invoices);
+            await setCustomer();
+            await upsert(tx, "inv_r", 120);
+            await upsert(tx, "inv_r", 120);
+          });
+          expect((await all()).map((e) => e.changes)).toEqual([{ amount: { before: 100, after: 120 } }]);
+        });
+
+        it("records nothing for an update that changes nothing, whatever the transaction read before", async ({
+          skip,
+        }) => {
+          const r = await ready(skip);
+          await withAudit(r.db, audit, { tables: invoices }).transaction(async (tx: Any) => {
+            await tx.select().from(schema.invoices);
+            await setCustomer();
+            await tx.update(schema.invoices).set({ customer: "Sara" }).where(byId);
+            await tx.update(schema.invoices).set({ amount: 120 }).where(byId);
+          });
+          // The first update found the customer set already: not "Sara" changed back to "Abebe".
+          expect((await all()).map((e) => e.changes)).toEqual([{ amount: { before: 100, after: 120 } }]);
+        });
+
+        it("records nothing for a foreign key that changes nothing", async ({ skip }) => {
+          const r = await ready(skip);
+          await tdb.truncate(Object.values(c));
+          await raw.insert(c.teams).values([
+            { id: "t1", code: "red", name: "Red" },
+            { id: "t2", code: "blue", name: "Blue" },
+          ]);
+          await raw.insert(c.labels).values({ id: "l1", teamCode: "red" });
+          const cdb = withAudit(r.db, audit, { tables: { teams: true, labels: true }, schema: c });
+          await cdb.transaction(async (tx: Any) => {
+            await tx.select().from(c.labels);
+            await raw.update(c.labels).set({ teamCode: "blue" }).where(eq(c.labels.id, "l1"));
+            await tx.update(c.teams).set({ code: "blue" }).where(eq(c.teams.id, "t2"));
+          });
+          expect(await all()).toEqual([]);
+        });
+      });
+
       it("locks the row a prepared update reads, outside a transaction", async ({ skip }) => {
         const r = await ready(skip);
         const prepared = withAudit(r.db, audit, { tables: invoices })
@@ -969,6 +1366,55 @@ describe("withAudit options", () => {
     // Reads pass straight through.
     raw.run(sql`create table keyless (body text)`);
     expect(await db.select().from(keyless)).toEqual([]);
+  });
+
+  it("refuses a table or a field your schema doesn't have, which would never be recorded", async () => {
+    const { default: Database } = await import("better-sqlite3");
+    const { drizzle } = await import("drizzle-orm/better-sqlite3");
+    const { sqliteTable, text } = await import("drizzle-orm/sqlite-core");
+    const { drizzle: pgProxy } = await import("drizzle-orm/pg-proxy");
+    const { pgSchema, pgTable, text: pgText } = await import("drizzle-orm/pg-core");
+    const raw = drizzle({ client: new Database(":memory:") });
+    const logger = { warn: vi.fn() };
+    const audit = opentrail({ database: drizzleAdapter(raw), logger });
+    const lineItems = sqliteTable("line_items", { id: text("id").primaryKey(), updatedAt: text("updated_at") });
+    const schema = { lineItems, helper: () => 1 };
+    const wrap = (tables: WithAuditOptions["tables"]) => withAudit(raw, audit, { tables, schema });
+    expect(() => wrap({ line_items: { ignore: ["updatedAt"] } })).not.toThrow();
+    // The name it has in code, as in Drizzle's own config, and a typo.
+    expect(() => wrap({ lineItems: true })).toThrow(
+      'withAudit found no table "lineItems" in your schema. Use its name in the database: "line_items".',
+    );
+    expect(() => wrap({ line_itms: true })).toThrow(/no table "line_itms" in your schema\. It has: "line_items"\./);
+    expect(() => wrap({ line_items: { ignore: ["updated_at"] } })).toThrow(
+      'Table "line_items" has no field "updated_at" to ignore. Use its key in the Drizzle table: "updatedAt".',
+    );
+    expect(() => wrap({ line_items: { ignore: ["updatdAt"] } })).toThrow(/no field "updatdAt".*"id", "updatedAt"/);
+    // From drizzle(client, { schema }), without passing it again.
+    const known = drizzle({ client: new Database(":memory:"), schema });
+    expect(() => withAudit(known, audit, { tables: { lineItems: true } })).toThrow(/"line_items"/);
+    // A name that two database schemas share says which one it means.
+    const users = pgTable("users", { id: pgText("id").primaryKey() });
+    const crmUsers = pgSchema("crm").table("users", { id: pgText("id").primaryKey() });
+    const erpUsers = pgSchema("erp").table("users", { id: pgText("id").primaryKey() });
+    const pg = pgProxy(async () => ({ rows: [] }));
+    const wrapPg = (tables: Record<string, unknown>) =>
+      withAudit(pg, audit, { tables: { users: true }, schema: tables });
+    expect(() => wrapPg({ crmUsers })).not.toThrow();
+    expect(() => wrapPg({ crmUsers, users })).not.toThrow();
+    expect(() => wrapPg({ crmUsers, erpUsers })).toThrow(
+      'There is more than one table "users": use "crm.users" or "erp.users".',
+    );
+    expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining("line_items"));
+
+    // Without the schema there is nothing to check the names with, until a write that looks like the one meant.
+    const blind = withAudit(raw, audit, { tables: { lineItems: true } });
+    raw.run(sql`create table line_items (id text primary key, updated_at text)`);
+    await blind.insert(lineItems).values({ id: "1" });
+    await blind.insert(lineItems).values({ id: "2" });
+    const said = logger.warn.mock.calls.filter(([m]) => String(m).includes('"line_items"'));
+    expect(said).toHaveLength(1);
+    expect(said[0]?.[0]).toContain('records nothing for the table "line_items": `tables` has "lineItems"');
   });
 
   it("records a value object as its toJSON writes it, as Prisma's Decimal is", async () => {

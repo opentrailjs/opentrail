@@ -1,6 +1,6 @@
 import {
   and,
-  type Column,
+  Column,
   count,
   entityKind,
   eq,
@@ -13,6 +13,7 @@ import {
   Placeholder,
   QueryPromise,
   SQL,
+  sql,
   Table,
 } from "drizzle-orm";
 import { MySqlTransaction, getTableConfig as mysqlTableConfig } from "drizzle-orm/mysql-core";
@@ -22,7 +23,7 @@ import { diff, normalize, stableString } from "../capture-values";
 import { type Changes, type LogInput, type Opentrail, OpentrailError } from "../index";
 import { tableNameRedactor } from "../redact-table";
 import { resolveSecret } from "../secret";
-import { type AnyDrizzle, detectProvider } from "./dialect";
+import { type AnyDrizzle, detectProvider, primaryOf } from "./dialect";
 import type { DrizzleProvider } from "./schema";
 
 type Row = Record<string, unknown>;
@@ -35,13 +36,17 @@ export interface CaptureTableOptions {
    */
   target?: string;
   /** Fields that are never recorded, by their key in the Drizzle table, e.g. `["updatedAt"]`. */
-  ignore?: string[];
+  ignore?: readonly string[];
   /** A display name for the target, taken from the row, e.g. `(row) => row.number`. */
   name?: (row: Row) => string | null | undefined;
 }
 
 export interface WithAuditOptions {
-  /** Tables to capture, by database table name. `true` uses the defaults. */
+  /**
+   * Tables to capture, by database table name. `true` uses the defaults. A
+   * table in a database schema is `"crm.users"`, or just `"users"` when no
+   * other table in your Drizzle schema has that name.
+   */
   tables: Record<string, true | CaptureTableOptions>;
   /**
    * The most rows one statement records with values. Above it, Opentrail records
@@ -53,13 +58,14 @@ export interface WithAuditOptions {
    * Opentrail reads its foreign keys, so rows that `ON DELETE CASCADE`,
    * `SET NULL`, `SET DEFAULT` or `ON UPDATE CASCADE` change in captured
    * tables are recorded too, also when the statement is on a table that
-   * isn't captured. Taken from the db when it was made with `{ schema }`.
+   * isn't captured. It also checks the names in `tables` and `ignore`
+   * against it, so a misspelled one is an error when your app starts. Taken from the db when it was made with `{ schema }`.
    */
   schema?: Record<string, unknown>;
   /**
    * Outside `db.transaction()`, Opentrail runs each update, delete and upsert
    * it records in a transaction of its own. It locks the rows before reading
-   * them (`FOR UPDATE` on Postgres and MySQL), so the event shows that
+   * them (as the statement does, on Postgres and MySQL), so the event shows that
    * statement and nothing else, and the event commits or rolls back with it.
    * Default true. `false` turns it off: the rows aren't locked, and the event
    * is written after the change. Synchronous SQLite drivers (better-sqlite3,
@@ -77,6 +83,7 @@ type KeyAction = "cascade" | "set null" | "set default" | "none";
 /** A foreign key that deletes or changes its rows when a row it points at goes or changes key. */
 interface Reference {
   table: Table;
+  /** The database name of `table`, as `tableName` gives it. */
   name: string;
   /** The foreign key's columns, with their key in the table object. */
   columns: { key: string; column: Column }[];
@@ -88,6 +95,7 @@ interface Reference {
 
 interface TableInfo {
   table: Table;
+  /** The table's database name, with its schema when it has one: `users`, `crm.users`. */
   name: string;
   target: string;
   ignore: Set<string>;
@@ -114,7 +122,9 @@ interface Shared {
   provider: DrizzleProvider;
   audit: Opentrail<AnyDrizzle>;
   maxRows: number;
-  tables: Map<string, TableInfo | null>;
+  tables: WeakMap<Table, TableInfo | null>;
+  /** The full names of the tables in the app's schema, by their name without one. */
+  fullNames: Map<string, Set<string>>;
   options: WithAuditOptions;
   /** Foreign keys that change rows, by the table they point at. Undefined without a schema. */
   references: Map<string, Reference[]> | undefined;
@@ -196,16 +206,91 @@ function keyColumns(
   return { pk, unique, autoId };
 }
 
+/** A table's name in the database without its schema, also through an alias. */
+function shortName(table: Table): string {
+  return (table as AnyDrizzle)[(Table as AnyDrizzle).Symbol.OriginalName] ?? getTableName(table);
+}
+
+/** A table's name in the database, with its schema when it has one. */
+function tableName(table: Table): string {
+  const schema: string | undefined = (table as AnyDrizzle)[(Table as AnyDrizzle).Symbol.Schema];
+  return schema ? `${schema}.${shortName(table)}` : shortName(table);
+}
+
+/** The app's options for a table: listed by its full name, or by its short one when no other table has it. */
+function optionsFor(shared: Shared, table: Table): true | CaptureTableOptions | undefined {
+  const { tables } = shared.options;
+  const name = tableName(table);
+  const short = shortName(table);
+  if (name === short || tables[name]) return tables[name];
+  const known = shared.fullNames.get(short);
+  return !known || (known.size === 1 && known.has(name)) ? tables[short] : undefined;
+}
+
+const quoted = (names: Iterable<string>) => [...names].map((n) => `"${n}"`).join(", ");
+/** A name without its case, `_` and database schema: `lineItems` and `crm.line_items` are alike. */
+const plainName = (name: string) =>
+  name
+    .slice(name.lastIndexOf(".") + 1)
+    .replace(/_/g, "")
+    .toLowerCase();
+
+/** Checks the names in `tables` against the app's schema: one that isn't there would record nothing, in silence. */
+function checkTables(shared: Shared, schema: ReadonlySet<Table>): void {
+  const names = new Set([...schema].map(tableName));
+  for (const key of Object.keys(shared.options.tables)) {
+    if (names.has(key)) continue;
+    const full = shared.fullNames.get(key);
+    if (full?.size === 1) continue;
+    if (full) {
+      throw new OpentrailError(
+        "CONFIG",
+        `There is more than one table "${key}": use ${[...full].map((n) => `"${n}"`).join(" or ")}.`,
+      );
+    }
+    const alike = [...names].filter((n) => plainName(n) === plainName(key));
+    throw new OpentrailError(
+      "CONFIG",
+      `withAudit found no table "${key}" in your schema. ` +
+        (alike.length > 0 ? `Use its name in the database: ${quoted(alike)}.` : `It has: ${quoted(names)}.`),
+    );
+  }
+  // Its other options too: now, rather than at the first write.
+  for (const table of schema) describeTable(shared, table);
+}
+
+function checkIgnore(name: string, table: Table, ignore: readonly string[]): void {
+  const columns = getTableColumns(table) as Record<string, Column>;
+  for (const field of ignore) {
+    if (columns[field]) continue;
+    const key = Object.keys(columns).find((k) => columns[k]?.name === field);
+    throw new OpentrailError(
+      "CONFIG",
+      `Table "${name}" has no field "${field}" to ignore. ` +
+        (key ? `Use its key in the Drizzle table: "${key}".` : `It has: ${quoted(Object.keys(columns))}.`),
+    );
+  }
+}
+
 function describeTable(shared: Shared, table: Table): TableInfo | null {
-  const name = getTableName(table);
-  if (shared.tables.has(name)) return shared.tables.get(name) ?? null;
-  const opts = shared.options.tables[name];
+  // By the table object, not its name: an alias has columns of its own.
+  const memo = shared.tables.get(table);
+  if (memo !== undefined) return memo;
+  const name = tableName(table);
+  const opts = optionsFor(shared, table);
   if (!opts) {
-    shared.tables.set(name, null);
+    shared.tables.set(table, null);
+    const meant = Object.keys(shared.options.tables).find((k) => plainName(k) === plainName(name));
+    if (meant && shared.fullNames.size === 0) {
+      (shared.audit.options.logger ?? console).warn(
+        `[opentrail] withAudit records nothing for the table "${name}": \`tables\` has "${meant}". Tables go by their ` +
+          "name in the database. Pass `schema` to withAudit and a wrong name is an error when your app starts.",
+      );
+    }
     return null;
   }
   const o: CaptureTableOptions = opts === true ? {} : opts;
-  const target = o.target ?? singularTarget(name);
+  const target = o.target ?? singularTarget(shortName(table));
   if (!SEGMENT_PATTERN.test(target)) {
     throw new OpentrailError(
       "CONFIG",
@@ -216,6 +301,7 @@ function describeTable(shared: Shared, table: Table): TableInfo | null {
   if (pk.length === 0) {
     throw new OpentrailError("CONFIG", `Table "${name}" has no primary key, so Opentrail can't tell its rows apart.`);
   }
+  checkIgnore(name, table, o.ignore ?? []);
   const info: TableInfo = {
     table,
     name,
@@ -228,7 +314,7 @@ function describeTable(shared: Shared, table: Table): TableInfo | null {
     redact: tableNameRedactor(shared.audit.options.redact, name, target, resolveSecret(shared.audit.options.secret)),
     captured: true,
   };
-  shared.tables.set(name, info);
+  shared.tables.set(table, info);
   return info;
 }
 
@@ -249,12 +335,12 @@ function keyAction(value: unknown): KeyAction {
   return value === "cascade" || value === "set null" || value === "set default" ? value : "none";
 }
 
+function schemaTables(schema: Record<string, unknown> | undefined): Set<Table> {
+  return new Set(Object.values(schema ?? {}).filter((v): v is Table => is(v, Table)));
+}
+
 /** The foreign keys in the schema that delete or change rows, by the table they point at. */
-function readReferences(
-  provider: DrizzleProvider,
-  schema: Record<string, unknown> | undefined,
-): Map<string, Reference[]> | undefined {
-  const tables = new Set(Object.values(schema ?? {}).filter((v): v is Table => is(v, Table)));
+function readReferences(provider: DrizzleProvider, tables: Set<Table>): Map<string, Reference[]> | undefined {
   if (tables.size === 0) return undefined;
   const out = new Map<string, Reference[]>();
   for (const table of tables) {
@@ -268,11 +354,11 @@ function readReferences(
       const columns = (ref.columns as Column[]).map((c) => own.get(c.name));
       const referenced = (ref.foreignColumns as Column[]).map((c) => theirs.get(c.name));
       if (columns.some((c) => !c) || referenced.some((c) => !c)) continue;
-      const parent = getTableName(ref.foreignTable);
+      const parent = tableName(ref.foreignTable);
       const list = out.get(parent) ?? [];
       list.push({
         table,
-        name: getTableName(table),
+        name: tableName(table),
         columns: columns as Reference["columns"],
         referenced: referenced as Reference["referenced"],
         onDelete,
@@ -358,7 +444,7 @@ function otherTable(shared: Shared, table: Table): TableInfo {
   const { pk, unique, autoId } = keyColumns(shared, table);
   return {
     table,
-    name: getTableName(table),
+    name: tableName(table),
     target: "",
     ignore: new Set(),
     label: undefined,
@@ -376,7 +462,7 @@ function infoFor(shared: Shared, table: Table, kind: "insert" | "update" | "dele
   if (info) return info;
   // An insert changes other rows only as an upsert's update.
   const change: Change = kind === "delete" ? { kind } : { kind: "update" };
-  return reaches(shared, getTableName(table), change) ? otherTable(shared, table) : null;
+  return reaches(shared, tableName(table), change) ? otherTable(shared, table) : null;
 }
 
 function warnWithoutSchema(shared: Shared, info: TableInfo): void {
@@ -435,19 +521,53 @@ function* emit(info: TableInfo, events: LogInput<AnyDrizzle, string>[]): Capture
   if (events.length > 0) yield { info, events };
 }
 
+type Lock = "update" | "no key update";
+
+/**
+ * The lock for rows a statement is about to change: the one the statement
+ * takes itself, never more. On Postgres an update that leaves a row's keys
+ * alone lets other transactions add rows that point at it. `FOR UPDATE` would
+ * hold those back, and two transactions that each add a row and then update
+ * its parent would deadlock. MySQL has only `FOR UPDATE`.
+ */
+function lockFor(
+  shared: Shared,
+  table: Pick<TableInfo, "pk" | "unique">,
+  verb: Verb,
+  changed: Iterable<string>,
+  refs: Reference[] = [],
+): Lock {
+  if (shared.provider !== "pg" || verb === "deleted" || refs.length > 0) return "update";
+  const keys = new Set([table.pk, ...table.unique].flat().map((c) => c.key));
+  return [...changed].some((key) => keys.has(key)) ? "update" : "no key update";
+}
+
+interface ReadOptions {
+  lock?: Lock | undefined;
+  /** Gets the rows this transaction updated, not inserted, when reading an upsert's rows back on Postgres. */
+  updated?: Set<Row> | undefined;
+}
+
 function* selectRows(
   shared: Shared,
   scope: Scope,
   table: Table,
   where: SQL | undefined,
-  opts: { limit?: number; orderBy?: unknown[]; lock?: boolean } = {},
+  opts: ReadOptions & { limit?: number; orderBy?: unknown[] } = {},
 ): Capture<Row[]> {
-  let q = scope.raw.select().from(table);
+  // Postgres puts the transaction that locked a row to update it in the new version's xmax; an inserted one has 0.
+  const { updated } = opts;
+  let q = (updated ? scope.raw.select({ row: table, updated: sql`xmax <> 0` }) : scope.raw.select()).from(table);
   if (where) q = q.where(where);
   if (opts.orderBy && opts.orderBy.length > 0) q = q.orderBy(...opts.orderBy);
   if (opts.limit !== undefined) q = q.limit(opts.limit);
-  if (opts.lock && scope.inTx && shared.provider !== "sqlite") q = q.for("update");
-  return (yield { read: q }) as Row[];
+  if (opts.lock && scope.inTx && shared.provider !== "sqlite") q = q.for(opts.lock);
+  const rows = (yield { read: q }) as Row[];
+  if (!updated) return rows;
+  return (rows as { row: Row; updated: unknown }[]).map((found) => {
+    if (found.updated === true) updated.add(found.row);
+    return found.row;
+  });
 }
 
 function* rowsByPk(
@@ -455,13 +575,51 @@ function* rowsByPk(
   scope: Scope,
   info: TableInfo,
   keys: unknown[][],
-  lock = false,
+  opts: ReadOptions = {},
 ): Capture<Map<string, Row>> {
   const map = new Map<string, Row>();
   if (keys.length === 0) return map;
-  const rows = yield* selectRows(shared, scope, info.table, pkFilter(info, keys), { lock });
+  const rows = yield* selectRows(shared, scope, info.table, pkFilter(info, keys), opts);
   for (const row of rows) map.set(pkString(pkValues(info, row)), row);
   return map;
+}
+
+/**
+ * The lock for reading back rows a statement may have changed. In MySQL's
+ * REPEATABLE READ a plain read gives the transaction's snapshot, older than
+ * the row Opentrail locked, when the statement had nothing to change in it. A
+ * locking read gives the row as it is, and the transaction holds that lock already.
+ */
+function rereadLock(shared: Shared): Lock | undefined {
+  return shared.provider === "mysql" ? "update" : undefined;
+}
+
+/**
+ * The rows an upsert will find, locked. In MySQL's REPEATABLE READ, locking a
+ * key that isn't there locks the gap around it, and two transactions that
+ * hold the same gap each wait for the other to insert in it. So there it
+ * reads first, and locks only the rows that are there, by primary key.
+ */
+function* conflictingRows(
+  shared: Shared,
+  scope: Scope,
+  info: TableInfo,
+  matches: SQL[],
+  lock: Lock | undefined,
+): Capture<Row[]> {
+  if (matches.length === 0) return [];
+  if (shared.provider !== "mysql" || !lock || !scope.inTx || info.pk.length === 0) {
+    return yield* selectRows(shared, scope, info.table, or(...matches), { lock });
+  }
+  const found = yield* selectRows(shared, scope, info.table, or(...matches));
+  const locked = yield* rowsByPk(
+    shared,
+    scope,
+    info,
+    found.map((row) => pkValues(info, row)),
+    { lock },
+  );
+  return [...locked.values()];
 }
 
 /**
@@ -471,14 +629,20 @@ function* rowsByPk(
  * spaces of a CHAR. A key with no row of the same text is looked up alone, so
  * the database pairs it with its row by its own rules.
  */
-function* rowsForKeys(shared: Shared, scope: Scope, info: TableInfo, keys: unknown[][]): Capture<Map<string, Row>> {
-  const stored = yield* rowsByPk(shared, scope, info, keys);
+function* rowsForKeys(
+  shared: Shared,
+  scope: Scope,
+  info: TableInfo,
+  keys: unknown[][],
+  updated?: Set<Row>,
+): Capture<Map<string, Row>> {
+  const stored = yield* rowsByPk(shared, scope, info, keys, { updated });
   const map = new Map<string, Row>();
   for (const key of keys) {
     const id = pkString(key);
     if (map.has(id)) continue;
     const row =
-      stored.get(id) ?? (yield* selectRows(shared, scope, info.table, pkFilter(info, [key]), { limit: 1 }))[0];
+      stored.get(id) ?? (yield* selectRows(shared, scope, info.table, pkFilter(info, [key]), { limit: 1, updated }))[0];
     if (row) map.set(id, row);
   }
   return map;
@@ -643,7 +807,13 @@ function* readCascade(
         const keys = distinctKeys(parents, ref.referenced);
         if (keys.length === 0) continue;
         const where = keyFilter(ref.columns, keys);
-        const found = yield* selectRows(shared, scope, ref.table, where, { limit: shared.maxRows + 1, lock: true });
+        const lock = lockFor(
+          shared,
+          child ?? keyColumns(shared, ref.table),
+          verb,
+          ref.columns.map((c) => c.key),
+        );
+        const found = yield* selectRows(shared, scope, ref.table, where, { limit: shared.maxRows + 1, lock });
         if (found.length > shared.maxRows) {
           if (child) {
             const [counted] = (yield { read: scope.raw.select({ n: count() }).from(ref.table).where(where) }) as {
@@ -698,12 +868,11 @@ function* writeCascade(shared: Shared, scope: Scope, from: string, cascade: Casc
   };
   for (const { info, rows } of cascade.rows.values()) {
     const before = [...rows.values()];
-    const after = yield* rowsByPk(
-      shared,
-      scope,
-      info,
-      before.map(({ row }) => pkValues(info, row)),
-    );
+    const keysOf = (verb: Verb) => before.filter((r) => r.verb === verb).map((r) => pkValues(info, r.row));
+    const after = new Map([
+      ...(yield* rowsByPk(shared, scope, info, keysOf("deleted"))),
+      ...(yield* rowsByPk(shared, scope, info, keysOf("updated"), { lock: rereadLock(shared) })),
+    ]);
     const events: LogInput<AnyDrizzle, string>[] = [];
     let lost = 0;
     for (const { row, verb } of before) {
@@ -756,7 +925,8 @@ function* captureChange(
     return yield* sumUp("uses a join or a WITH clause");
   }
   const limit = Math.min(typeof cfg.limit === "number" ? cfg.limit : Number.POSITIVE_INFINITY, shared.maxRows + 1);
-  const before = yield* selectRows(shared, scope, info.table, where, { limit, orderBy: cfg.orderBy, lock: true });
+  const lock = lockFor(shared, info, verb, Object.keys(cfg.set ?? {}), refs);
+  const before = yield* selectRows(shared, scope, info.table, where, { limit, orderBy: cfg.orderBy, lock });
   if (before.length > shared.maxRows) return yield* sumUp(`more than ${shared.maxRows} rows`);
   const cascade =
     before.length > 0 && refs.length > 0 ? yield* readCascade(shared, scope, kind, before, refs) : undefined;
@@ -794,6 +964,7 @@ function* captureChange(
       scope,
       info,
       before.map((r) => pkValues(info, r)),
+      { lock: rereadLock(shared) },
     );
     let missing = 0;
     for (const row of before) {
@@ -928,7 +1099,7 @@ function paramValue(value: unknown): { known: boolean; value?: unknown } {
 
 /** Where a `returning()` puts each primary key column, when it returns all of them. */
 function returningPaths(info: TableInfo, cfg: AnyDrizzle): string[][] | undefined {
-  if (!Array.isArray(cfg.returning)) return undefined;
+  if (!Array.isArray(cfg.returning) || info.pk.length === 0) return undefined;
   const paths = info.pk.map((p) => {
     const found = (cfg.returning as { path: string[]; field: unknown }[]).find((f) => f.field === p.column);
     return found?.path;
@@ -969,6 +1140,162 @@ function keysFromAutoId(shared: Shared, count: number, result: AnyDrizzle): unkn
   return undefined;
 }
 
+/**
+ * Filters for the rows an upsert will find or make: by primary key, by the
+ * unique columns the schema declares, and by the ones the statement names as
+ * its conflict target. Undefined when a row has none of them in its values.
+ */
+function matchesOf(
+  info: TableInfo,
+  cfg: AnyDrizzle,
+  values: Record<string, unknown>[],
+  keys: unknown[][] | undefined,
+): SQL[] | undefined {
+  if (info.pk.length === 0) return undefined;
+  const own = keysByName(info.table);
+  const targets = ((cfg[UPSERT_TARGETS] ?? []) as string[][])
+    .map((names) => names.map((name) => own.get(name)))
+    .filter((set): set is { key: string; column: Column }[] => set.every((c) => c !== undefined));
+  const matches: SQL[] = keys ? [pkFilter(info, keys) as SQL] : [];
+  let missing = false;
+  for (const row of values) {
+    let found = keys !== undefined;
+    for (const set of [...info.unique, ...targets]) {
+      const given = set.map((c) => ({ column: c.column, ...paramValue(row[c.key]) }));
+      if (!given.every((g) => g.known)) continue;
+      matches.push(and(...given.map((g) => eq(g.column, g.value))) as SQL);
+      found = true;
+    }
+    if (!found) missing = true;
+  }
+  return missing ? undefined : matches;
+}
+
+interface Upsert {
+  values: Record<string, unknown>[];
+  /** The primary keys in the values, when every row has one. */
+  keys: unknown[][] | undefined;
+  /** Filters for the rows it will find or make. */
+  matches: SQL[];
+  refs: Reference[];
+  run: () => Capture<unknown>;
+  sumCascade: () => Capture<void>;
+}
+
+/** An insert that updates the rows it conflicts with, or leaves them alone. */
+function* captureUpsert(
+  shared: Shared,
+  scope: Scope,
+  info: TableInfo,
+  cfg: AnyDrizzle,
+  { values, keys, matches, refs, run, sumCascade }: Upsert,
+): Capture<unknown> {
+  // Without a `set` it leaves the rows it conflicts with alone (`onConflictDoNothing`, `ignore`), and locks none.
+  const set: Set<string> | undefined = cfg[UPSERT_SET];
+  const lock = set && lockFor(shared, info, "updated", set, refs);
+  const beforeRows = yield* conflictingRows(shared, scope, info, matches, lock);
+  const before = new Map(beforeRows.map((r) => [pkString(pkValues(info, r)), r]));
+  const beforeKeys = beforeRows.map((r) => pkValues(info, r));
+  const cascade =
+    beforeRows.length > 0 && refs.length > 0
+      ? yield* readCascade(shared, scope, "update", beforeRows, refs)
+      : undefined;
+  const result = yield* run();
+  const affected = affectedRows(result);
+
+  // Read the rows it wrote: those RETURNING names, or those at the new keys, or those the unique columns find.
+  // On Postgres each says whether this transaction updated it, for a row another one added after the first read.
+  const updated = set && scope.inTx && shared.provider === "pg" ? new Set<Row>() : undefined;
+  const returnedKeys = keysFromReturning(info, cfg, result);
+  const after = new Map<string, Row>();
+  if (returnedKeys || keys) {
+    const touched = returnedKeys ?? [...(keys ?? []), ...beforeKeys];
+    for (const [id, row] of yield* rowsForKeys(shared, scope, info, touched, updated)) after.set(id, row);
+  } else {
+    const found = yield* selectRows(shared, scope, info.table, or(...matches), { updated });
+    for (const row of found) after.set(pkString(pkValues(info, row)), row);
+    // Rows whose unique column the update changed.
+    const moved = beforeKeys.filter((key) => !after.has(pkString(key)));
+    for (const [id, row] of yield* rowsByPk(shared, scope, info, moved)) after.set(id, row);
+  }
+  const reread = rereadLock(shared);
+  if (reread && set && scope.inTx) {
+    const now = yield* rowsByPk(shared, scope, info, beforeKeys, { lock: reread });
+    for (const [id, row] of after) after.set(id, now.get(pkString(pkValues(info, row))) ?? row);
+  }
+
+  const events: LogInput<AnyDrizzle, string>[] = [];
+  const newKeys = keys && new Set(keys.map(pkString));
+  const seen = new Set<string>();
+  const created: Row[] = [];
+  let unseen = 0;
+  for (const [id, row] of after) {
+    // By the key as stored: a given "007" and the row 7 found before are the same row.
+    const storedId = pkString(pkValues(info, row));
+    if (seen.has(storedId)) continue;
+    seen.add(storedId);
+    const b = before.get(storedId);
+    if (b) {
+      const changes = set ? diff(info.ignore, b, row) : {};
+      if (Object.keys(changes).length > 0) events.push(rowEvent(info, "updated", row, changes));
+    } else if (updated?.has(row) || (newKeys && !newKeys.has(id))) {
+      unseen++;
+      events.push(unreadUpdate(info, row));
+    } else created.push(row);
+  }
+
+  if (set) {
+    const added = addedMeanwhile(shared, affected, values.length, created.length);
+    if (added > 0 && added === created.length) events.push(...created.map((row) => unreadUpdate(info, row)));
+    else {
+      events.push(...created.map((row) => createdEvent(info, row)));
+      // Some of those were there already, and the database doesn't say which.
+      if (added > 0) events.push(summaryEvent(info, "updated", added, undefined, UNREAD));
+    }
+    unseen += added;
+    // Rows neither created nor found conflicted on something Opentrail can't see, such as a unique index
+    // the Drizzle schema doesn't declare.
+    const lost = returnedKeys ? 0 : values.length - (created.length - added) - beforeRows.length - unseen;
+    if (lost > 0 && affected !== 0) {
+      unseen += lost;
+      events.push(summaryEvent(info, "updated", lost, undefined, "upserted rows not identified"));
+    }
+  } else {
+    // It wrote only new rows. When that is fewer than the new ones found, another transaction added some.
+    const wrote = returnedKeys ? created.length : (affected ?? created.length);
+    if (wrote === created.length) events.push(...created.map((row) => createdEvent(info, row)));
+    else if (wrote > 0) events.push(summaryEvent(info, "created", wrote, undefined, "inserted rows not identified"));
+  }
+  if (info.captured) yield* emit(info, events);
+  if (cascade) yield* writeCascade(shared, scope, info.name, cascade);
+  // Rows it updated that Opentrail didn't read first may have changed others through foreign keys too.
+  if (unseen > 0) yield* sumCascade();
+  return result;
+}
+
+function createdEvent(info: TableInfo, row: Row): LogInput<AnyDrizzle, string> {
+  return rowEvent(info, "created", row, diff(info.ignore, null, row));
+}
+
+/** An upsert's update of a row Opentrail didn't read first: the event names the row, without what changed. */
+function unreadUpdate(info: TableInfo, row: Row): LogInput<AnyDrizzle, string> {
+  const { action, target } = rowEvent(info, "updated", row, {});
+  const reason =
+    "old values not read: another transaction added the row meanwhile, or the upsert found it by a unique key " +
+    "that isn't in the Drizzle schema";
+  return { action, target, metadata: { table: info.name, reason } } as LogInput<AnyDrizzle, string>;
+}
+
+/**
+ * How many of the rows an upsert seems to have created it updated instead:
+ * another transaction added them after Opentrail looked. MySQL counts 1 for a
+ * row it inserts and 2 for one it updates, so a higher count than that says so.
+ */
+function addedMeanwhile(shared: Shared, affected: number | undefined, given: number, created: number): number {
+  if (shared.provider !== "mysql" || affected === undefined) return 0;
+  return Math.min(created, Math.max(0, affected - (created + 2 * (given - created))));
+}
+
 function* captureInsert(shared: Shared, scope: Scope, info: TableInfo, builder: AnyDrizzle): Capture<unknown> {
   const cfg = builder.config;
   // Takes out the ids fillDefaultKeys put in, once the insert has run.
@@ -991,9 +1318,10 @@ function* captureInsert(shared: Shared, scope: Scope, info: TableInfo, builder: 
   const values: Record<string, unknown>[] | undefined = Array.isArray(cfg.values) ? cfg.values : undefined;
   const summary = function* (reason: string, count?: number): Capture<unknown> {
     const result = yield* run();
-    if (info.captured) {
-      yield* emit(info, [summaryEvent(info, "created", count ?? affectedRows(result), undefined, reason)]);
-    }
+    // MySQL counts a row an upsert updates twice; the other counts are the rows it wrote.
+    const changed = affectedRows(result);
+    const rows = shared.provider === "mysql" && cfg[UPSERT_SET] ? count : (changed ?? count);
+    if (info.captured && changed !== 0) yield* emit(info, [summaryEvent(info, "created", rows, undefined, reason)]);
     yield* sumCascade();
     return result;
   };
@@ -1006,68 +1334,19 @@ function* captureInsert(shared: Shared, scope: Scope, info: TableInfo, builder: 
   const allKnown = given.every((k) => k.every((v) => v.known));
   // A table that isn't captured may have no primary key Opentrail can name.
   const keys = allKnown && info.pk.length > 0 ? given.map((k) => k.map((v) => v.value)) : undefined;
-  const upsert =
-    shared.provider === "mysql"
-      ? Boolean(cfg.onConflict) || Boolean(cfg.ignore)
-      : Array.isArray(cfg.onConflict)
-        ? cfg.onConflict.length > 0
-        : Boolean(cfg.onConflict);
-
-  if (upsert) {
-    const returned = info.pk.length > 0 && returningPaths(info, cfg) !== undefined;
-    if (!keys && !returned) return yield* summary("upsert without the primary key in its values");
-    // A conflict on another unique column updates a row with another key, so find those rows too.
-    const matches: SQL[] = keys ? [pkFilter(info, keys) as SQL] : [];
-    for (const row of values) {
-      for (const set of info.unique) {
-        const given = set.map((c) => ({ column: c.column, ...paramValue(row[c.key]) }));
-        if (given.every((g) => g.known)) matches.push(and(...given.map((g) => eq(g.column, g.value))) as SQL);
-      }
+  if (isUpsert(shared, cfg)) {
+    const matches = matchesOf(info, cfg, values, keys);
+    if (!matches && !returningPaths(info, cfg)) {
+      return yield* summary("upsert without a primary key or unique column in its values");
     }
-    const beforeRows =
-      matches.length > 0 ? yield* selectRows(shared, scope, info.table, or(...matches), { lock: true }) : [];
-    const before = new Map(beforeRows.map((r) => [pkString(pkValues(info, r)), r]));
-    const cascade =
-      beforeRows.length > 0 && refs.length > 0
-        ? yield* readCascade(shared, scope, "update", beforeRows, refs)
-        : undefined;
-    const result = yield* run();
-    // RETURNING names the rows the upsert wrote; without it, look at the new keys and the rows found before.
-    const returnedKeys = keysFromReturning(info, cfg, result);
-    const touched = returnedKeys ?? [...(keys ?? []), ...beforeRows.map((r) => pkValues(info, r))];
-    const after = yield* rowsForKeys(shared, scope, info, touched);
-    const fresh = new Set((keys ?? []).map(pkString));
-    const events: LogInput<AnyDrizzle, string>[] = [];
-    const seen = new Set<string>();
-    let created = 0;
-    let unknown = 0;
-    for (const key of touched) {
-      const id = pkString(key);
-      const a = after.get(id);
-      if (!a) continue;
-      // By the key as stored: a given "007" and the row 7 found before are the same row.
-      const storedId = pkString(pkValues(info, a));
-      if (seen.has(storedId)) continue;
-      seen.add(storedId);
-      const b = before.get(storedId);
-      if (b) {
-        const changes = diff(info.ignore, b, a);
-        if (Object.keys(changes).length > 0) events.push(rowEvent(info, "updated", a, changes));
-      } else if (!keys || fresh.has(id)) {
-        created++;
-        events.push(rowEvent(info, "created", a, diff(info.ignore, null, a)));
-      } else unknown++;
-    }
-    // Rows that were neither created nor found before conflicted on something Opentrail can't see,
-    // such as a unique index the Drizzle schema doesn't declare.
-    if (!returnedKeys) unknown = Math.max(0, values.length - created - beforeRows.length);
-    const unseen = unknown > 0 && (affectedRows(result) ?? 1) > 0;
-    if (unseen) events.push(summaryEvent(info, "updated", unknown, undefined, "upserted rows not identified"));
-    if (info.captured) yield* emit(info, events);
-    if (cascade) yield* writeCascade(shared, scope, info.name, cascade);
-    // Rows it updated that Opentrail couldn't name may have changed others through foreign keys too.
-    if (unseen) yield* sumCascade();
-    return result;
+    return yield* captureUpsert(shared, scope, info, cfg, {
+      values,
+      keys,
+      matches: matches ?? [],
+      refs,
+      run,
+      sumCascade,
+    });
   }
 
   if (!info.captured) return yield* run();
@@ -1120,13 +1399,24 @@ function unreadRows(changed: number | undefined, read: number): number {
 
 // ---------- a transaction of its own ----------
 
+const UPSERTS = new Set<string | symbol>(["onConflictDoUpdate", "onConflictDoNothing", "onDuplicateKeyUpdate"]);
+
 /** The columns an upsert's update sets, kept on its config: Drizzle keeps only the SQL it builds from them. */
 const UPSERT_SET = Symbol("opentrail.upsertSet");
+/** The names of the columns each conflict target has, kept the same way. */
+const UPSERT_TARGETS = Symbol("opentrail.upsertTargets");
 
-function noteUpsertSet(builder: AnyDrizzle, config: unknown): void {
+function noteUpsert(builder: AnyDrizzle, config: unknown): void {
   const cfg = builder?.config;
-  const set = (config as { set?: unknown } | undefined)?.set;
-  if (!cfg || !set || typeof set !== "object") return;
+  const { set, target } = (config ?? {}) as { set?: unknown; target?: unknown };
+  if (!cfg) return;
+  const columns = (Array.isArray(target) ? target : [target]).filter((c): c is Column => is(c, Column));
+  if (columns.length > 0) cfg[UPSERT_TARGETS] = [...(cfg[UPSERT_TARGETS] ?? []), columns.map((c) => c.name)];
+  noteUpsertSet(cfg, set);
+}
+
+function noteUpsertSet(cfg: AnyDrizzle, set: unknown): void {
+  if (!set || typeof set !== "object") return;
   const columns: Set<string> = cfg[UPSERT_SET] ?? new Set();
   for (const key of Object.keys(set)) columns.add(key);
   cfg[UPSERT_SET] = columns;
@@ -1258,9 +1548,21 @@ async function runInSyncTransaction<T>(
 }
 
 /**
+ * Whether an error says the driver has no transactions, as Drizzle's HTTP and
+ * proxy drivers and D1 do: "No transactions support in neon-http driver". A
+ * busy pool or a lost connection says something else. The message of a
+ * failed query holds its SQL, so its cause is read instead.
+ */
+function hasNoTransactions(error: unknown): boolean {
+  const { query, cause } = (error ?? {}) as { query?: unknown; cause?: unknown };
+  const reason = query !== undefined && cause !== undefined ? cause : error;
+  return /transaction/i.test(String((reason as { message?: unknown } | null)?.message ?? ""));
+}
+
+/**
  * Runs `fn` in a transaction of its own. A driver without interactive
- * transactions throws before `fn` starts: then `fallback` runs, as before,
- * with one warning.
+ * transactions says so before `fn` starts: then `fallback` runs, with one
+ * warning. Any other error is thrown, and nothing was changed.
  */
 async function inOwnTransaction<T>(
   shared: Shared,
@@ -1279,7 +1581,7 @@ async function inOwnTransaction<T>(
       shared.provider === "mysql" ? { isolationLevel: "read committed" } : undefined,
     );
   } catch (error) {
-    if (started) throw error;
+    if (started || !hasNoTransactions(error)) throw error;
     if (!shared.warnedNoTransaction) {
       shared.warnedNoTransaction = true;
       (shared.audit.options.logger ?? console).warn(
@@ -1356,6 +1658,16 @@ function wrapBuilder(
       const value = Reflect.get(target, prop, target);
       const built = typeof target === "object" && "config" in target;
       if (built && typeof value === "function") {
+        // Another query asks for this one's SQL, to run it as a part of itself: db.$with("x").as(write), or sql`${write}`.
+        if (prop === "getSQL" && records(target)) {
+          return () => {
+            throw new OpentrailError(
+              "CONFIG",
+              `A change to "${info.name}" inside another query, such as db.$with(), can't be recorded. ` +
+                "Run it on its own, with the other query in the same db.transaction().",
+            );
+          };
+        }
         if (prop === "then") {
           return (onFulfilled?: AnyDrizzle, onRejected?: AnyDrizzle) =>
             capture(target, () => new Promise((resolve, reject) => value.call(target, resolve, reject))).then(
@@ -1412,9 +1724,7 @@ function wrapBuilder(
       if (typeof value === "function") {
         return (...args: unknown[]) => {
           const out = value.apply(target, args);
-          if (kind === "insert" && (prop === "onConflictDoUpdate" || prop === "onDuplicateKeyUpdate")) {
-            noteUpsertSet(out, args[0]);
-          }
+          if (kind === "insert" && UPSERTS.has(prop)) noteUpsert(out, args[0]);
           if (out === target) return proxy;
           return isDrizzleObject(out) ? wrapBuilder(shared, scope, info, kind, out) : out;
         };
@@ -1427,10 +1737,11 @@ function wrapBuilder(
 
 /** Wraps anything that can start insert, update and delete queries: a db, a transaction, or `db.with(...)`. */
 function wrapSource<T extends object>(shared: Shared, raw: T, inTx: boolean): T {
-  const scope: Scope = { raw, inTx };
+  const scope: Scope = { raw: primaryOf(raw), inTx };
   return new Proxy(raw, {
     get(target: AnyDrizzle, prop) {
       const value = Reflect.get(target, prop, target);
+      if (prop === "$primary" && value) return wrapSource(shared, value, inTx);
       if (typeof value !== "function") return value;
       if (prop === "insert" || prop === "update" || prop === "delete") {
         return (table: Table, ...rest: unknown[]) => {
@@ -1498,7 +1809,7 @@ function wrapWith(shared: Shared, holder: object, scope: Scope): object {
  * change and the event share a transaction, so they commit or roll back
  * together: the app's `db.transaction()`, or outside one, a transaction
  * Opentrail opens (see `transaction`). On Postgres and MySQL the rows are
- * locked with `FOR UPDATE` as they are read.
+ * locked as they are read, as the statement itself locks them.
  *
  * Prepared statements are recorded too: each run reads the rows with the
  * placeholder values it was given.
@@ -1507,8 +1818,9 @@ function wrapWith(shared: Shared, holder: object, scope: Scope): object {
  * tables (`ON DELETE CASCADE`, `SET NULL`, `ON UPDATE CASCADE`) are recorded
  * as well, with `metadata.cascadeFrom` naming the table the statement was on.
  *
- * Not recorded: raw SQL (`db.execute`), `db.batch()`, migrations and
- * changes made outside the app.
+ * Not recorded: raw SQL (`db.execute`), migrations and changes made outside
+ * the app. A captured write in `db.batch()`, or inside another query
+ * (`db.$with()`), throws.
  */
 export function withAudit<TDb extends object>(db: TDb, audit: Opentrail<AnyDrizzle>, options: WithAuditOptions): TDb {
   const maxRows = options.maxRows ?? 100;
@@ -1519,17 +1831,25 @@ export function withAudit<TDb extends object>(db: TDb, audit: Opentrail<AnyDrizz
     throw new OpentrailError("CONFIG", "withAudit needs at least one table in `tables`.");
   }
   const provider = detectProvider(db);
+  const tables = schemaTables(options.schema ?? (db as AnyDrizzle)._?.fullSchema);
+  const fullNames = new Map<string, Set<string>>();
+  for (const table of tables) {
+    const short = shortName(table);
+    fullNames.set(short, (fullNames.get(short) ?? new Set()).add(tableName(table)));
+  }
   const shared: Shared = {
     provider,
     audit,
     maxRows,
-    tables: new Map(),
+    tables: new WeakMap(),
+    fullNames,
     options,
-    references: readReferences(provider, options.schema ?? (db as AnyDrizzle)._?.fullSchema),
+    references: readReferences(provider, tables),
     reaches: new Map(),
     warnedNoSchema: false,
     warnedNoTransaction: false,
   };
+  if (tables.size > 0) checkTables(shared, tables);
   if ((db as AnyDrizzle).resultKind === "sync" && options.transaction !== false) {
     (audit.options.logger ?? console).warn(
       "[opentrail] This SQLite driver runs statements synchronously, so its transactions can't wait for an event " +

@@ -1,10 +1,16 @@
-import type { BetterAuthClientPlugin } from "better-auth/client";
-import type { FeedEndpoints } from "./feed";
+import type { BetterAuthClientPlugin, BetterFetchOption } from "better-auth/client";
+import type { FeedEndpoints, FeedQuery } from "./feed";
 
 /** The server plugin as the auth client infers it: the feed's endpoints. */
 interface AuditServerPlugin {
   id: "opentrail-audit";
-  endpoints: FeedEndpoints;
+  // The export is below: the endpoint answers with a file, which the auth client reads as text.
+  endpoints: Omit<FeedEndpoints, "exportAuditLog">;
+}
+
+/** The auth client reads CSV as text, and NDJSON as a `Blob`. */
+async function asText(value: unknown): Promise<unknown> {
+  return value instanceof Blob ? value.text() : value;
 }
 
 /**
@@ -26,7 +32,6 @@ export function opentrailAuditClient() {
     pathMethods: {
       "/audit/feed": "GET",
       "/audit/actions": "GET",
-      "/audit/export": "GET",
     },
     getActions: ($fetch) => ({
       audit: {
@@ -36,6 +41,21 @@ export function opentrailAuditClient() {
             method: "GET",
             ...fetchOptions,
           }),
+        /** The events that match, as the text of a file: CSV, or NDJSON with `format: "ndjson"`. */
+        export: async (options?: {
+          query?: FeedQuery & { format?: "csv" | "ndjson" };
+          fetchOptions?: Omit<BetterFetchOption, "method" | "query">;
+        }) => {
+          const answer = await $fetch<string>("/audit/export", {
+            ...options?.fetchOptions,
+            method: "GET",
+            query: options?.query,
+          });
+          // With `throw: true`, the auth client gives the data itself instead of { data, error }.
+          if (!answer || typeof answer !== "object" || !("data" in answer))
+            return (await asText(answer)) as typeof answer;
+          return { ...answer, data: await asText(answer.data) } as typeof answer;
+        },
       },
     }),
   } satisfies BetterAuthClientPlugin;

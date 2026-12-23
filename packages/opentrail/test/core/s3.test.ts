@@ -222,8 +222,9 @@ describe("s3Sink", () => {
     ]);
   });
 
-  it("archiveCheckpoints writes one object per checkpoint", async () => {
-    const { endpoint, puts } = await fakeS3();
+  it("archiveCheckpoints writes one object per checkpoint, and never writes over one", async () => {
+    // The second run finds each object there: S3 answers 412 to If-None-Match.
+    const { endpoint, puts } = await fakeS3([200, 412, 503]);
     const audit = opentrail({
       database: memoryAdapter(),
       secret: "checkpoint-secret-that-is-32-chars-long",
@@ -233,12 +234,13 @@ describe("s3Sink", () => {
     await audit.log({ action: "invoice.created" });
     await new Promise((r) => setTimeout(r, 5));
     const { created } = await audit.checkpoint();
-    expect(
-      await archiveCheckpoints(created, { bucket: "audit-archive", region: "auto", endpoint, credentials }),
-    ).toEqual({
-      archived: 1,
-    });
-    expect(puts[0]?.url).toBe("/audit-archive/opentrail/checkpoints/000000000001.json");
+    const options = { bucket: "audit-archive", region: "auto", endpoint, credentials };
+    expect(await archiveCheckpoints(created, options)).toEqual({ archived: 1 });
+    expect(puts[0]?.url).toBe(`/audit-archive/opentrail/checkpoints/000000000001_${created[0]?.hash}.json`);
+    expect(puts[0]?.headers["if-none-match"]).toBe("*");
+    expect(puts[0]?.headers.authorization).toContain("if-none-match");
+    expect(await archiveCheckpoints(created, options)).toEqual({ archived: 1 });
+    await expect(archiveCheckpoints(created, options)).rejects.toThrow("S3 answered 503");
     expect(JSON.parse(puts[0]?.body ?? "")).toMatchObject({ seq: 1, count: 1, hash: created[0]?.hash });
   });
 });
@@ -301,6 +303,24 @@ describe.skipIf(!S3_URL)("s3Sink on a real S3 server", () => {
       .split("\n")
       .map((l) => JSON.parse(l));
     expect(lines.map((e) => e.action)).toEqual(["invoice.created", "invoice.paid"]);
+
+    // A checkpoint's copy is written once: a second run leaves it, and a forged one can't take its place.
+    const signing = { database: memoryAdapter(), secret: "checkpoint-secret-that-is-32-chars-long" };
+    const signed = opentrail({ ...signing, checkpoints: { delay: 0 } });
+    await signed.log({ action: "invoice.created" });
+    await new Promise((r) => setTimeout(r, 5));
+    const { created } = await signed.checkpoint();
+    const writer = s3Writer({ bucket, region: "us-east-1", endpoint: S3_URL, credentials: server });
+    await archiveCheckpoints(created, writer);
+    await archiveCheckpoints(created, writer);
+    const forged = created.map((c) => ({ ...c, root: "forged", hash: "forged" }));
+    await archiveCheckpoints(forged, writer);
+    const copies = await (await call("GET", `/${bucket}`, {}, "?prefix=opentrail%2Fcheckpoints%2F")).text();
+    expect([...copies.matchAll(/<Key>([^<]+)<\/Key>/g)].map((m) => m[1]).sort()).toEqual(
+      [created[0]?.hash, "forged"].map((h) => `opentrail/checkpoints/000000000001_${h}.json`).sort(),
+    );
+    const versions = await (await call("GET", `/${bucket}`, {}, "?prefix=opentrail%2Fcheckpoints%2F&versions=")).text();
+    expect([...versions.matchAll(/<Version>/g)]).toHaveLength(2);
 
     // A locked version can't be deleted, not even by the bucket's owner.
     const del = await call("DELETE", `/${bucket}/${key}`, {}, `?versionId=${encodeURIComponent(versionId)}`);

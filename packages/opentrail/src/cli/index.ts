@@ -1,10 +1,17 @@
 #!/usr/bin/env node
 import { run } from "./run";
 
+// The reader of a pipe left, as in `opentrail export -o - | head`: it has what it wanted.
+process.stdout.on("error", (error: NodeJS.ErrnoException) => {
+  if (error.code !== "EPIPE") throw error;
+  process.exit(0);
+});
+
 const argv = process.argv.slice(2);
 const code = await run(argv, {
   cwd: process.cwd(),
-  out: (text) => process.stdout.write(text),
+  out: (text) =>
+    process.stdout.write(text) ? undefined : new Promise<void>((resolve) => process.stdout.once("drain", resolve)),
   err: (text) => process.stderr.write(text),
   // Only ask when someone can answer: in CI and scripts, --yes is needed.
   confirm: process.stdin.isTTY

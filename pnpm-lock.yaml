@@ -159,6 +159,10 @@ importers:
       pg:
         specifier: ^8.23.1
         version: 8.23.1
+    devDependencies:
+      '@types/pg':
+        specifier: ^8.23.1
+        version: 8.23.1
 
   examples/express-kysely:
     dependencies:
@@ -187,9 +191,15 @@ importers:
         specifier: ^20.6.0
         version: 20.6.0
     devDependencies:
+      '@types/better-sqlite3':
+        specifier: ^9.6.0
+        version: 9.6.0
       '@types/express':
         specifier: ^5.0.6
         version: 5.0.6
+      '@types/pg':
+        specifier: ^8.23.1
+        version: 8.23.1
 
   examples/hono-prisma:
     dependencies:
@@ -384,6 +394,9 @@ importers:
       fastify:
         specifier: ^5.12.10
         version: 5.12.10
+      hono:
+        specifier: ^5.0.3
+        version: 5.0.3
       jsdom:
         specifier: ~31.2.0
         version: 31.2.0(@noble/hashes@2.5.1)

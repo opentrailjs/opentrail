@@ -1,7 +1,11 @@
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
 import { type BetterAuthOptions, betterAuth } from "better-auth";
 import { memoryAdapter as authMemoryAdapter } from "better-auth/adapters/memory";
 import { organization, twoFactor } from "better-auth/plugins";
 import { getTestInstance } from "better-auth/test";
+import express from "express";
+import Fastify from "fastify";
 import { describe, expect, it, vi } from "vitest";
 import {
   type AuthAction,
@@ -12,6 +16,8 @@ import {
   opentrailAudit,
   ownActivity,
 } from "../../src/better-auth";
+import { opentrailExpress } from "../../src/express";
+import { opentrailFastify } from "../../src/fastify";
 import { type AuditEvent, defineActions, memoryAdapter, opentrail } from "../../src/index";
 
 const PASSWORD = "correct horse battery staple";
@@ -566,6 +572,35 @@ describe("betterAuthContext", () => {
     expect(await helpers.getOrganizationId(anonymous)).toBeUndefined();
   });
 
+  it("reads the session in Express and Fastify too", async () => {
+    const t = await setup();
+    await t.signUp("abebe@example.com", "Abebe");
+    const { user, headers } = await t.signIn("abebe@example.com");
+    const org = await t.auth.api.createOrganization({ body: { name: "Acme", slug: "acme" }, headers });
+    await t.auth.api.setActiveOrganization({ body: { organizationId: org?.id }, headers });
+    const audit = opentrail({ database: memoryAdapter() });
+    const getSession = vi.spyOn(t.auth.api, "getSession");
+    const cookie = headers.get("cookie") as string;
+    const expected = { actor: { type: "user", id: user.id, name: "Abebe" }, organizationId: org?.id };
+
+    const app = express();
+    app.use(opentrailExpress(audit, betterAuthContext(t.auth)));
+    app.get("/", async (_req, res) => void res.json(await audit.log({ action: "invoice.updated" })));
+    const server = app.listen(0);
+    await once(server, "listening");
+    const res = await fetch(`http://localhost:${(server.address() as AddressInfo).port}/`, { headers: { cookie } });
+    expect(await res.json()).toMatchObject(expected);
+    expect(getSession).toHaveBeenCalledTimes(1);
+    server.close();
+
+    const fast = Fastify();
+    await fast.register(opentrailFastify(audit, betterAuthContext(t.auth)));
+    fast.get("/", () => audit.log({ action: "invoice.updated" }));
+    expect((await fast.inject({ url: "/", headers: { cookie } })).json()).toMatchObject(expected);
+    expect(getSession).toHaveBeenCalledTimes(2);
+    await fast.close();
+  });
+
   it("works with withContext, so app events get the signed-in actor", async () => {
     const t = await setup();
     await t.signUp("abebe@example.com", "Abebe");
@@ -576,6 +611,26 @@ describe("betterAuthContext", () => {
     const actor = await getActor(request);
     const event = await audit.withContext({ actor }, () => audit.log({ action: "invoice.updated" }));
     expect(event?.actor).toEqual({ type: "user", id: user.id, name: "Abebe" });
+  });
+});
+
+describe("a session that can't be read", () => {
+  it("is a failure, not a signed-out person", async () => {
+    const down = async () => {
+      throw new Error("connect ECONNREFUSED");
+    };
+    const auth = { api: { getSession: down, getActiveMember: down } };
+    const request = new Request("https://app.example/api/audit/feed");
+    for (const authorize of [ownActivity(auth), accessByRole(auth, { roles: { owner: "organization" } })]) {
+      const logger = { warn: vi.fn() };
+      const audit = opentrail({ database: memoryAdapter(), authorize, logger });
+      expect((await audit.handler(request)).status).toBe(500);
+      expect(logger.warn).toHaveBeenCalled();
+    }
+    // Better Auth's own refusal of a request is a signed-out person.
+    const refuses = async () => Promise.reject(Object.assign(new Error("Unauthorized"), { statusCode: 401 }));
+    const authorize = ownActivity({ api: { getSession: refuses } });
+    expect((await opentrail({ database: memoryAdapter(), authorize }).handler(request)).status).toBe(403);
   });
 });
 
@@ -687,6 +742,16 @@ describe("ownActivity", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { events: { organizationId?: string }[] };
     expect(body.events.every((e) => e.organizationId === org?.id)).toBe(true);
+
+    // Someone removed from the organization has it in their session still, and reads nothing there.
+    await t.signUp("sara@example.com", "Sara");
+    const sara = await t.signIn("sara@example.com");
+    const orgId = org?.id as string;
+    await t.auth.api.addMember({ body: { userId: sara.user.id, organizationId: orgId, role: "member" } });
+    await t.auth.api.setActiveOrganization({ body: { organizationId: orgId }, headers: sara.headers });
+    expect((await feed.handler(new Request(url, { headers: sara.headers }))).status).toBe(200);
+    await t.auth.api.removeMember({ body: { memberIdOrEmail: "sara@example.com", organizationId: orgId }, headers });
+    expect((await feed.handler(new Request(url, { headers: sara.headers }))).status).toBe(403);
   });
 
   it("names the signed-in user as the one who downloaded", async () => {

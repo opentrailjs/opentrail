@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "start": "node index.ts",
-    "example": "node index.ts"
+    "example": "node index.ts",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "opentrail": "workspace:*",
@@ -13,5 +14,8 @@
     "drizzle-orm": "^0.45.4",
     "mysql2": "^3.27.0",
     "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1"
   }
 }

@@ -1,6 +1,7 @@
 // The browser runtime: it holds Prisma's null values without loading the query engine or Node modules.
 import * as prismaRuntime from "@prisma/client/runtime/index-browser";
 import { loadingForCli } from "../cli-loading";
+import { readById } from "../feed-order";
 import {
   type AdapterOptions,
   type AdapterRow,
@@ -14,7 +15,7 @@ import {
   SEARCH_FIELDS,
   type TableDef,
 } from "../index";
-import { type AnyPrisma, delegateName, readProvider } from "./client";
+import { type AnyPrisma, delegateName, primaryOf, readProvider } from "./client";
 import { type GenerateProvider, generatePrismaModel, MODEL_NAME_PATTERN, modelNameFor } from "./generate";
 
 export interface PrismaAdapterOptions extends AdapterOptions {
@@ -120,7 +121,8 @@ function prismaProvider(prisma: AnyPrisma, given: GenerateProvider | undefined):
  * export const audit = opentrail({ database: prismaAdapter(prisma) });
  * ```
  */
-export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions = {}): OpentrailAdapter {
+export function prismaAdapter(client: AnyPrisma, options: PrismaAdapterOptions = {}): OpentrailAdapter {
+  const prisma = primaryOf(client);
   const model = options.model ?? (options.tableName ? modelNameFor(options.tableName) : "AuditEvent");
   if (!MODEL_NAME_PATTERN.test(model)) {
     throw new OpentrailError("CONFIG", `Invalid model name "${model}".`);
@@ -270,9 +272,12 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
         // The id holds the event time, so this lets the database use the time indexes.
         and.push({ occurredAt: { lte: new Date(idTimestamp(q.cursor)) } }, { id: { lt: q.cursor } });
       }
+      const ids = readById(q);
+      if (ids?.from !== undefined) and.push({ id: { gte: ids.from } });
+      if (ids?.before !== undefined) and.push({ id: { lt: ids.before } });
       return delegate(prisma).findMany({
         where: and.length > 0 ? { AND: and } : {},
-        orderBy: [{ occurredAt: "desc" }, { id: "desc" }],
+        orderBy: ids ? [{ id: "desc" }] : [{ occurredAt: "desc" }, { id: "desc" }],
         take: q.limit,
       }) as Promise<AdapterRow[]>;
     },
@@ -295,11 +300,8 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       for (const table of Object.keys(next.tables)) pluginTable(table);
     },
     async readAfter({ after, limit }) {
-      const where =
-        after === undefined
-          ? {}
-          : // The time bound lets the database start from the time indexes as well as the primary key.
-            { AND: [{ occurredAt: { gte: new Date(idTimestamp(after)) } }, { id: { gt: after } }] };
+      // By id alone: a time bound would leave out a row whose time isn't the one in its id, so verify() would never see it.
+      const where = after === undefined ? {} : { id: { gt: after } };
       return (await delegate(prisma).findMany({ where, orderBy: { id: "asc" }, take: limit })) as AdapterRow[];
     },
     async getRow(table, key, { tx }) {

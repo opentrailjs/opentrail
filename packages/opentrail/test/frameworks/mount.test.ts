@@ -1,5 +1,5 @@
 import "reflect-metadata";
-import { createServer, request as httpRequest, type Server } from "node:http";
+import { Agent, createServer, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Module } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
@@ -112,6 +112,58 @@ describe("toNodeHandler", () => {
     const { status, body } = await postInParts(`${base}/api/audit/echo`, ['{"amount":', "120}"]);
     expect(status).toBe(200);
     expect(JSON.parse(body)).toMatchObject({ body: { amount: 120 } });
+  });
+
+  it("refuses a caller without waiting for the body", async () => {
+    const audit = opentrail({
+      database: memoryAdapter(),
+      authorize: () => false,
+      plugins: [{ id: "echo", endpoints: { echo } }],
+    });
+    const base = await listen(createServer(toNodeHandler(audit)));
+    // A body that never ends: reading it first would hold it in memory, and hold the answer back.
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(`${base}/api/audit/echo`, { method: "POST" }, (res) => {
+        resolve(res.statusCode ?? 0);
+        req.destroy();
+      });
+      req.on("error", reject);
+      req.write("x".repeat(1000));
+    });
+    expect(status).toBe(403);
+  });
+
+  it("answers 413 to a body over the limit, with a length or in chunks, and keeps the connection", async () => {
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    closers.push(async () => agent.destroy());
+    const post = (url: string, size: number, headers: Record<string, string> = {}) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const body = JSON.stringify({ text: "x".repeat(size) });
+        const req = httpRequest(url, { method: "POST", agent, headers }, (res) => {
+          let text = "";
+          res.on("data", (c) => {
+            text += c;
+          });
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: text }));
+        });
+        req.on("error", reject);
+        if (!headers["content-length"]) req.write(body.slice(0, 1000));
+        req.end(headers["content-length"] ? body : body.slice(1000));
+      });
+    const url = `${await listen(createServer(toNodeHandler(setup())))}/api/audit/echo`;
+    const mb = 1024 * 1024;
+    for (const headers of [
+      {} as Record<string, string>,
+      { "content-length": String(2 * mb + JSON.stringify({ text: "" }).length) },
+    ]) {
+      const large = await post(url, 2 * mb, headers);
+      expect(large.status).toBe(413);
+      expect(JSON.parse(large.body)).toMatchObject({ error: { code: "PAYLOAD_TOO_LARGE" } });
+      expect((await post(url, 1000)).status).toBe(200);
+    }
+    // The limit is an option, for an endpoint that takes more.
+    const larger = await listen(createServer(toNodeHandler(setup(), { bodyLimit: 3 * mb })));
+    expect((await post(`${larger}/api/audit/echo`, 2 * mb)).status).toBe(200);
   });
 
   it("keeps every Set-Cookie, streams a large body, and answers HEAD without one", async () => {

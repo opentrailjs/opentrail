@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client/extension";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type AuditEvent, defineActions, opentrail } from "../../src/index";
 import { opentrailExtension, prismaAdapter } from "../../src/prisma/index";
@@ -109,6 +110,198 @@ for (const target of testDatabases) {
       expect(event?.changes?.amount).toEqual({ before: 100, after: null });
       expect(event?.changes?.updatedAt).toBeUndefined();
       expect(await raw.invoice.findMany()).toEqual([]);
+    });
+
+    it("finds a row by an enum whose values have other names in the database", async () => {
+      const cdb = extend(audit, { models: { Ticket: true } });
+      const bug = { board_kind: { board: "web", kind: "BUG" } };
+      const inTransaction = (fn: (c: Any) => Promise<unknown>) => cdb.$transaction(fn);
+      const alone = (fn: (c: Any) => Promise<unknown>) => fn(cdb);
+      for (const run of [inTransaction, alone]) {
+        await run((c) => c.ticket.create({ data: { board: "web", kind: "BUG", title: "a" } }));
+        await run((c) => c.ticket.update({ where: { ...bug, state: "BUG" }, data: { title: "b" } }));
+        await run((c) => c.ticket.updateMany({ where: { state: "BUG" }, data: { title: "c" } }));
+        await run((c) =>
+          c.ticket.upsert({
+            where: bug,
+            create: { board: "web", kind: "BUG", title: "x" },
+            update: { state: "FEATURE" },
+          }),
+        );
+        await run((c) => c.ticket.delete({ where: { ...bug, state: "FEATURE" } }));
+        const events = (await all()).slice(-5);
+        expect(events.map((e) => `${e.action} ${e.target?.id}`)).toEqual([
+          "ticket.created web:BUG",
+          "ticket.updated web:BUG",
+          "ticket.updated web:BUG",
+          "ticket.updated web:BUG",
+          "ticket.deleted web:BUG",
+        ]);
+        expect(events[3]?.changes).toEqual({ state: { before: "BUG", after: "FEATURE" } });
+      }
+    });
+
+    it("records a write whose row it can't read back, by its id", async () => {
+      // As behind row-level security, or with reads that go to a replica that lags.
+      const blind = raw.$extends({
+        query: {
+          team: { findMany: async () => [] },
+        },
+      });
+      const cdb = blind.$extends(opentrailExtension(audit, { models: { Team: true } }));
+      const team = { id: "t1", code: "red", name: "Red" };
+      expect(await cdb.team.create({ data: team })).toEqual(team);
+      await cdb.team.upsert({ where: { id: "t2" }, create: { ...team, id: "t2", code: "blue" }, update: {} });
+      await cdb.team.update({ where: { id: "t1" }, data: { name: "Crimson" } });
+      const events = await all();
+      expect(events.map((e) => `${e.action} ${e.target?.id}`)).toEqual([
+        "team.created t1",
+        "team.created t2",
+        "team.updated t1",
+      ]);
+      for (const event of events) {
+        expect(event.changes).toBeUndefined();
+        expect(event.metadata).toMatchObject({ model: "Team", reason: "the row couldn't be read back" });
+      }
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("couldn't be read back"));
+    });
+
+    it("reads from the primary of a client with read replicas, which may lag behind", async () => {
+      // As @prisma/extension-read-replicas works, with replicas that hold nothing yet.
+      const reads: Record<string, Any> = { findMany: [], findFirst: null, findUnique: null, count: 0 };
+      const readReplicas = Prisma.defineExtension((client: Any) =>
+        client.$extends({
+          client: { $primary: () => client },
+          query: {
+            $allOperations({ args, operation, query, __internalParams }: Any) {
+              return !__internalParams.transaction && operation in reads ? reads[operation] : query(args);
+            },
+          },
+        } as Any),
+      );
+      const spread = raw.$extends(readReplicas);
+      expect(await spread.team.findMany()).toEqual([]);
+      const own = makeAudit({ database: prismaAdapter(spread) });
+      const options = { models: { Team: true as const } };
+      const clients = [
+        spread.$extends(opentrailExtension(own, options)),
+        raw.$extends(opentrailExtension(own, options)).$extends(readReplicas),
+      ];
+      const actor = { type: "user" as const, id: "user_1", name: "Abebe" };
+      for (const cdb of clients) {
+        await tdb.truncate();
+        await cdb.team.create({ data: { id: "t1", code: "red", name: "Red" } });
+        await cdb.team.update({ where: { id: "t1" }, data: { name: "Crimson" } });
+        // A repeated event is found by its key.
+        const viewed = await own.log({ action: "team.viewed", actor, idempotencyKey: "view_1" });
+        expect((await own.log({ action: "team.viewed", actor, idempotencyKey: "view_1" }))?.id).toBe(viewed?.id);
+        expect((await own.get(viewed?.id as string))?.actor).toEqual(actor);
+        const recorded = (await own.query({ limit: 100 })).events.reverse();
+        expect(recorded.map((e) => [e.action, e.changes?.name])).toEqual([
+          ["team.created", { before: null, after: "Red" }],
+          ["team.updated", { before: "Red", after: "Crimson" }],
+          ["team.viewed", undefined],
+        ]);
+      }
+    });
+
+    it("gives a relation read from a write what Prisma gives, and names the row written", async () => {
+      await raw.team.createMany({
+        data: [
+          { id: "t1", code: "red", name: "Red" },
+          { id: "t2", code: "blue", name: "Blue" },
+        ],
+      });
+      const cdb = extend(audit, { models: { Member: true, Badge: true } });
+      const red = { id: "t1", code: "red", name: "Red" };
+      const write = (c: Any, id: string) => [
+        () => c.member.create({ data: { id, teamId: "t1", name: "Sara" } }).team(),
+        () => c.member.update({ where: { id }, data: { name: "Almaz" } }).team({ select: { code: true } }),
+        () => c.member.update({ where: { id }, data: { name: "Abebe" } }).badges(),
+        () => c.member.upsert({ where: { id }, create: { id, teamId: "t2", name: "x" }, update: { name: "y" } }).team(),
+        () =>
+          c.member.update({ where: { id }, data: { badges: { create: { id: `b_${id}`, label: "Lead" } } } }).badges(),
+        () => c.badge.create({ data: { id: `c_${id}`, label: "New" } }).member(),
+        () => c.member.delete({ where: { id } }).team().members(),
+      ];
+      const plain = [];
+      for (const run of write(raw, "m1")) plain.push(await run());
+      await raw.badge.deleteMany();
+      expect(plain[0]).toEqual(red);
+      const audited = [];
+      for (const run of write(cdb, "m1")) audited.push(await run());
+      expect(audited).toEqual(plain);
+      expect((await all()).map((e) => `${e.action} ${e.target?.id}`)).toEqual([
+        "member.created m1",
+        "member.updated m1",
+        "member.updated m1",
+        "member.updated m1",
+        "badge.created b_m1",
+        "badge.created c_m1",
+        "member.deleted m1",
+        // Its key to the member is set to null.
+        "badge.updated b_m1",
+      ]);
+    });
+
+    describe("fields the client leaves out of every result", () => {
+      let hiding: Any;
+      let cdb: Any;
+      beforeAll(() => {
+        hiding = tdb.client({
+          omit: { invoice: { apiToken: true, id: true }, badge: { label: true }, member: { id: true } },
+        });
+      });
+      const captured = { Invoice: { ignore: ["updatedAt"] }, Member: true as const, Badge: true as const };
+      const last = async () => (await all()).at(-1);
+
+      it("records them, and leaves them out of the app's results", async () => {
+        cdb = hiding.$extends(opentrailExtension(audit, { models: captured }));
+        const created = await cdb.invoice.create({ data: { ...newInvoice(), id: "inv_h", apiToken: "one" } });
+        expect(created).toMatchObject({ number: "INV-001" });
+        expect(created).not.toHaveProperty("id");
+        expect(created).not.toHaveProperty("apiToken");
+        expect((await last())?.target?.id).toBe("inv_h");
+        const where = { id: "inv_h" };
+        const writes = [
+          () => cdb.invoice.update({ where, data: { apiToken: "two" } }),
+          () => cdb.invoice.updateMany({ data: { apiToken: "three" } }),
+          () => cdb.invoice.upsert({ where, create: newInvoice(), update: { apiToken: "four" } }),
+          () => cdb.$transaction((tx: Any) => tx.invoice.update({ where, data: { apiToken: "five" } })),
+        ];
+        for (const write of writes) {
+          const before = (await all()).length;
+          const result = await write();
+          expect(result).not.toHaveProperty("id");
+          expect(result).not.toHaveProperty("apiToken");
+          const events = (await all()).slice(before);
+          expect(events.map((e) => [e.action, e.target?.id, Object.keys(e.changes ?? {})])).toEqual([
+            ["invoice.updated", "inv_h", ["apiToken"]],
+          ]);
+        }
+        await cdb.invoice.delete({ where });
+        expect(Object.keys((await last())?.changes ?? {})).toContain("apiToken");
+      });
+
+      it("records them in rows a nested write or a foreign key changes", async () => {
+        cdb = hiding.$extends(opentrailExtension(audit, { models: captured }));
+        await raw.team.create({ data: { id: "t1", code: "red", name: "Red" } });
+        await raw.member.create({ data: { id: "m1", teamId: "t1", name: "Abebe" } });
+        await raw.badge.create({ data: { id: "b1", memberId: "m1", label: "Lead" } });
+        await cdb.member.update({
+          where: { id: "m1" },
+          data: { badges: { update: { where: { id: "b1" }, data: { label: "Captain" } } } },
+        });
+        expect(await last()).toMatchObject({
+          action: "badge.updated",
+          changes: { label: { before: "Lead", after: "Captain" } },
+        });
+        await cdb.team.delete({ where: { id: "t1" } });
+        expect((await all()).slice(-2).map((e) => `${e.action} ${e.target?.id}`)).toEqual([
+          "member.deleted m1",
+          "badge.updated b1",
+        ]);
+      });
     });
 
     it("records one event per row for a bulk update and delete", async () => {
@@ -935,6 +1128,90 @@ for (const target of testDatabases) {
         });
       }
 
+      // On MySQL, Prisma reads and then inserts, and the insert fails on the row that is there.
+      it.skipIf(provider !== "pg")(
+        "doesn't take a row another connection just added for one an upsert created",
+        async () => {
+          for (const inApp of [true, false]) {
+            const id = `t_${inApp}`;
+            const race = interleave("Team", () => raw.team.create({ data: { id, code: id, name: "Theirs" } }));
+            const cdb = race.extend({ models: { Team: true } });
+            const upsert = (c: Any) =>
+              c.team.upsert({ where: { id }, create: { id, code: id, name: "Ours" }, update: { name: "Ours" } });
+            await (inApp ? cdb.$transaction(upsert) : upsert(cdb));
+            expect(await race.state.other).toBe("done");
+            const [event] = (await all()).slice(-1);
+            expect(`${event?.action} ${event?.target?.id}`).toBe(`team.updated ${id}`);
+            expect(event?.changes).toBeUndefined();
+            expect(event?.metadata?.reason).toMatch(/another transaction added/);
+          }
+        },
+      );
+
+      it.skipIf(provider !== "mysql")("doesn't deadlock transactions that upsert different new rows", async () => {
+        const upsert = (c: Any, id: string) =>
+          c.team.upsert({ where: { id }, create: { id, code: id, name: "New" }, update: { name: "Known" } });
+        // MySQL's default REPEATABLE READ: a lock on a row that isn't there holds back every insert around it.
+        const race = interleave("Team", () => raw.team.create({ data: { id: "t9", code: "t9", name: "Other" } }));
+        await race.extend({ models: { Team: true } }).$transaction((tx: Any) => upsert(tx, "t8"));
+        expect(await race.state.other).toBe("done");
+        expect(race.state.blocked).toBe(false);
+        expect((await all()).map((e) => `${e.action} ${e.target?.id}`)).toEqual(["team.created t8"]);
+      });
+
+      describe.skipIf(provider !== "pg")("rows that point at the row", () => {
+        const teams = { Team: true, Member: true } as const;
+        const addMember = (c: Any, id: string) => c.member.create({ data: { id, teamId: "t1", name: "Sara" } });
+
+        it("doesn't deadlock two transactions that each add a row and then update its parent", async () => {
+          await seedTeams();
+          const cdb = extend(audit, { models: teams });
+          let added = 0;
+          let bothAdded = () => {};
+          const both = new Promise<void>((resolve) => (bothAdded = resolve));
+          const join = (id: string) =>
+            cdb.$transaction(async (tx: Any) => {
+              await addMember(tx, id);
+              if (++added === 2) bothAdded();
+              await both;
+              await tx.team.update({ where: { id: "t1" }, data: { name: `Red, joined by ${id}` } });
+            });
+          await Promise.all([join("m8"), join("m9")]);
+          expect((await all()).map((e) => `${e.action} ${e.target?.id}`).sort()).toEqual([
+            "member.created m8",
+            "member.created m9",
+            "team.updated t1",
+            "team.updated t1",
+          ]);
+        });
+
+        it("lets another transaction add one while the row's name changes, and an upsert's", async () => {
+          await seedTeams();
+          const update = interleave("Team", () => addMember(raw, "m8"));
+          await update.extend({ models: teams }).team.update({ where: { code: "red" }, data: { name: "Crimson" } });
+          expect(update.state.blocked).toBe(false);
+          const upsert = interleave("Team", () => addMember(raw, "m9"));
+          await upsert.extend({ models: teams }).team.upsert({
+            where: { id: "t1" },
+            create: { id: "t1", code: "red", name: "Scarlet" },
+            update: { name: "Scarlet" },
+          });
+          expect(upsert.state.blocked).toBe(false);
+        });
+
+        it("holds them back while the row's key changes or it is deleted", async () => {
+          await seedTeams();
+          const update = interleave("Team", () => addMember(raw, "m8"));
+          await update.extend({ models: teams }).team.update({ where: { id: "t1" }, data: { code: "crimson" } });
+          expect(await update.state.other).toBe("done");
+          expect(update.state.blocked).toBe(true);
+          const remove = interleave("Team", () => addMember(raw, "m9"));
+          await remove.extend({ models: teams }).team.delete({ where: { id: "t1" } });
+          expect(await remove.state.other).toBeInstanceOf(Error);
+          expect(remove.state.blocked).toBe(true);
+        });
+      });
+
       it("opens no transaction of its own with transaction: false", async () => {
         const inv = await newInvoice();
         const race = interleave("Invoice", () =>
@@ -973,6 +1250,9 @@ describe("opentrailExtension options", () => {
     expect(() => opentrailExtension(audit, { models: { Invoice: true }, transaction: { maxWait: 1.5 } })).toThrow(
       /transaction.maxWait/,
     );
+    expect(() =>
+      tdb.prisma.$extends(opentrailExtension(audit, { models: { Invoice: { ignore: ["updated_at"] } } })),
+    ).toThrow(/Model "Invoice" has no field "updated_at" to ignore\. It has: "id", /);
     expect(() => tdb.prisma.$extends(opentrailExtension(audit, { models: { Missing: true } }))).toThrow(
       /no model "Missing"/,
     );

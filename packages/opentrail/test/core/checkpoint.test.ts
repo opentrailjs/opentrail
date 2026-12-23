@@ -6,10 +6,12 @@ import { OpentrailError } from "../../src/errors";
 import { idTimestamp, minIdAt } from "../../src/id";
 import { opentrail } from "../../src/opentrail";
 import { definePlugin } from "../../src/plugin";
+import { DEFAULT_RETENTION_TABLE } from "../../src/retention-config";
 import { opentrailSchema } from "../../src/schema";
+import { hmacKey } from "../../src/secret";
 import { toStoredEvent } from "../../src/stored";
 import type { StoredEvent } from "../../src/types";
-import { idAt } from "./old-events";
+import { idAt, oldEvents } from "./old-events";
 
 const SECRET = "a-checkpoint-secret-of-at-least-32-chars";
 const OTHER = "another-checkpoint-secret-32-chars-long!";
@@ -26,6 +28,14 @@ async function keyPair(): Promise<{ privateKey: string; publicKey: string }> {
   const b64 = async (format: "pkcs8" | "spki", key: CryptoKey) =>
     Buffer.from(await crypto.subtle.exportKey(format, key)).toString("base64");
   return { privateKey: await b64("pkcs8", pair.privateKey), publicKey: await b64("spki", pair.publicKey) };
+}
+
+/** The signature someone with only the secret can make. */
+async function signWithSecret(hash: unknown): Promise<string> {
+  const key = await hmacKey(SECRET, "checkpoints", ["sign"]);
+  return Buffer.from(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(String(hash)))).toString(
+    "base64url",
+  );
 }
 
 function setup(options: { maxEvents?: number; secret?: string | string[]; delay?: number } = {}) {
@@ -174,7 +184,8 @@ describe("checkpoints", () => {
     await logEvents(audit, 3);
     await audit.checkpoint();
     // An id from long before the checkpoint can't be a late commit.
-    const forged = { ...structuredClone(rows()[0] as AdapterRow), id: idAt(Date.now() - 2 * 3_600_000) };
+    const at = Date.now() - 2 * 3_600_000;
+    const forged = { ...structuredClone(rows()[0] as AdapterRow), id: idAt(at), occurredAt: new Date(at) };
     rows().unshift(forged);
     expect((await audit.verify()).problem).toMatchObject({ kind: "added", checkpoint: 1, eventId: forged.id });
   });
@@ -195,6 +206,59 @@ describe("checkpoints", () => {
     // A late event next to a change is still reported as the change.
     (rows().find((r) => r.id !== late.id) as AdapterRow).action = "invoice.deleted";
     expect((await audit.verify()).problem?.kind).not.toBe("late");
+  });
+
+  describe("an event whose time isn't the one in its id", () => {
+    const DAYS_90 = 90 * 86_400_000;
+    /** Written by a role that may only insert: a new id, so it sorts among today's events, and an old date. */
+    const backdate = (row: AdapterRow): AdapterRow => ({
+      ...structuredClone(row),
+      action: "user.role_changed",
+      occurredAt: new Date(Number(row.occurredAt) - DAYS_90),
+    });
+    const insert = (rows: AdapterRow[], row: AdapterRow) => {
+      rows.push(row);
+      rows.sort((a, b) => (a.id < b.id ? -1 : 1));
+    };
+
+    it("is named when it was added to a covered range", async () => {
+      const { audit, rows } = setup();
+      await logEvents(audit, 3);
+      await audit.checkpoint();
+      const first = rows()[0] as AdapterRow;
+      const forged = { ...backdate(first), id: minIdAt(idTimestamp(first.id)) };
+      insert(rows(), forged);
+      const { ok, problem } = await audit.verify();
+      expect(ok).toBe(false);
+      expect(problem).toMatchObject({ kind: "misdated", checkpoint: 1, eventId: forged.id });
+      expect(problem?.message).toMatch(/isn't the time in its id/);
+      // Nobody can take it in by mistake as a transaction that committed late.
+      await expect(audit.acceptLate({ events: [forged.id], reason: "x" })).rejects.toThrow(/isn't the time in its id/);
+      // A change next to it is still reported as the change.
+      (rows().find((r) => r.id !== forged.id) as AdapterRow).action = "invoice.deleted";
+      expect((await audit.verify()).problem?.kind).toBe("changed");
+    });
+
+    it("isn't signed by the next checkpoint, and verify passes again once it's removed", async () => {
+      const { audit, rows } = setup({ maxEvents: 3 });
+      await logEvents(audit, 2);
+      // More of them than fit in one checkpoint, so skipping them can't stop checkpoints either.
+      const forged = Array.from({ length: 7 }, (_, i) => {
+        const last = rows()[1] as AdapterRow;
+        return { ...backdate(last), id: `${last.id.slice(0, -1)}${i}` };
+      }).filter((r) => r.id !== rows()[1]?.id);
+      for (const row of forged) insert(rows(), row);
+      await logEvents(audit, 2, 10);
+      const { created } = await audit.checkpoint();
+      expect(created.reduce((n, c) => n + c.count, 0)).toBe(4);
+      const { problem } = await audit.verify();
+      expect(problem).toMatchObject({ kind: "misdated" });
+      expect(forged.map((r) => r.id)).toContain((problem as { eventId: string }).eventId);
+
+      const ids = new Set(forged.map((r) => r.id));
+      for (let i = rows().length - 1; i >= 0; i--) if (ids.has((rows()[i] as AdapterRow).id)) rows().splice(i, 1);
+      expect(await audit.verify()).toMatchObject({ ok: true, events: 4 });
+    });
   });
 
   describe("accepting a late event", () => {
@@ -227,7 +291,34 @@ describe("checkpoints", () => {
       await logEvents(audit, 2, 10);
       const { created } = await audit.checkpoint();
       expect(created.map((c) => c.seq)).toEqual([2]);
-      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 6, accepted: 1 });
+      // The late event, and the event that says it was accepted.
+      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 7, accepted: 1 });
+    });
+
+    it("logs who accepted it and why, so deleting the event and its revision shows", async () => {
+      const { audit, rows, checkpointRows, late } = await withLate();
+      await audit.withContext({ actor: { type: "user", id: "user_ops" } }, () =>
+        audit.acceptLate({ events: [late.id], reason: "A long import transaction" }),
+      );
+      const [event] = (await audit.query({ action: "audit_log.late_accepted" })).events;
+      expect(event).toMatchObject({
+        actor: { id: "user_ops" },
+        target: { type: "checkpoint", id: "1" },
+        metadata: { events: [late.id], reason: "A long import transaction" },
+      });
+      await new Promise((r) => setTimeout(r, 5));
+      await audit.checkpoint();
+      expect((await audit.verify()).ok).toBe(true);
+      // Someone removes the late event and the revision that covers it: checkpoint 1 matches again.
+      rows().splice(
+        rows().findIndex((r) => r.id === late.id),
+        1,
+      );
+      checkpointRows().delete("000000000001.000001");
+      const { ok, problem } = await audit.verify();
+      expect(ok).toBe(false);
+      expect(problem).toMatchObject({ kind: "checkpoint", checkpoint: 1 });
+      expect(problem?.message).toContain(late.id);
     });
 
     it("refuses what isn't late, and names what else is wrong", async () => {
@@ -272,28 +363,18 @@ describe("checkpoints", () => {
   it("waits five minutes by default before covering events", async () => {
     const database = memoryAdapter();
     const audit = opentrail({ database, secret: SECRET, checkpoints: {} });
-    await database.insert([
-      {
-        ...toStoredEvent({
-          id: idAt(Date.now() - 4 * 60_000),
-          occurredAt: new Date(),
-          action: "a.b",
-          outcome: "success",
-          actor: { type: "user", id: "u" },
-          schemaVersion: 1,
-        }),
-      },
-      {
-        ...toStoredEvent({
-          id: idAt(Date.now() - 6 * 60_000),
-          occurredAt: new Date(),
-          action: "a.b",
-          outcome: "success",
-          actor: { type: "user", id: "u" },
-          schemaVersion: 1,
-        }),
-      },
-    ]);
+    const minutesAgo = (minutes: number) => {
+      const at = Date.now() - minutes * 60_000;
+      return toStoredEvent({
+        id: idAt(at),
+        occurredAt: new Date(at),
+        action: "a.b",
+        outcome: "success",
+        actor: { type: "user", id: "u" },
+        schemaVersion: 1,
+      });
+    };
+    await database.insert([minutesAgo(4), minutesAgo(6)]);
     expect((await audit.checkpoint()).created.map((c) => c.count)).toEqual([1]);
   });
 
@@ -329,7 +410,10 @@ describe("checkpoints", () => {
   describe("signed with an Ed25519 key pair", () => {
     const withKeys = (
       database: ReturnType<typeof memoryAdapter>,
-      { secret, ...checkpoints }: { secret?: string; privateKey?: string; publicKey?: string | string[] },
+      {
+        secret,
+        ...checkpoints
+      }: { secret?: string; privateKey?: string; publicKey?: string | string[]; secretUntil?: string },
     ) => opentrail({ database, secret, plugins: [region], checkpoints: { delay: 0, maxEvents: 2, ...checkpoints } });
 
     it("signs with the private key, and verifies with the public key alone", async () => {
@@ -367,20 +451,102 @@ describe("checkpoints", () => {
       expect((await withKeys(database, { publicKey: [ours.publicKey, theirs.publicKey] }).verify()).ok).toBe(true);
     });
 
-    it("moves from a secret to a key pair, keeping the secret for older checkpoints", async () => {
+    it("moves from a secret to a key pair, with the hash of the last checkpoint the secret signed", async () => {
       const { privateKey, publicKey } = await keyPair();
       const database = memoryAdapter();
       await logEvents(withKeys(database, { secret: SECRET }), 2);
-      await withKeys(database, { secret: SECRET }).checkpoint();
-      const both = withKeys(database, { secret: SECRET, privateKey });
+      const secretUntil = (await withKeys(database, { secret: SECRET }).checkpoint()).head?.hash as string;
+      const both = withKeys(database, { secret: SECRET, privateKey, secretUntil });
+      expect(await both.verify()).toMatchObject({ ok: true, checkpoints: 1 });
       await logEvents(both, 2, 2);
       await both.checkpoint();
       const stored = [...(database.tables.get(DEFAULT_CHECKPOINT_TABLE)?.values() ?? [])];
       expect(stored.map((r) => String(r.signature).startsWith("ed25519:"))).toEqual([false, true]);
       expect(await both.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 4 });
-      expect(await withKeys(database, { secret: SECRET, publicKey }).verify()).toMatchObject({ ok: true });
+      expect(await withKeys(database, { secret: SECRET, publicKey, secretUntil }).verify()).toMatchObject({ ok: true });
       // Without the secret, the older checkpoint can't be checked.
-      expect((await withKeys(database, { publicKey }).verify()).problem).toMatchObject({ checkpoint: 1 });
+      expect((await withKeys(database, { publicKey, secretUntil }).verify()).problem).toMatchObject({ checkpoint: 1 });
+      // Without secretUntil, the secret's signature doesn't count, and the message says what to set.
+      expect((await withKeys(database, { secret: SECRET, privateKey }).verify()).problem).toMatchObject({
+        checkpoint: 1,
+        message: expect.stringContaining("set checkpoints.secretUntil"),
+      });
+      const wrong = await withKeys(database, { secret: SECRET, privateKey, secretUntil: "another" }).verify();
+      expect(wrong.problem).toMatchObject({
+        checkpoint: 2,
+        message: expect.stringContaining("isn't checkpoints.secretUntil"),
+      });
+    });
+
+    it("isn't fooled by someone who has the secret but not the private key", async () => {
+      const { privateKey } = await keyPair();
+      for (const moved of [false, true]) {
+        const database = memoryAdapter();
+        const forger = withKeys(database, { secret: SECRET });
+        await logEvents(forger, 2);
+        const secretUntil = moved ? ((await forger.checkpoint()).head?.hash as string) : undefined;
+        const app = withKeys(database, { secret: SECRET, privateKey, ...(secretUntil ? { secretUntil } : {}) });
+        await logEvents(app, 4, 2);
+        await app.checkpoint();
+        expect((await app.verify()).ok).toBe(true);
+        // They change an old event, throw the checkpoints away and sign the log again with the secret.
+        (database.events[0] as StoredEvent).actorId = "framed";
+        (database.tables.get(DEFAULT_CHECKPOINT_TABLE) as Map<string, unknown>).clear();
+        await forger.checkpoint();
+        expect((await app.verify()).problem).toMatchObject({ kind: "checkpoint" });
+        // The app's next checkpoint, signed with the private key, doesn't make up for it.
+        await logEvents(app, 2, 6);
+        await app.checkpoint();
+        expect((await app.verify()).problem).toMatchObject({ kind: "checkpoint" });
+      }
+    });
+
+    it("finds that the checkpoints up to secretUntil are gone, also after the app signed the log again", async () => {
+      const { privateKey } = await keyPair();
+      const database = memoryAdapter();
+      const before = withKeys(database, { secret: SECRET });
+      await logEvents(before, 2);
+      const secretUntil = (await before.checkpoint()).head?.hash as string;
+      const app = withKeys(database, { secret: SECRET, privateKey, secretUntil });
+      (database.tables.get(DEFAULT_CHECKPOINT_TABLE) as Map<string, unknown>).clear();
+      expect((await app.verify()).problem).toMatchObject({
+        checkpoint: 1,
+        message: expect.stringContaining("are gone"),
+      });
+      await app.checkpoint();
+      expect((await app.verify()).problem).toMatchObject({
+        checkpoint: 1,
+        message: expect.stringContaining("are gone"),
+      });
+    });
+
+    it("doesn't take the secret's signature on a retention record either", async () => {
+      const { privateKey } = await keyPair();
+      const database = memoryAdapter();
+      const app = opentrail({
+        database,
+        secret: SECRET,
+        retention: { keep: "30d" },
+        checkpoints: { delay: 0, privateKey },
+      });
+      await database.insert(oldEvents(3, 400));
+      await app.checkpoint();
+      expect((await app.prune()).removed).toBe(3);
+      expect((await app.verify()).ok).toBe(true);
+      const [record] = [...(database.tables.get(DEFAULT_RETENTION_TABLE)?.values() ?? [])] as [AdapterRow];
+      record.signature = await signWithSecret(record.hash);
+      expect((await app.verify()).problem).toMatchObject({ kind: "retention" });
+    });
+
+    it("can't make a checkpoint with a public key and the secret", async () => {
+      const { publicKey } = await keyPair();
+      const audit = withKeys(memoryAdapter(), { secret: SECRET, publicKey });
+      await logEvents(audit, 1);
+      await expect(audit.checkpoint()).rejects.toThrow(/can only verify/);
+      const database = memoryAdapter();
+      expect(() => opentrail({ database, secret: SECRET, checkpoints: { secretUntil: "x" } })).toThrow(
+        /secretUntil needs/,
+      );
     });
 
     it("refuses keys that aren't Ed25519 keys, and needs something to sign or check with", async () => {
@@ -400,6 +566,21 @@ describe("checkpoints", () => {
       await expect(swapped.checkpoint()).rejects.toThrow(/isn't an Ed25519 private key/);
       expect(privateKey).not.toBe(publicKey);
     });
+  });
+
+  it("finds that a hash kept outside the database is no longer in the chain", async () => {
+    const { audit, checkpointRows } = setup({ maxEvents: 2 });
+    expect((await audit.verify({ expect: "kept" })).problem).toMatchObject({ kind: "checkpoint", checkpoint: 1 });
+    await logEvents(audit, 6);
+    const hashes = (await audit.checkpoint()).created.map((c) => c.hash);
+    expect(await audit.verify({ expect: hashes })).toMatchObject({ ok: true, checkpoints: 3 });
+    expect(await audit.verify({ expect: hashes[0] as string })).toMatchObject({ ok: true });
+    // Without the kept hash, a checkpoint deleted from the end goes unnoticed.
+    checkpointRows().delete("000000000003");
+    expect((await audit.verify()).ok).toBe(true);
+    const report = await audit.verify({ expect: hashes });
+    expect(report).toMatchObject({ ok: false, checkpoints: 2, problem: { kind: "checkpoint", checkpoint: 3 } });
+    expect(report.problem?.message).toContain(hashes[2]);
   });
 
   it("names the first problem across a forged chain", async () => {
@@ -432,6 +613,45 @@ describe("checkpoints", () => {
     expect(() =>
       opentrail({ database: memoryAdapter(), secret: SECRET, checkpoints: { delay: "soon" as "1s" } }),
     ).toThrow(/delay/);
+  });
+
+  it("names the plugin column it can't read, instead of calling every event changed", async () => {
+    const { audit, database, checkpointRows } = setup();
+    await logEvents(audit, 3);
+    await audit.checkpoint();
+    // The plugin is taken out, or an auditor's copy never had it.
+    const without = opentrail({ database, secret: SECRET, checkpoints: { delay: 0 } });
+    const { ok, problem } = await without.verify();
+    expect(ok).toBe(false);
+    expect(problem).toMatchObject({ kind: "checkpoint", checkpoint: 1 });
+    expect(problem?.message).toMatch(/values in a plugin column this instance doesn't read: region\./);
+    // A plugin with only the column is enough.
+    const declared = definePlugin({ id: "old-region", schema: { region: { type: "string" } } });
+    const reader = opentrail({ database, secret: SECRET, plugins: [declared], checkpoints: { delay: 0 } });
+    expect(await reader.verify()).toMatchObject({ ok: true, events: 3 });
+
+    // Events without plugin columns verify with or without the plugin.
+    await logEvents(without, 2, 3);
+    await without.checkpoint();
+    expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 5 });
+    const [first, second] = [...checkpointRows().values()] as [AdapterRow, AdapterRow];
+    expect([first.version, second.version]).toEqual([2, 1]);
+
+    // The list is part of what is signed.
+    first.digests = { ...(first.digests as object), columns: undefined };
+    expect((await without.verify()).problem?.message).toMatch(/was changed after it was made/);
+  });
+
+  it("says the retention option is missing when events retention removed look deleted", async () => {
+    const database = memoryAdapter();
+    const app = opentrail({ database, secret: SECRET, retention: { keep: "30d" }, checkpoints: { delay: 0 } });
+    await database.insert(oldEvents(3, 400));
+    await app.checkpoint();
+    expect((await app.prune()).removed).toBe(3);
+    const auditor = opentrail({ database, secret: SECRET, checkpoints: { delay: 0 } });
+    const { problem } = await auditor.verify();
+    expect(problem?.kind).toBe("deleted");
+    expect(problem?.message).toMatch(/needs the retention option/);
   });
 
   it("refuses an adapter that can't read plugin tables", async () => {

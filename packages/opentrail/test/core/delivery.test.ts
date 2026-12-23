@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
 import type { DeliveryReport } from "../../src/delivery";
 import { isRejected, rejected } from "../../src/delivery-errors";
@@ -368,6 +368,11 @@ describe("more events than the mark remembers", () => {
   });
 
   it("never loses a late commit hidden among more than 2000 recent events", async () => {
+    // A clock that stands still: on a slow machine, the late event would be older than the window by now.
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     const r = recorder("busy", { batchSize: 100 });
     const { audit, database } = setupWindow("2s", r.plugin);
     const first = (await audit.log({ action: "invoice.updated" })) as AuditEvent;
@@ -385,7 +390,7 @@ describe("more events than the mark remembers", () => {
     const late = idAt(now - 1_490);
     await database.insert([{ ...template, id: late, occurredAt: new Date(now - 1_490) }]);
     await audit.deliver({ maxBatches: 100 });
-    await sleep(2_100);
+    vi.setSystemTime(now + 2_100);
     await audit.deliver({ maxBatches: 100 });
     expect(r.ids().filter((id) => id === late)).toHaveLength(1);
     expect(new Set(r.ids()).size).toBe(2502);
@@ -756,6 +761,16 @@ describe("several processes", () => {
     const received: string[] = [];
     const make = () => {
       const logger = { warn: vi.fn() };
+      const updateRow = database.updateRow?.bind(database) as NonNullable<typeof database.updateRow>;
+      // A frozen process, or one cut off from the database: it renews nothing.
+      const state = { frozen: false };
+      const own = {
+        ...database,
+        updateRow: async (...args: Parameters<typeof updateRow>) => {
+          if (state.frozen) throw new Error("no connection");
+          return updateRow(...args);
+        },
+      };
       const plugin = definePlugin({
         id: "recorder",
         sink: {
@@ -768,7 +783,11 @@ describe("several processes", () => {
         },
       });
       const delivery = options.lease ? { window: "30s", lease: options.lease } : { window: "30s" };
-      return { audit: opentrail({ database, plugins: [plugin], logger, delivery: delivery as never }), logger };
+      return {
+        audit: opentrail({ database: own, plugins: [plugin], logger, delivery: delivery as never }),
+        logger,
+        state,
+      };
     };
     const a = make();
     const b = make();
@@ -827,6 +846,18 @@ describe("several processes", () => {
     expect(received).toHaveLength(24);
   });
 
+  it("keeps the sink while one send takes longer than the lease", async () => {
+    const { a, b, received, log } = twoProcesses({ lease: "100ms", send: () => sleep(350) });
+    await log(3);
+    const running = a.audit.deliver();
+    await sleep(250);
+    // Taking over here would send the same batch, run past the lease as well, and so on forever.
+    expect((await b.audit.deliver()).sinks[0]).toMatchObject({ sent: 0, busy: true });
+    expect((await running).sinks[0]).toMatchObject({ sent: 3, caughtUp: true });
+    expect(received).toHaveLength(3);
+    expect(a.logger.warn).not.toHaveBeenCalled();
+  });
+
   it("takes over from a process that stopped answering, which then stops without saving", async () => {
     const stuck = stuckOnce();
     const { a, b, received, log } = twoProcesses({ lease: "100ms", send: stuck.send });
@@ -834,9 +865,11 @@ describe("several processes", () => {
     const running = a.audit.deliver();
     await sleep(20);
     expect((await b.audit.deliver()).sinks[0]).toMatchObject({ sent: 0, busy: true });
-    // A can't renew while its send hangs, so its lease runs out.
+    // A freezes in the middle of a send, so its lease runs out.
+    a.state.frozen = true;
     await sleep(120);
     expect((await b.audit.deliver()).sinks[0]).toMatchObject({ sent: 6, caughtUp: true });
+    a.state.frozen = false;
     stuck.release();
     // A's batch went out late, a second time. A sees it lost the sink and stops.
     expect((await running).sinks[0]).toMatchObject({ sent: 3, busy: true });
@@ -940,6 +973,59 @@ describe("several sinks", () => {
     ]);
   });
 
+  it("keeps sending to the others while one hangs, in a worker and in calls for them", async () => {
+    let release = () => {};
+    const hang = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const hung = definePlugin({ id: "hung", sink: { send: () => hang } });
+    const healthy = recorder("healthy");
+    const { audit, log } = setup(hung as never, healthy.plugin);
+    await log(1);
+    const worker = audit.startDelivery({ every: 10 });
+    await vi.waitFor(() => expect(healthy.ids()).toHaveLength(1));
+    await log(2);
+    await vi.waitFor(() => expect(healthy.ids()).toHaveLength(3));
+    await log(1);
+    expect((await audit.deliver({ sinks: ["healthy"] })).sinks[0]).toMatchObject({ caughtUp: true });
+    expect(healthy.ids()).toHaveLength(4);
+    release();
+    await worker.stop();
+  });
+
+  it("gives up on a send after the sink's timeout, aborts it, and sends the batch again", async () => {
+    const signals: AbortSignal[] = [];
+    const slow = definePlugin({
+      id: "slow",
+      sink: {
+        timeout: "50ms",
+        retry: { base: 0, max: 0 },
+        send: async (_events, { signal }) => {
+          signals.push(signal);
+          if (signals.length === 1) await new Promise(() => {});
+        },
+      },
+    });
+    const { audit, log } = setup(slow as never);
+    await log(1);
+    const [first] = (await audit.deliver()).sinks;
+    expect(first).toMatchObject({ sent: 0, caughtUp: false });
+    expect(String(first?.error)).toMatch(/didn't finish within 50ms/);
+    expect(signals[0]?.aborted).toBe(true);
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 1, caughtUp: true });
+    expect(signals[1]?.aborted).toBe(false);
+    // So does sending again by hand.
+    signals.length = 0;
+    const again = await audit.redeliver({ sink: "slow", events: [(await audit.query()).events[0]?.id as string] });
+    expect(again).toMatchObject({ sent: 0 });
+    expect(String(again.error)).toMatch(/didn't finish within 50ms/);
+  });
+
+  it("refuses a wrong timeout when opentrail() starts", () => {
+    const bad = definePlugin({ id: "bad", sink: { timeout: "soon" as never, async send() {} } });
+    expect(() => setup(bad as never)).toThrow(/Sink "bad" timeout/);
+  });
+
   it("finishes the other sinks when one can't read its mark, then throws", async () => {
     const r = recorder("fine");
     const broken = recorder("broken");
@@ -968,6 +1054,28 @@ describe("audit.startDelivery()", () => {
     await log(1);
     await new Promise((resolve) => setTimeout(resolve, 40));
     expect(r.ids()).toHaveLength(3);
+  });
+
+  it("stops after the batch in flight, keeping what was sent", async () => {
+    let sends = 0;
+    const slow = definePlugin({
+      id: "slow",
+      sink: {
+        batchSize: 1,
+        send: async () => {
+          sends++;
+          await new Promise((resolve) => setTimeout(resolve, 30));
+        },
+      },
+    });
+    const { audit, log } = setup(slow as never);
+    await log(20);
+    const worker = audit.startDelivery({ every: "1h" });
+    await vi.waitFor(() => expect(sends).toBe(2));
+    await worker.stop();
+    expect(sends).toBe(2);
+    // The next run goes on from there: nothing twice, nothing left out.
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 18, caughtUp: true });
   });
 
   it("runs again at once while a sink is behind, and waits once it caught up", async () => {

@@ -7,6 +7,7 @@ import type { VerifyProblem } from "./checkpoint";
 import { readMark, unsentTest } from "./delivery";
 import { OpentrailError } from "./errors";
 import { generateId, minIdAt } from "./id";
+import { toBase64Url } from "./propagation";
 import type { RETENTION_ACTIONS, RetentionConfig } from "./retention-config";
 import { fromStoredEvent } from "./stored";
 import type { Actor, AuditEvent, OpentrailAdapter, StoredEvent } from "./types";
@@ -82,7 +83,18 @@ export interface PruneReport {
   /** Events before this time can be removed. */
   cutoff: Date;
   /** Why `ok` is `false`. */
-  problem?: VerifyProblem;
+  problem?: VerifyProblem | HoldProblem;
+}
+
+/**
+ * The log says a legal hold was placed and never released, but the hold table
+ * says otherwise: someone deleted, changed or ended it in the database.
+ * `prune()` removes nothing and `erase()` refuses until it is looked into.
+ */
+export interface HoldProblem {
+  kind: "hold";
+  holdId: string;
+  message: string;
 }
 
 export interface Holds {
@@ -107,6 +119,9 @@ type InternalLog = (event: {
   metadata: Record<string, string | number | boolean | null>;
 }) => Promise<unknown>;
 
+const PLACED = "legal_hold.placed";
+const RELEASED = "legal_hold.released";
+
 /** Why `prune()` keeps an old event: a legal hold, or a sink that hasn't sent it yet. */
 export type KeepReason = "hold" | "delivery";
 
@@ -114,6 +129,7 @@ interface CheckpointPrune {
   prune(req: {
     cutoff: string;
     keep(): Promise<(e: StoredEvent) => KeepReason | undefined>;
+    held(): Promise<(e: StoredEvent) => boolean>;
     archive?(events: StoredEvent[]): Promise<void>;
     maxEvents: number;
     dryRun: boolean;
@@ -222,6 +238,28 @@ function toRow(h: LegalHold): Record<string, unknown> {
   };
 }
 
+/** The parts of a hold that never change, as its `legal_hold.placed` event keeps them. */
+function placedMetadata(h: LegalHold): Record<string, string> {
+  const parts = {
+    reason: h.reason,
+    organizationId: h.organizationId,
+    actorId: h.actor?.id,
+    targetType: h.target?.type,
+    targetId: h.target?.id,
+    from: h.from?.toISOString(),
+    to: h.to?.toISOString(),
+  };
+  return Object.fromEntries(Object.entries(parts).filter((e): e is [string, string] => e[1] !== undefined));
+}
+
+/** A hash over the parts of a hold that never change, so a change to its row shows. */
+async function holdHash(h: LegalHold): Promise<string> {
+  const parts = JSON.stringify([h.id, h.createdAt.toISOString(), h.createdBy ?? null, placedMetadata(h)]);
+  return toBase64Url(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`opentrail.hold.v1\n${parts}`))),
+  );
+}
+
 /** Whether `hold` covers the event. */
 export function holdCovers(hold: LegalHold, e: StoredEvent): boolean {
   if (!hold.active) return false;
@@ -235,6 +273,12 @@ export function holdCovers(hold: LegalHold, e: StoredEvent): boolean {
   if (hold.from && at < hold.from.getTime()) return false;
   if (hold.to && at > hold.to.getTime()) return false;
   return true;
+}
+
+/** A hold whose row is gone, as its `legal_hold.placed` event tells it. */
+function fromPlaced(e: StoredEvent): LegalHold {
+  const m = (e.metadata ?? {}) as Record<string, unknown>;
+  return fromRow({ ...m, id: e.targetId, fromDate: m.from, toDate: m.to, createdAt: e.occurredAt, createdBy: null });
 }
 
 function checkInput(input: LegalHoldInput): void {
@@ -296,6 +340,63 @@ export function createRetention(deps: Deps) {
     }
   }
 
+  /** The log's `legal_hold.placed` events whose hold was never released, by hold id. */
+  async function unreleased(holdId?: string): Promise<Map<string, StoredEvent>> {
+    const placed = new Map<string, StoredEvent>();
+    const released = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await deps.adapter.query({
+        actions: [PLACED, RELEASED],
+        targetType: "legal_hold",
+        limit: 100,
+        ...(holdId === undefined ? {} : { targetId: holdId }),
+        ...(cursor === undefined ? {} : { cursor }),
+      });
+      for (const e of page.events) {
+        if (e.targetId === null) continue;
+        if (e.action === RELEASED) released.add(e.targetId);
+        else placed.set(e.targetId, e);
+      }
+      cursor = page.nextCursor;
+    } while (cursor !== undefined);
+    for (const id of released) placed.delete(id);
+    return placed;
+  }
+
+  /** The first hold whose row doesn't say what the log says. */
+  async function holdProblem(): Promise<HoldProblem | undefined> {
+    const placed = await unreleased();
+    if (placed.size === 0) return undefined;
+    const rows = new Map((await list()).map((h) => [h.id, h]));
+    for (const [id, e] of placed) {
+      const { reason, hash } = (e.metadata ?? {}) as { reason?: unknown; hash?: unknown };
+      const problem = (what: string, then: string): HoldProblem => ({
+        kind: "hold",
+        holdId: id,
+        message:
+          `The legal hold ${id} ("${String(reason)}"), placed at ${e.occurredAt.toISOString()}, ${what} ` +
+          `in ${config.holdTableName}, and the log has no release. ${then}`,
+      });
+      const row = rows.get(id);
+      const release = `If it was meant to end, call audit.holds.release("${id}"), which logs who ended it.`;
+      if (!row) return problem("is gone", `Place it again if it still counts. ${release}`);
+      if (!row.active) return problem("was ended", release);
+      if (typeof hash === "string" && (await holdHash(row)) !== hash) {
+        return problem("was changed", `Place the right one again. ${release}`);
+      }
+    }
+    return undefined;
+  }
+
+  /** The active holds, for `erase()`. */
+  async function activeHolds(): Promise<LegalHold[]> {
+    await deps.ensureInit();
+    const problem = await holdProblem();
+    if (problem) throw new OpentrailError("LEGAL_HOLD", problem.message);
+    return list({ active: true });
+  }
+
   const holds: Holds = {
     async place(input) {
       checkInput(input);
@@ -316,20 +417,26 @@ export function createRetention(deps: Deps) {
       const by = deps.actor()?.id;
       if (by) hold.createdBy = by;
       await adapter.insertRow(config.holdTableName, toRow(hold));
+      // The hash is over the row as the database gives it back.
+      const stored = await adapter.getRow(config.holdTableName, hold.id);
       await deps.log({
-        action: "legal_hold.placed",
+        action: PLACED,
         target: { type: "legal_hold", id: hold.id },
-        metadata: { reason: hold.reason },
+        metadata: { ...placedMetadata(hold), hash: await holdHash(stored ? fromRow(stored) : hold) },
       });
       return hold;
     },
     async release(id, opts) {
       await deps.ensureInit();
       const adapter = requireAdapter();
-      const row = typeof id === "string" && id ? await adapter.getRow(config.holdTableName, id) : null;
-      if (!row) throw new OpentrailError("NOT_FOUND", `There is no legal hold with id "${String(id)}".`);
-      const hold = fromRow(row);
-      if (!hold.active) return hold;
+      const known = typeof id === "string" && id !== "";
+      const row = known ? await adapter.getRow(config.holdTableName, id) : null;
+      const active = row ? fromRow(row).active : false;
+      // A row that is gone, or ended in the database: the log still says the hold counts, until it says who ended it.
+      const placed = known && !active ? (await unreleased(id)).get(id) : undefined;
+      if (!row && !placed) throw new OpentrailError("NOT_FOUND", `There is no legal hold with id "${String(id)}".`);
+      const hold = row ? fromRow(row) : fromPlaced(placed as StoredEvent);
+      if (!active && !placed) return hold;
       hold.active = false;
       hold.releasedAt = new Date(now());
       const by = deps.actor()?.id;
@@ -339,12 +446,13 @@ export function createRetention(deps: Deps) {
           throw new OpentrailError("VALIDATION", "reason must be a non-empty string.");
         hold.releaseReason = opts.reason;
       }
-      await adapter.upsertRow(config.holdTableName, toRow(hold));
+      // Logged first: a hold that ended without this event counts as tampered with.
       await deps.log({
-        action: "legal_hold.released",
+        action: RELEASED,
         target: { type: "legal_hold", id: hold.id },
         metadata: { reason: hold.reason, releaseReason: hold.releaseReason ?? null },
       });
+      if (active) await adapter.upsertRow(config.holdTableName, toRow(hold));
       return hold;
     },
     list,
@@ -382,12 +490,20 @@ export function createRetention(deps: Deps) {
     const cutoffMs = now() - config.keep - pruneMargin(config.keep);
     const cutoff = minIdAt(cutoffMs);
     const undeliveredBySink: Record<string, number> = {};
-    // Read again before each batch is removed, so a hold placed or an event sent during a long run counts.
-    const keep = async () => {
+    // Read again right before each delete, so a hold placed while the batch was archived counts.
+    const held = async () => {
       const active = await list({ active: true });
+      const ids = new Set(active.map((h) => h.id));
+      // The event that says a hold was placed stays as long as the hold: it is how a deleted one is found.
+      return (e: StoredEvent) =>
+        (e.action === PLACED && e.targetId !== null && ids.has(e.targetId)) || active.some((h) => holdCovers(h, e));
+    };
+    // Read again for each batch, so an event sent during a long run counts.
+    const keep = async () => {
+      const isHeld = await held();
       const sinks = await unsent(adapter);
       return (e: StoredEvent): KeepReason | undefined => {
-        if (active.some((h) => holdCovers(h, e))) return "hold";
+        if (isHeld(e)) return "hold";
         let waiting = false;
         for (const sink of sinks) {
           if (!sink.waits(e.id)) continue;
@@ -407,9 +523,13 @@ export function createRetention(deps: Deps) {
         : undefined;
 
     let result: Omit<PruneReport, "cutoff" | "ok" | "dryRun" | "undeliveredBySink">;
-    if (deps.checkpoints) {
+    const problem = await holdProblem();
+    if (problem) {
+      result = { removed: 0, held: 0, undelivered: 0, done: false, waiting: false, problem };
+    } else if (deps.checkpoints) {
       const cp = await deps.checkpoints();
-      result = await cp.prune({ cutoff, keep, maxEvents: config.maxEvents, dryRun, ...(archive ? { archive } : {}) });
+      const { maxEvents } = config;
+      result = await cp.prune({ cutoff, keep, held, maxEvents, dryRun, ...(archive ? { archive } : {}) });
     } else {
       let removed = 0;
       let heldCount = 0;
@@ -436,7 +556,10 @@ export function createRetention(deps: Deps) {
           if (dryRun) removed += remove.length;
           else {
             await archive?.(remove);
-            removed += await adapter.deleteEvents(remove.map((e) => e.id));
+            const isHeld = await held();
+            const go = remove.filter((e) => !isHeld(e));
+            heldCount += remove.length - go.length;
+            if (go.length > 0) removed += await adapter.deleteEvents(go.map((e) => e.id));
           }
         }
         const last = old[old.length - 1];
@@ -472,5 +595,5 @@ export function createRetention(deps: Deps) {
     return report;
   }
 
-  return { holds, prune };
+  return { holds, activeHolds, prune };
 }

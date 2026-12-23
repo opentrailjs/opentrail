@@ -8,6 +8,7 @@ export type {
   Checkpoint,
   CheckpointReport,
   CheckpointRunOptions,
+  VerifyOptions,
   VerifyProblem,
   VerifyReport,
 } from "./checkpoint";
@@ -16,6 +17,7 @@ export {
   type CheckpointOptions,
   checkpointTable,
   DEFAULT_CHECKPOINT_TABLE,
+  LATE_ACTION,
 } from "./checkpoint-config";
 export { mergeContext } from "./context";
 export { decodeCursor, encodeCursor } from "./cursor";
@@ -108,9 +110,10 @@ export type {
   RateLimitRule,
   RateLimitStorage,
 } from "./rate-limit-config";
+export { type DescribeOptions, describeEvent, formatEvent, type Segment } from "./react/format";
 export { createRedactor, DEFAULT_REDACT_KEYS, REDACTED, type RedactKey, type RedactOptions } from "./redact";
 export { type ClientIp, headersContext, type RequestContextOptions, requestContext, truncateIp } from "./request";
-export type { Holds, LegalHold, LegalHoldInput, PruneOptions, PruneReport } from "./retention";
+export type { HoldProblem, Holds, LegalHold, LegalHoldInput, PruneOptions, PruneReport } from "./retention";
 export {
   DEFAULT_HOLD_TABLE,
   DEFAULT_RETENTION_TABLE,
@@ -145,6 +148,7 @@ export { fromStoredEvent, toStoredEvent } from "./stored";
 export type { SpanLike, TracerLike } from "./tracing";
 export type {
   Actor,
+  ActorInput,
   ActorType,
   AdapterQueryResult,
   AuditEvent,
@@ -153,6 +157,7 @@ export type {
   EventContext,
   FieldDef,
   FieldValue,
+  Id,
   JsonObject,
   JsonValue,
   NormalizedQuery,
@@ -160,9 +165,11 @@ export type {
   OpentrailSchema,
   Outcome,
   RequestContext,
+  RequestContextInput,
   RowReadOptions,
   RowUpdateOptions,
   StoredEvent,
   TableDef,
   Target,
+  TargetInput,
 } from "./types";

@@ -68,6 +68,12 @@ export interface WebhookSinkOptions {
   startFrom?: "beginning" | "now";
   /** Waits between tries after a failure. Default 1s, doubling up to 5m. */
   retry?: { base?: Duration; max?: Duration };
+  /**
+   * What to do with an event the receiver refuses for good. `"stop"`, the
+   * default, keeps trying it and holds the events after it; `"skip"` keeps a
+   * dead letter (see `audit.deadLetters()`) and goes on.
+   */
+  onRejected?: "stop" | "skip";
   /** The fetch to use. Default the global `fetch`. */
   fetch?: typeof fetch;
   /**
@@ -232,8 +238,11 @@ export function webhookSink(options: WebhookSinkOptions): OpentrailPlugin {
     id,
     sink: {
       batchSize: options.batchSize ?? 100,
+      // Every request has its own limit, `timeout`.
+      timeout: 0,
       startFrom: options.startFrom,
       retry: options.retry,
+      onRejected: options.onRejected,
       async send(events, { attempt }) {
         const body = JSON.stringify(batch ? events.map(wire) : { events: events.map(wire) });
         const extra = typeof options.headers === "function" ? await options.headers() : (options.headers ?? {});

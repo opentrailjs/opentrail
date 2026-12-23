@@ -96,6 +96,22 @@ model Token {
   @@map("tokens")
 }
 
+/// Values the database stores under other names than the client's, one of them in the key.
+enum TicketKind {
+  BUG     @map("bug")
+  FEATURE @map("feature-request")
+}
+
+model Ticket {
+  board String
+  kind  TicketKind
+  title String
+  state TicketKind @default(BUG)
+
+  @@id([board, kind])
+  @@map("tickets")
+}
+
 /// Models tied by foreign keys, for the cascade tests.
 model Team {
   id       String    @id

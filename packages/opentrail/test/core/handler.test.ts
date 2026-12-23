@@ -207,6 +207,8 @@ describe("GET /feed", () => {
     ["limit=0", "limit"],
     ["from=yesterday", "from"],
     ["from=1", "from"],
+    ["from=2026-02-30", "from"],
+    ["to=2026-04-31T09:00:00Z", "to"],
     ["to=2026-12-01T09:00:00", "to"],
     [Array.from({ length: 51 }, (_, i) => `action=a.b${i}`).join("&"), "50 actions"],
     ["actorType=robot&actorId=x", "actorType"],
@@ -516,8 +518,9 @@ describe("per-user limit", () => {
         count: {
           path: "/count",
           async handler({ queryEvents, scope }) {
-            const { events } = await queryEvents({ actor: { id: "u_bob" }, limit: 100 });
-            return { count: events.length, scope };
+            const mine = await queryEvents({ limit: 100 });
+            const bobs = await queryEvents({ actor: { id: "u_bob" }, limit: 100 });
+            return { mine: mine.events.length, bobs: bobs.events.length, scope };
           },
         },
       },
@@ -525,7 +528,7 @@ describe("per-user limit", () => {
     const { audit } = setup({ authorize: () => ({ actorId: "u_alice", actorType: "user" }), plugins: [plugin] });
     await seed(audit);
     const body = await (await audit.handler(get("/api/audit/count"))).json();
-    expect(body).toEqual({ count: 2, scope: { actor: { id: "u_alice", type: "user" } } });
+    expect(body).toEqual({ mine: 2, bobs: 0, scope: { actor: { id: "u_alice", type: "user" } } });
   });
 });
 
@@ -581,6 +584,19 @@ describe("what was done on someone's behalf", () => {
     expect(paid.body?.events.map((e) => e.actor.id)).toEqual(["agent_1", "u_alice"]);
     expect((await feed(audit, "/api/audit/feed?actorId=u_bob")).status).toBe(403);
     expect((await feed(audit, "/api/audit/feed?onBehalfOf=u_bob")).body?.events).toEqual([]);
+  });
+
+  it("lets a request narrow the scope by the actor's type, or to what they did themselves", async () => {
+    const { audit } = await seeded(() => ({ actorId: "u_alice", includeOnBehalfOf: true }));
+    await audit.log({ action: "invoice.paid", actor: { type: "api_key", id: "u_alice" } });
+    const types = async (query: string) =>
+      (await feed(audit, `/api/audit/feed?actorId=u_alice${query}`)).body?.events.map((e) => e.actor.type);
+    expect(await types("&includeOnBehalfOf=false")).toEqual(["api_key", "user", "user"]);
+    expect(await types("&includeOnBehalfOf=false&actorType=api_key")).toEqual(["api_key"]);
+    const { audit: own } = await seeded(() => ({ actorId: "u_alice" }));
+    await own.log({ action: "invoice.paid", actor: { type: "api_key", id: "u_alice" } });
+    const { body } = await feed(own, "/api/audit/feed?actorId=u_alice&actorType=api_key");
+    expect(body?.events.map((e) => e.actor.type)).toEqual(["api_key"]);
   });
 
   it("doesn't let a request widen the scope with ?includeOnBehalfOf=", async () => {
@@ -752,6 +768,44 @@ describe("export record", () => {
     const [record] = (await audit.query({ action: "audit_log.exported" })).events;
     expect(record).toMatchObject({ actor: abebe, metadata: { format: "ndjson", count: 2, cut: true, filters: {} } });
     expect(record?.organizationId).toBeUndefined();
+  });
+
+  it("records the IP and trace the app's middleware set, and reads the IP as the rate limit does", async () => {
+    const headers = { "x-forwarded-for": "203.0.113.7", "cf-connecting-ip": "198.51.100.2", "user-agent": "Firefox" };
+    const setups = {
+      "198.51.100.2": { rateLimit: { clientIp: { header: "cf-connecting-ip" } } },
+      "203.0.113.7": {},
+    };
+    for (const [ip, options] of Object.entries(setups)) {
+      const { audit } = setup({ authorize: () => ({ all: true }), ...options });
+      await audit.handler(get("/api/audit/export", { headers }));
+      const middleware = { ip: "192.0.2.1", traceId: "a".repeat(32) };
+      await audit.withContext(middleware, () => audit.handler(get("/api/audit/export", { headers })));
+      const contexts = (await audit.query({ action: "audit_log.exported" })).events.map((e) => e.context);
+      expect(contexts).toMatchObject([
+        { ...middleware, userAgent: "Firefox" },
+        { ip, userAgent: "Firefox" },
+      ]);
+    }
+  });
+
+  it("stops reading, and records nothing, when the client leaves", async () => {
+    const database = memoryAdapter();
+    const logger = { warn: vi.fn() };
+    const audit = opentrail({ database, logger, authorize: () => ({ all: true, viewer: abebe }) });
+    await audit.logMany(Array.from({ length: 450 }, () => ({ action: "invoice.paid" })));
+    const query = database.query.bind(database);
+    const client = new AbortController();
+    const read = vi.fn(async (q: Parameters<typeof query>[0]) => {
+      if (read.mock.calls.length === 2) client.abort();
+      return query(q);
+    });
+    database.query = read;
+    const res = await audit.handler(get("/api/audit/export", { signal: client.signal }));
+    expect(res.status).toBe(499);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect((await audit.query({ action: "audit_log.exported" })).events).toEqual([]);
   });
 
   it("logs nothing when authorize refuses or the export fails", async () => {

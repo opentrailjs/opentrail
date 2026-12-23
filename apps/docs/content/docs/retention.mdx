@@ -6,7 +6,7 @@ icon: Archive
 
 Most teams keep audit events for a fixed time, such as 400 days, then remove them. Opentrail does this with three parts:
 
-- **Retention** removes events older than `keep`, oldest first, from a cron job. It never removes an event a [sink](/docs/delivery) hasn't sent yet.
+- **Retention** removes events older than `keep`, oldest first, from a cron job. It waits for your [sinks](/docs/delivery): an event goes only once each of them has sent it.
 - **Legal holds** stop retention from removing the events a case or an investigation needs, until the hold is released.
 - **Export** writes events as CSV or NDJSON, for an auditor, or to copy them somewhere before they are removed.
 
@@ -113,12 +113,12 @@ A sink that never catches up keeps old events forever, so watch [delivery health
 retention: {
   keep: "400d",
   archive: async (events) => {
-    await bucket.put(`audit/${events[0].id}.ndjson`, events.map((e) => JSON.stringify(e)).join("\n"));
+    await bucket.put(`audit/${Date.now()}-${events[0].id}.ndjson`, events.map((e) => JSON.stringify(e)).join("\n"));
   },
 },
 ```
 
-If `archive` throws, that batch stays and `prune()` throws the error, so an outage never loses events.
+If `archive` throws, that batch stays and `prune()` throws the error, so an outage never loses events. A batch can come again after a failure, or with some of its events when a legal hold kept the others, so give each file its own name, as here, and never write over an earlier one.
 
 ## Legal holds
 
@@ -135,15 +135,23 @@ await audit.holds.list({ active: true });
 await audit.holds.release(hold.id, { reason: "Case closed" });
 ```
 
+A hold counts at once, also for a `prune()` that is running: it reads the holds again right before each delete of up to 500 events. Only events whose delete had started when `place()` returned can still go.
+
 A hold also stops [`erase()`](/docs/personal-data) for a person whose events it covers.
 
-Placing and releasing a hold logs `legal_hold.placed` and `legal_hold.released` events, with the actor from the current context. A released hold stays in the table, with who released it and when. These actions work with `strictActions` without being declared.
+Placing and releasing a hold logs `legal_hold.placed` and `legal_hold.released` events, with the actor from the current context and what the hold covers. A released hold stays in the table, with who released it and when. These actions work with `strictActions` without being declared.
+
+### When someone edits the hold table
+
+The log is the record of every hold, so nobody can end one quietly in the database. Before `prune()` or `erase()` removes anything, it compares the hold table with the `legal_hold.placed` and `legal_hold.released` events. When a hold was deleted, changed or ended without a release in the log, `prune()` removes nothing and returns `problem.kind: "hold"` with the hold's id, and `erase()` throws `LEGAL_HOLD`.
+
+Find out what happened. If the hold still counts, place it again. Then call `release()` with the old id, which logs who ended it, and the next run goes on.
 
 ## With checkpoints and the guard
 
 Retention and the tamper-evident log are built to work together:
 
-- **The guard** lets `DELETE` through only for events older than `keep`. Newer events, `UPDATE` and `TRUNCATE` stay blocked. This works on Postgres, MySQL, SQLite and SQL Server. Write the guard again after turning on retention, and again whenever you change `keep`:
+- **The guard** lets `DELETE` through only for events older than `keep`. Newer events, `UPDATE` and `TRUNCATE` stay blocked. A legal hold can be released, but not changed or deleted. This works on Postgres, MySQL, SQLite and SQL Server. Write the guard again after turning on retention, and again whenever you change `keep`:
 
   <Run command="opentrail guard" />
 
@@ -156,7 +164,7 @@ Verified 42 checkpoints and 23,666 events.
 
 `audit.verify()` also returns `removed`, the number of events retention removed. A changed or forged record fails with `problem.kind: "retention"`.
 
-The guard doesn't know about legal holds, so someone with database access could still delete a held event. `opentrail verify` catches that, because the signed record says the event was kept.
+The guard lets any event older than `keep` go, a held one too, so someone with database access could still delete it. `opentrail verify` catches that, because the signed record says the event was kept.
 
 ## Export
 
@@ -197,10 +205,10 @@ Each download logs an `audit_log.exported` event, so you can see who took a copy
 | ---------------- | --------------------------------------------------------------------------------------------- |
 | `actor`          | The `viewer` that `authorize` returns, else the request's [context](/docs/concepts#context) actor, else `system` |
 | `organizationId` | The organization `authorize` limited the read to                                              |
-| `context`        | The request's IP, user agent and ids                                                          |
+| `context`        | The IP, user agent and ids from the request's [context](/docs/concepts#context), else read from the request, with the IP as [`rateLimit.clientIp`](/docs/security#rate-limiting) says |
 | `metadata`       | `format`, `count`, `cut` (more events matched than the file holds), the `filters` it was read with, and `hidden`: what `authorize` [hid](/docs/feed#hiding-fields-from-some-readers) from it, when it hid anything |
 
-It works with `strictActions` without being declared. Like any event, a write that fails follows `onError`: with `"warn"` the file is still sent, and with `"throw"` the download answers 500. `audit.export()` and the CLI's `opentrail export` run in your own code, so they don't log one: log your own if your policy asks for it.
+When the client leaves before the file is ready, the reading stops and nothing is logged. The event works with `strictActions` without being declared. Like any event, a write that fails follows `onError`: with `"warn"` the file is still sent, and with `"throw"` the download answers 500. `audit.export()` and the CLI's `opentrail export` run in your own code, so they don't log one: log your own if your policy asks for it.
 
 ## Your own adapter
 

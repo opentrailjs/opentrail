@@ -5,6 +5,7 @@ import { opentrail } from "../../src/opentrail";
 import { hasEncryptedParts, keyIdFor } from "../../src/personal-data";
 import { DEFAULT_KEY_TABLE, ERASED, subjectKeyTable } from "../../src/personal-data-config";
 import type { OpentrailPlugin } from "../../src/plugin";
+import { DEFAULT_HOLD_TABLE } from "../../src/retention-config";
 import { opentrailSchema } from "../../src/schema";
 import type { AuditEvent } from "../../src/types";
 
@@ -255,6 +256,36 @@ describe("erase()", () => {
     expect(JSON.stringify(row)).not.toMatch(/Alice|alice@|203\.0\.113|Firefox|\+251/);
   });
 
+  it("shows text shaped like an encrypted value as it was written", async () => {
+    const { audit, database } = setup();
+    const token = "ote1.AAAAAAAAAAAAAAAAAAAAAA.";
+    // A document isn't a person, so its name is stored as it is. Someone picks a name that reads as erased.
+    for (const name of [token, "ote1.~.plain", "ote1."]) {
+      const event = await audit.log({
+        action: "document.renamed",
+        actor: { type: "agent", id: "bot", name },
+        target: { type: "document", id: "doc_1", name },
+        context: { userAgent: name },
+        metadata: { $opentrail: name },
+      });
+      const read = await audit.get(event?.id as string);
+      for (const e of [event, read]) {
+        expect(e).toMatchObject({
+          actor: { name },
+          target: { name },
+          context: { userAgent: name },
+          metadata: { $opentrail: name },
+        });
+        expect(e?.erased).toBeUndefined();
+      }
+    }
+    // Without the option, plain rows read as they are.
+    expect(database.events).toHaveLength(3);
+    await sleep(5);
+    await audit.checkpoint();
+    expect((await audit.verify()).ok).toBe(true);
+  });
+
   it("can erase someone before they have a key", async () => {
     const { audit } = setup();
     await audit.erase("user_alice");
@@ -273,9 +304,18 @@ describe("erase()", () => {
   });
 
   it("keeps data a hold covers without naming the person: by organization, type or time", async () => {
-    const { audit } = setup({ retention: true });
+    const { audit, database } = setup({ retention: true });
     await audit.log(aliceEvent);
     await audit.log({ ...aliceEvent, actor: { type: "user", id: "user_bob" }, organizationId: "org_2" });
+    // A hold someone deleted from the table still counts.
+    const gone = await audit.holds.place({ reason: "Gone case", actor: { id: "user_alice" } });
+    (database.tables.get(DEFAULT_HOLD_TABLE) as Map<string, unknown>).delete(gone.id);
+    await expect(audit.erase("user_alice")).rejects.toMatchObject({
+      code: "LEGAL_HOLD",
+      message: expect.stringContaining("is gone"),
+    });
+    await audit.holds.release(gone.id);
+
     const byOrg = await audit.holds.place({ reason: "Org audit", organizationId: "org_1" });
     await expect(audit.erase("user_alice")).rejects.toThrow(/Org audit/);
     await audit.holds.release(byOrg.id);
@@ -285,9 +325,27 @@ describe("erase()", () => {
     await expect(audit.erase("user_alice")).rejects.toMatchObject({ code: "LEGAL_HOLD" });
     await audit.holds.release(onBob.id);
 
+    // So does one that covers what an agent did for Alice.
+    await audit.log({
+      action: "invoice.approved",
+      organizationId: "org_4",
+      actor: { type: "agent", id: "agent_1", name: "Alice's assistant", onBehalfOf: "user_alice" },
+      target: { type: "invoice", id: "inv_1" },
+    });
+    for (const scope of [
+      { organizationId: "org_4" },
+      { actor: { id: "agent_1" } },
+      { target: { type: "invoice", id: "inv_1" } },
+    ]) {
+      const hold = await audit.holds.place({ reason: "Agent case", ...scope });
+      await expect(audit.erase("user_alice"), JSON.stringify(scope)).rejects.toThrow(/Agent case/);
+      await audit.holds.release(hold.id);
+    }
+
     // Holds that cover none of Alice's events don't stop the erasure.
     await audit.holds.place({ reason: "Other org", organizationId: "org_3" });
-    await audit.holds.place({ reason: "Invoices", target: { type: "invoice" } });
+    await audit.holds.place({ reason: "Documents", target: { type: "document" } });
+    await audit.holds.place({ reason: "Another agent", actor: { id: "agent_2" } });
     await audit.holds.place({ reason: "Old", to: new Date(Date.now() - 86_400_000) });
     await audit.holds.place({
       reason: "Someone else",

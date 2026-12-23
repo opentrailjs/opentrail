@@ -58,6 +58,8 @@ export function RelativeTime({ date, now, className }: RelativeTimeProps) {
   const mounted = useMounted();
   return (
     <time
+      // React keeps the server's text, which can be hours old on a cached page. A new element has today's.
+      key={mounted ? "browser" : "server"}
       data-opentrail="time"
       dateTime={date.toISOString()}
       title={mounted ? date.toLocaleString() : undefined}

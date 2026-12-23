@@ -1,6 +1,10 @@
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { apiKey } from "@better-auth/api-key";
 import { passkey } from "@better-auth/passkey";
+import type { BetterAuthPlugin } from "better-auth";
+import { createAuthEndpoint } from "better-auth/api";
+import { setSessionCookie } from "better-auth/cookies";
+import { deviceAuthorization, emailOTP, phoneNumber, username } from "better-auth/plugins";
 import { getTestInstance } from "better-auth/test";
 import { describe, expect, it, vi } from "vitest";
 import { type AuthAction, authActions, opentrailAudit } from "../../src/better-auth";
@@ -28,7 +32,7 @@ interface PasskeyApi {
   deletePasskey(input: { headers: Headers; body: { id: string } }): Promise<unknown>;
 }
 
-async function setup() {
+async function setup(more: BetterAuthPlugin[] = []) {
   // strictActions proves every event the plugin writes is one it declares.
   const audit = opentrail({
     database: memoryAdapter(),
@@ -43,7 +47,7 @@ async function setup() {
       socialProviders: { google: { clientId: "test", clientSecret: "test", verifyIdToken: async () => true } },
       // Signing in through Google with a verified account's email links to that account.
       account: { accountLinking: { trustedProviders: ["google"] } },
-      plugins: [passkey({ rpID: "localhost", origin: ORIGIN }), apiKey(), opentrailAudit({ audit })],
+      plugins: [passkey({ rpID: "localhost", origin: ORIGIN }), apiKey(), ...more, opentrailAudit({ audit })],
     },
     { disableTestUser: true },
   );
@@ -237,5 +241,222 @@ describe("API keys", () => {
     ]);
     const everything = (await t.audit.query({ limit: 100 })).events;
     expect(JSON.stringify(everything)).not.toContain(created.key);
+  });
+});
+
+describe("codes by email and phone", () => {
+  const PHONE = "+251911000000";
+  async function withCodes() {
+    const codes: string[] = [];
+    const t = await setup([
+      emailOTP({
+        sendVerificationOTP: async ({ otp }) => void codes.push(otp),
+        changeEmail: { enabled: true },
+      }),
+      phoneNumber({
+        sendOTP: ({ code }) => void codes.push(code),
+        sendPasswordResetOTP: ({ code }) => void codes.push(code),
+      }),
+    ]);
+    const post = (path: string, body: unknown, headers = new Headers()) => {
+      headers.set("content-type", "application/json");
+      headers.set("origin", ORIGIN);
+      return t.auth.handler(
+        new Request(`${ORIGIN}/api/auth${path}`, { method: "POST", headers, body: JSON.stringify(body) }),
+      );
+    };
+    return { ...t, post, lastCode: () => codes.at(-1) as string };
+  }
+
+  it("records a password reset with a code by email", async () => {
+    const t = await withCodes();
+    const { id } = await t.person("abebe@example.com", "Abebe");
+    await t.post("/email-otp/request-password-reset", { email: "abebe@example.com" });
+    const body = { email: "Abebe@example.com", password: "a brand new password" };
+    expect((await t.post("/email-otp/reset-password", { ...body, otp: "000000x" })).status).toBe(400);
+    expect(await t.all("user.password_reset")).toEqual([]);
+    expect((await t.post("/email-otp/reset-password", { ...body, otp: t.lastCode() })).status).toBe(200);
+    expect(await t.all("user.password_reset")).toMatchObject([
+      { actor: { type: "user", id, name: "Abebe" }, target: { type: "user", id, name: "Abebe" } },
+    ]);
+    expect(JSON.stringify(await t.all("user.password_reset"))).not.toContain("brand new");
+  });
+
+  it("records a password reset with a code by phone", async () => {
+    const t = await withCodes();
+    const { id, headers } = await t.person("abebe@example.com", "Abebe");
+    await t.post("/phone-number/send-otp", { phoneNumber: PHONE });
+    const verify = { phoneNumber: PHONE, code: t.lastCode(), updatePhoneNumber: true };
+    expect((await t.post("/phone-number/verify", verify, headers)).status).toBe(200);
+    await t.post("/phone-number/request-password-reset", { phoneNumber: PHONE });
+    const reset = { phoneNumber: PHONE, otp: t.lastCode(), newPassword: "a brand new password" };
+    expect((await t.post("/phone-number/reset-password", reset)).status).toBe(200);
+    expect(await t.all("user.password_reset")).toMatchObject([{ actor: { id, name: "Abebe" }, target: { id } }]);
+  });
+
+  it("records a wrong code to sign in by phone against the number's account", async () => {
+    const t = await withCodes();
+    const { id, headers } = await t.person("abebe@example.com", "Abebe");
+    await t.post("/phone-number/send-otp", { phoneNumber: PHONE });
+    // Someone signed in who mistypes the code for their new number isn't signing in.
+    const wrong = { phoneNumber: PHONE, code: "wrong!" };
+    expect((await t.post("/phone-number/verify", { ...wrong, updatePhoneNumber: true }, headers)).status).toBe(400);
+    const add = { phoneNumber: PHONE, code: t.lastCode(), updatePhoneNumber: true };
+    expect((await t.post("/phone-number/verify", add, headers)).status).toBe(200);
+    const failed = async () => (await t.all("user.signed_in")).filter((e) => e.outcome === "failure");
+    expect(await failed()).toEqual([]);
+
+    await t.post("/phone-number/send-otp", { phoneNumber: PHONE });
+    expect((await t.post("/phone-number/verify", wrong)).status).toBe(400);
+    expect(await failed()).toMatchObject([
+      { actor: { id }, target: { id }, metadata: { method: "phone-number", reason: "INVALID_OTP" } },
+    ]);
+  });
+
+  it("records an email changed with a code", async () => {
+    const t = await withCodes();
+    const { id, headers } = await t.person("abebe@example.com", "Abebe");
+    await t.post("/email-otp/request-email-change", { newEmail: "abebe@new.example.com" }, headers);
+    const change = { newEmail: "abebe@new.example.com", otp: t.lastCode() };
+    expect((await t.post("/email-otp/change-email", change, headers)).status).toBe(200);
+    expect(await t.all("user.email_changed")).toMatchObject([
+      {
+        actor: { id },
+        target: { id },
+        changes: { email: { before: "abebe@example.com", after: "abebe@new.example.com" } },
+      },
+    ]);
+  });
+});
+
+describe("failed sign-ins by username and phone", () => {
+  it("records them against the account, when there is one", async () => {
+    const t = await setup([username(), phoneNumber()]);
+    const person = { email: "abebe@example.com", password: PASSWORD, name: "Abebe" };
+    const { user } = await t.auth.api.signUpEmail({ body: { ...person, username: "Abebe_1" } as typeof person });
+    await (await t.auth.$context).internalAdapter.updateUser(user.id, { phoneNumber: "+251911000000" });
+    const signIn = async (path: string, body: object) => {
+      const headers = { "content-type": "application/json", origin: ORIGIN };
+      const init = { method: "POST", headers, body: JSON.stringify({ ...body, password: "not the password" }) };
+      expect((await t.auth.handler(new Request(`${ORIGIN}/api/auth${path}`, init))).status).toBe(401);
+      return (await t.all("user.signed_in"))[0];
+    };
+    const known = { outcome: "failure", actor: { id: user.id, name: "Abebe" }, target: { id: user.id } };
+    // Better Auth reads a username in lower case.
+    expect(await signIn("/sign-in/username", { username: "ABEBE_1" })).toMatchObject({
+      ...known,
+      metadata: { method: "username" },
+    });
+    expect(await signIn("/sign-in/phone-number", { phoneNumber: "+251911000000" })).toMatchObject({
+      ...known,
+      metadata: { method: "phone-number" },
+    });
+    const unknown = await signIn("/sign-in/username", { username: "nobody_here" });
+    expect(unknown).toMatchObject({ outcome: "failure", actor: { id: "unknown" } });
+    expect(JSON.stringify(unknown)).not.toContain("nobody_here");
+  });
+
+  it("reads a username as the username() plugin is told to", async () => {
+    const t = await setup([username({ usernameNormalization: false })]);
+    const person = { email: "abebe@example.com", password: PASSWORD, name: "Abebe" };
+    const { user } = await t.auth.api.signUpEmail({ body: { ...person, username: "Abebe_1" } as typeof person });
+    const api = t.auth.api as unknown as { signInUsername(input: { body: object }): Promise<unknown> };
+    await expect(api.signInUsername({ body: { username: "Abebe_1", password: "not the password" } })).rejects.toThrow();
+    expect((await t.all("user.signed_in"))[0]).toMatchObject({ outcome: "failure", actor: { id: user.id } });
+  });
+});
+
+describe("sign-ins from routes the plugin doesn't know", () => {
+  /** Signs a person in as `@better-auth/sso` does at its callback, or as a plugin of the app's own would. */
+  const signsIn = (path: string) => ({
+    id: "signs-in",
+    endpoints: {
+      signsIn: createAuthEndpoint(path, { method: "GET" }, async (ctx) => {
+        const found = await ctx.context.internalAdapter.findUserByEmail(String(ctx.headers?.get("x-email")));
+        if (!found) throw ctx.error("NOT_FOUND");
+        const session = await ctx.context.internalAdapter.createSession(found.user.id);
+        await setSessionCookie(ctx, { session, user: found.user });
+        throw ctx.redirect("/dashboard");
+      }),
+    },
+  });
+
+  async function withPlugins(plugins: unknown[]) {
+    const audit = opentrail({
+      database: memoryAdapter(),
+      actions: defineActions({ ...authActions }),
+      strictActions: true,
+      logger: { warn: vi.fn() },
+    });
+    const t = await getTestInstance(
+      { emailAndPassword: { enabled: true }, plugins: [...(plugins as []), opentrailAudit({ audit })] },
+      { disableTestUser: true },
+    );
+    const { user } = await t.auth.api.signUpEmail({
+      body: { email: "abebe@example.com", password: PASSWORD, name: "Abebe" },
+    });
+    const call = (path: string, init: RequestInit = {}) =>
+      t.auth.handler(new Request(`${ORIGIN}/api/auth${path}`, init));
+    const signIns = async () => (await audit.query({ action: "user.signed_in" })).events;
+    return { ...t, audit, user, call, signIns };
+  }
+
+  it.each([
+    ["/sso/callback/:providerId", "/sso/callback/acme-okta", { method: "sso", provider: "acme-okta" }],
+    ["/sso/saml2/sp/acs/:providerId", "/sso/saml2/sp/acs/acme-saml", { method: "sso", provider: "acme-saml" }],
+    ["/kiosk/enter", "/kiosk/enter", { method: "kiosk" }],
+  ])("records a sign-in at %s", async (route, path, metadata) => {
+    const t = await withPlugins([signsIn(route)]);
+    // Signing up signed Abebe in already, and says so as user.signed_up.
+    expect(await t.signIns()).toEqual([]);
+    const response = await t.call(path, { headers: { "x-email": "abebe@example.com" } });
+    expect(response.status).toBe(302);
+    const events = await t.signIns();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ outcome: "success", actor: { id: t.user.id, name: "Abebe" }, metadata });
+    // The same person again, with that session: it's renewed, not a sign-in.
+    const headers = withCookies(new Headers(), response.headers);
+    headers.set("x-email", "abebe@example.com");
+    await t.call(path, { headers });
+    expect(await t.signIns()).toHaveLength(1);
+  });
+
+  it("records a sign-in on another device, once its code is approved", async () => {
+    const t = await withPlugins([deviceAuthorization({ validateClient: () => true, verificationUri: "/device" })]);
+    const { headers } = await t.signInWithUser("abebe@example.com", PASSWORD);
+    const before = (await t.signIns()).length;
+    const json = (body: unknown, more: Record<string, string> = {}) => ({
+      method: "POST",
+      headers: { "content-type": "application/json", origin: ORIGIN, ...more },
+      body: JSON.stringify(body),
+    });
+    const code = (await (await t.call("/device/code", json({ client_id: "cli" }))).json()) as Record<string, string>;
+    const cookie = headers.get("cookie") as string;
+    await t.call(`/device?user_code=${code.user_code}`, { headers: { cookie } });
+    expect((await t.call("/device/approve", json({ userCode: code.user_code }, { cookie }))).status).toBe(200);
+    expect(await t.signIns()).toHaveLength(before);
+    const token = await t.call(
+      "/device/token",
+      json({
+        grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+        device_code: code.device_code,
+        client_id: "cli",
+      }),
+    );
+    expect(token.status).toBe(200);
+    const events = await t.signIns();
+    expect(events).toHaveLength(before + 1);
+    expect(events[0]).toMatchObject({ actor: { id: t.user.id }, metadata: { method: "device" } });
+  });
+
+  it("doesn't call a new password a sign-in, though it starts a new session", async () => {
+    const t = await withPlugins([]);
+    const { headers } = await t.signInWithUser("abebe@example.com", PASSWORD);
+    const before = (await t.signIns()).length;
+    await t.auth.api.changePassword({
+      headers,
+      body: { currentPassword: PASSWORD, newPassword: `${PASSWORD} again`, revokeOtherSessions: true },
+    });
+    expect(await t.signIns()).toHaveLength(before);
   });
 });

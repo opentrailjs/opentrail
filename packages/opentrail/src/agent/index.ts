@@ -1,4 +1,4 @@
-import { OpentrailError } from "../errors";
+import { failureReason, OpentrailError } from "../errors";
 import type { MaybePromise } from "../integrations";
 import type { ContextResult, LogInput, OpentrailOptions } from "../opentrail";
 import type { Actor, RequestContext, Target } from "../types";
@@ -275,7 +275,10 @@ async function begin<Extra>(
         }),
       );
     } catch (error) {
-      (audit.options?.logger ?? console).warn(`[opentrail] Could not record the "${call.tool}" tool call.`, error);
+      // A database's error quotes the event, so only its reason is logged.
+      const lost = error instanceof OpentrailError && error.code === "WRITE_FAILED";
+      const why = lost ? failureReason(error.cause) : error;
+      (audit.options?.logger ?? console).warn(`[opentrail] Could not record the "${call.tool}" tool call.`, why);
     }
   };
   return { ctx, finish };
@@ -355,6 +358,21 @@ async function* streamToolCall<Extra>(
   }
 }
 
+/**
+ * The result of a tool that isn't an `async function*`. When it returned a
+ * stream anyway, such as `(input) => report(input)`, reads it to the end and
+ * gives its last value, which is what the AI SDK takes as the result. The call
+ * already answered with a promise by then, so the framework would send the
+ * stream itself to the model, as `{}`.
+ */
+async function lastValue(result: unknown): Promise<unknown> {
+  const value = await result;
+  if (typeof (value as AsyncIterable<unknown> | null | undefined)?.[Symbol.asyncIterator] !== "function") return value;
+  let last: unknown;
+  for await (const next of value as AsyncIterable<unknown>) last = next;
+  return last;
+}
+
 function isAsyncGeneratorFunction(fn: unknown): boolean {
   return typeof fn === "function" && fn.constructor?.name === "AsyncGeneratorFunction";
 }
@@ -432,7 +450,7 @@ export function opentrailTools<T extends Record<string, { execute?: AnyExecute }
         const run = () => execute.call(tool, input, opts);
         return streams
           ? streamToolCall(audit, call, agentOptions, hooks, run as () => AsyncIterable<unknown>)
-          : runToolCall(audit, call, agentOptions, hooks, run);
+          : runToolCall(audit, call, agentOptions, hooks, () => lastValue(run()));
       },
     };
   }
@@ -516,7 +534,7 @@ export function opentrailMcp<S extends McpServerLike>(
   };
 
   const wrap =
-    (name: string, cb: (...params: unknown[]) => unknown) =>
+    (called: { name: string }, cb: (...params: unknown[]) => unknown) =>
     (...params: unknown[]) => {
       // MCP calls (args, ctx) for a tool with an input schema, and (ctx) without one.
       const extra = (params.length >= 2 ? params[params.length - 1] : params[0]) as McpToolContext | undefined;
@@ -525,7 +543,7 @@ export function opentrailMcp<S extends McpServerLike>(
       return runToolCall(
         audit,
         {
-          tool: name,
+          tool: called.name,
           arguments: args,
           callId: id === undefined ? undefined : String(id),
           auth: extra?.authInfo ?? extra?.http?.authInfo,
@@ -537,17 +555,35 @@ export function opentrailMcp<S extends McpServerLike>(
       );
     };
 
+  /** Keeps a registered tool logged when its `update()` gives it another function or name. */
+  const follow = (called: { name: string }, registered: unknown) => {
+    const tool = registered as { update?: (updates: { name?: unknown; callback?: unknown }) => void } | undefined;
+    if (typeof tool?.update !== "function") return registered;
+    const update = tool.update;
+    tool.update = (updates) => {
+      const cb = updates?.callback;
+      const wrapped = typeof cb === "function" ? { callback: wrap(called, cb as (...p: unknown[]) => unknown) } : {};
+      update.call(tool, { ...updates, ...wrapped });
+      if (typeof updates?.name === "string" && updates.name) called.name = updates.name;
+    };
+    return registered;
+  };
+
   const registerTool = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
-  (server as { registerTool: unknown }).registerTool = (name: string, config: unknown, cb: unknown) =>
-    registerTool(name, config, typeof cb === "function" ? wrap(name, cb as (...p: unknown[]) => unknown) : cb);
+  (server as { registerTool: unknown }).registerTool = (name: string, config: unknown, cb: unknown) => {
+    const called = { name };
+    const logged = typeof cb === "function" ? wrap(called, cb as (...p: unknown[]) => unknown) : cb;
+    return follow(called, registerTool(name, config, logged));
+  };
 
   if (typeof server.tool === "function") {
     const tool = server.tool.bind(server) as (...args: unknown[]) => unknown;
     // The callback is always the last argument of `tool()`.
     (server as { tool: unknown }).tool = (name: string, ...rest: unknown[]) => {
+      const called = { name };
       const last = rest[rest.length - 1];
-      if (typeof last === "function") rest[rest.length - 1] = wrap(name, last as (...p: unknown[]) => unknown);
-      return tool(name, ...rest);
+      if (typeof last === "function") rest[rest.length - 1] = wrap(called, last as (...p: unknown[]) => unknown);
+      return follow(called, tool(name, ...rest));
     };
   }
   return server;

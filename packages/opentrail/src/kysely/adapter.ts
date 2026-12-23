@@ -1,5 +1,6 @@
 import { sql } from "kysely";
 import { checkMaxParameters } from "../adapter";
+import { readById } from "../feed-order";
 import {
   type AdapterOptions,
   type AdapterRow,
@@ -308,7 +309,11 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
         // The id holds the event time, so this lets the database use the time indexes.
         qb = qb.where(col("occurredAt"), "<=", at(new Date(idTimestamp(q.cursor)))).where(col("id"), "<", q.cursor);
       }
-      return readEvents(limited(qb.orderBy(col("occurredAt"), "desc").orderBy(col("id"), "desc"), q.limit));
+      const ids = readById(q);
+      if (ids?.from !== undefined) qb = qb.where(col("id"), ">=", ids.from);
+      if (ids?.before !== undefined) qb = qb.where(col("id"), "<", ids.before);
+      if (!ids) qb = qb.orderBy(col("occurredAt"), "desc");
+      return readEvents(limited(qb.orderBy(col("id"), "desc"), q.limit));
     },
     async get(id) {
       const rows = await readEvents(limited(selectEvents(db).where(col("id"), "=", id), 1));
@@ -324,10 +329,8 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
     },
     async readAfter({ after, limit }) {
       let qb = selectEvents(db);
-      if (after !== undefined) {
-        // The time bound lets the database start from the time indexes as well as the primary key.
-        qb = qb.where(col("occurredAt"), ">=", toDb(new Date(idTimestamp(after)), "date")).where(col("id"), ">", after);
-      }
+      // By id alone: a time bound would leave out a row whose time isn't the one in its id, so verify() would never see it.
+      if (after !== undefined) qb = qb.where(col("id"), ">", after);
       return readEvents(limited(qb.orderBy(col("id"), "asc"), limit));
     },
     async getRow(name, key, { tx }) {

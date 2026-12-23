@@ -3,13 +3,15 @@ import { diff, filterShape, normalize, type Row } from "../capture-values";
 import { type Changes, type LogInput, type Opentrail, OpentrailError } from "../index";
 import { tableNameRedactor } from "../redact-table";
 import { resolveSecret } from "../secret";
-import { type AnyPrisma, delegateName, modelName, readProvider, readSchema } from "./client";
+import { type AnyPrisma, delegateName, modelName, primaryOf, readProvider, readSchema } from "./client";
 import type { GenerateProvider } from "./generate";
 import {
   backField,
   type KeyAction,
   modelNames,
   type RelationField,
+  readEnumValues,
+  readKeyFields,
   readModelKeys,
   readRelationFields,
   readRelations,
@@ -23,14 +25,14 @@ export interface CaptureModelOptions {
    */
   target?: string;
   /** Fields that are never recorded, by their name in the Prisma model, e.g. `["updatedAt"]`. */
-  ignore?: string[];
+  ignore?: readonly string[];
   /** A display name for the target, taken from the row, e.g. `(row) => row.number`. */
   name?: (row: Row) => string | null | undefined;
   /**
    * The fields that identify a row. Read from the schema when left out
    * (`@id`, `@@id`, or else the first `@unique`).
    */
-  id?: string[];
+  id?: readonly string[];
 }
 
 export interface OpentrailExtensionOptions {
@@ -89,7 +91,7 @@ interface Scope {
 interface RuntimeModel {
   dbName?: string | null;
   schema?: string | null;
-  fields?: { name: string; kind: string; dbName?: string | null }[];
+  fields?: { name: string; kind: string; type?: string; dbName?: string | null }[];
 }
 
 interface Shared {
@@ -108,6 +110,10 @@ interface Shared {
   fields: Map<string, Map<string, RelationField>> | undefined;
   /** The key fields of models that aren't captured, read from the schema when first needed. */
   keys: Map<string, string[]>;
+  /** Every field in a key of a model, read from the schema when first needed. */
+  keyFields: Map<string, Set<string>>;
+  /** The name the database stores for each enum value, by enum. The client has only the values' own names. */
+  enums: Map<string, Map<string, string>>;
   /** Foreign keys that change rows, by the model they point at. Undefined when the schema can't be read. */
   references: Map<string, Reference[]> | undefined;
   /** Whether a write to a model can change rows in captured models through foreign keys, by kind and model. */
@@ -175,6 +181,14 @@ function describeModels(
         `Invalid target "${target}" for model "${model}". Use lower case letters, digits and _.`,
       );
     }
+    const fields = runtime?.fields?.map((f) => f.name);
+    const unknown = fields ? o.ignore?.find((f) => !fields.includes(f)) : undefined;
+    if (fields && unknown !== undefined) {
+      throw new OpentrailError(
+        "CONFIG",
+        `Model "${model}" has no field "${unknown}" to ignore. It has: ${fields.map((f) => `"${f}"`).join(", ")}.`,
+      );
+    }
     const table = fromSchema?.table ?? runtime?.dbName ?? model;
     out.set(model, {
       model,
@@ -182,7 +196,7 @@ function describeModels(
       target,
       ignore: new Set(o.ignore ?? []),
       label: o.name,
-      id,
+      id: [...id],
       redact: tableNameRedactor(audit.options.redact, table, target, resolveSecret(audit.options.secret)),
       captured: true,
     });
@@ -192,7 +206,7 @@ function describeModels(
 
 // ---------- rows and keys ----------
 
-function keyOf(info: ModelInfo, row: unknown): unknown[] | undefined {
+function keyOf(info: Pick<ModelInfo, "id">, row: unknown): unknown[] | undefined {
   if (!row || typeof row !== "object") return undefined;
   const key = info.id.map((f) => (row as Row)[f]);
   return key.some((v) => v === undefined || v === null) ? undefined : key;
@@ -214,14 +228,29 @@ function keyWhere(info: ModelInfo, keys: unknown[][]): Row {
   return fieldsWhere(info.id, keys);
 }
 
-function delegate(client: AnyPrisma, info: ModelInfo): AnyPrisma {
-  return client[delegateName(info.model)];
+/** The fields the app's client leaves out of every result of a model: `new PrismaClient({ omit })`. */
+function hiddenFields(client: AnyPrisma, model: string): string[] {
+  const omit: Record<string, unknown> = client._globalOmit?.[delegateName(model)] ?? {};
+  return Object.keys(omit).filter((field) => omit[field] === true);
+}
+
+/** A model's reads, for Opentrail's own use: with every field, those the app's client leaves out too. */
+function rowsOf(client: AnyPrisma, model: string): AnyPrisma {
+  const rows = client[delegateName(model)];
+  const hidden = hiddenFields(client, model);
+  if (hidden.length === 0) return rows;
+  const omit = Object.fromEntries(hidden.map((field) => [field, false]));
+  return {
+    findMany: (args: Row) => rows.findMany({ ...args, omit }),
+    findUnique: (args: Row) => rows.findUnique({ ...args, omit }),
+    count: (args: Row) => rows.count(args),
+  };
 }
 
 async function rowsByKey(scope: Scope, info: ModelInfo, keys: unknown[][]): Promise<Map<string, Row>> {
   const map = new Map<string, Row>();
   if (keys.length === 0) return map;
-  const rows: Row[] = await delegate(scope.reader, info).findMany({ where: keyWhere(info, keys) });
+  const rows: Row[] = await rowsOf(scope.reader, info.model).findMany({ where: keyWhere(info, keys) });
   for (const row of rows) {
     const key = keyOf(info, row);
     if (key) map.set(keyString(key), row);
@@ -251,7 +280,7 @@ async function rowsForKeys(scope: Scope, info: ModelInfo, keys: unknown[][]): Pr
  * Makes sure the operation returns the key fields, so Opentrail can find the row
  * again. Returns the fields it added, to take back out of the result.
  */
-function withKeys(info: ModelInfo, args: Row): { args: Row; added: string[] } {
+function withKeys(client: AnyPrisma, info: Pick<ModelInfo, "model" | "id">, args: Row): { args: Row; added: string[] } {
   const added: string[] = [];
   if (args.select && typeof args.select === "object") {
     const select = { ...(args.select as Row) };
@@ -263,17 +292,16 @@ function withKeys(info: ModelInfo, args: Row): { args: Row; added: string[] } {
     }
     return added.length > 0 ? { args: { ...args, select }, added } : { args, added };
   }
-  if (args.omit && typeof args.omit === "object") {
-    const omit = { ...(args.omit as Row) };
-    for (const f of info.id) {
-      if (omit[f]) {
-        omit[f] = false;
-        added.push(f);
-      }
+  // Left out by this call, or by the client in every call that doesn't say otherwise.
+  const hidden = Object.fromEntries(hiddenFields(client, info.model).map((f) => [f, true]));
+  const omit: Row = { ...hidden, ...(args.omit as Row | undefined) };
+  for (const f of info.id) {
+    if (omit[f]) {
+      omit[f] = false;
+      added.push(f);
     }
-    return added.length > 0 ? { args: { ...args, omit }, added } : { args, added };
   }
-  return { args, added };
+  return added.length > 0 ? { args: { ...args, omit }, added } : { args, added };
 }
 
 function strip(result: unknown, added: string[]): void {
@@ -311,6 +339,23 @@ function summaryEvent(
   if (rows !== undefined) metadata.rows = rows;
   if (filter !== undefined) metadata.filter = filter;
   return { action: `${info.target}.${verb}`, metadata };
+}
+
+/** An event for a row whose values Opentrail couldn't read: it names the row and says why, never nothing. */
+function unreadEvent(info: ModelInfo, verb: Verb, key: unknown[], reason: string): Event {
+  return {
+    action: `${info.target}.${verb}`,
+    target: { type: info.target, id: keyString(key) },
+    metadata: { table: info.table, model: info.model, reason },
+  };
+}
+
+/** The same, for a row that can't be read back after the write, for example behind row-level security. */
+function unreadable(shared: Shared, info: ModelInfo, verb: Verb, key: unknown[]): Event {
+  (shared.audit.options.logger ?? console).warn(
+    `[opentrail] A row ${verb} in "${info.model}" couldn't be read back, so its event has no values.`,
+  );
+  return unreadEvent(info, verb, key, "the row couldn't be read back");
 }
 
 async function write(shared: Shared, scope: Scope, info: ModelInfo, events: Event[]): Promise<void> {
@@ -363,13 +408,61 @@ function isPlainValue(value: unknown): boolean {
   );
 }
 
+type Lock = "FOR UPDATE" | "FOR NO KEY UPDATE";
+
+/**
+ * The lock for rows a write is about to change: the one the write takes
+ * itself, never more. On Postgres an update that leaves a row's keys alone
+ * lets other transactions add rows that point at it. `FOR UPDATE` would hold
+ * those back, and two transactions that each add a row and then update its
+ * parent would deadlock. MySQL has only `FOR UPDATE`.
+ */
+function lockFor(shared: Shared, model: string, kind: "update" | "delete", changed: Iterable<string>): Lock {
+  if (shared.provider !== "pg" || kind === "delete") return "FOR UPDATE";
+  let keys = shared.keyFields.get(model);
+  if (!keys) {
+    keys = shared.schema ? readKeyFields(shared.schema, model) : new Set(shared.models.get(model)?.id);
+    shared.keyFields.set(model, keys);
+  }
+  for (const field of changed) if (keys.has(field)) return "FOR UPDATE";
+  return "FOR NO KEY UPDATE";
+}
+
+function fieldsOf(data: unknown): string[] {
+  return data && typeof data === "object" ? Object.keys(data) : [];
+}
+
 /**
  * Locks the rows that match any of `matches`, each a set of field values,
  * until the transaction ends: `SELECT 1 ... FOR UPDATE`. Prisma has no API
  * for it, so the table and column names come from its runtime data model.
  */
-async function lockRows(shared: Shared, scope: Scope, model: string, matches: Row[]): Promise<void> {
-  if (!canLock(shared, scope)) return;
+async function lockRows(shared: Shared, scope: Scope, model: string, matches: Row[], lock: Lock): Promise<void> {
+  if (canLock(shared, scope)) await selectRaw(shared, scope, model, matches, "1", lock);
+}
+
+/**
+ * Whether this transaction updated a row, not inserted it. Postgres puts the
+ * transaction that locked a row to update it in the new version's `xmax`; an
+ * inserted one has 0. `ON CONFLICT DO UPDATE`, which Prisma upserts with, locks it.
+ */
+async function updatedHere(shared: Shared, scope: Scope, info: ModelInfo, key: unknown[]): Promise<boolean> {
+  if (!scope.tx || shared.provider !== "pg") return false;
+  const match = Object.fromEntries(info.id.map((field, i) => [field, key[i]]));
+  const [row] = await selectRaw(shared, scope, info.model, [match], "xmax <> 0 AS updated", "");
+  return row?.updated === true;
+}
+
+/** `SELECT <what>` of the rows that match any of `matches`, a chunk at a time, for what Prisma's API can't ask. */
+async function selectRaw(
+  shared: Shared,
+  scope: Scope,
+  model: string,
+  matches: Row[],
+  what: string,
+  lock: Lock | "",
+): Promise<Row[]> {
+  const out: Row[] = [];
   const provider = shared.provider;
   const runtime = shared.runtime[model];
   const column = (field: string) =>
@@ -379,7 +472,9 @@ async function lockRows(shared: Shared, scope: Scope, model: string, matches: Ro
   const usable = matches.filter((m) => Object.keys(m).length > 0 && Object.values(m).every(isPlainValue));
   for (let i = 0; i < usable.length; i += LOCK_CHUNK) {
     const params: unknown[] = [];
-    const value = (v: unknown) => {
+    const value = (field: string, given: unknown) => {
+      const type = runtime?.fields?.find((f) => f.name === field && f.kind === "enum")?.type;
+      const v = (type && shared.enums.get(type)?.get(String(given))) || given;
       if (provider === "pg") return pgLiteral(v);
       params.push(v);
       return "?";
@@ -389,12 +484,13 @@ async function lockRows(shared: Shared, scope: Scope, model: string, matches: Ro
       .map(
         (m) =>
           `(${Object.entries(m)
-            .map(([f, v]) => `${column(f)} = ${value(v)}`)
+            .map(([f, v]) => `${column(f)} = ${value(f, v)}`)
             .join(" AND ")})`,
       )
       .join(" OR ");
-    await scope.tx.$queryRawUnsafe(`SELECT 1 FROM ${table} WHERE ${where} FOR UPDATE`, ...params);
+    out.push(...(await scope.tx.$queryRawUnsafe(`SELECT ${what} FROM ${table} WHERE ${where} ${lock}`, ...params)));
   }
+  return out;
 }
 
 /**
@@ -425,23 +521,33 @@ function uniqueMatch(shared: Shared, model: string, where: unknown): Row | undef
  * The row a unique `where` finds. Inside a transaction it is locked first,
  * so no other write changes it before the write and the read after it.
  * Locking before reading also keeps MySQL from reading an older snapshot.
+ * A row that `mayBeMissing`, an upsert's, is read first on MySQL: locking a
+ * key that isn't there locks the gap around it, and two transactions that
+ * hold the same gap each wait for the other to insert in it.
  */
-async function findLocked(shared: Shared, scope: Scope, info: ModelInfo, where: unknown): Promise<Row | null> {
+async function findLocked(
+  shared: Shared,
+  scope: Scope,
+  info: ModelInfo,
+  where: unknown,
+  lock: Lock,
+  mayBeMissing = false,
+): Promise<Row | null> {
   if (!canLock(shared, scope)) return findUnique(scope, info, where);
-  const match = uniqueMatch(shared, info.model, where);
+  const match = mayBeMissing && shared.provider === "mysql" ? undefined : uniqueMatch(shared, info.model, where);
   if (match) {
-    await lockRows(shared, scope, info.model, [match]);
+    await lockRows(shared, scope, info.model, [match], lock);
     return findUnique(scope, info, where);
   }
   const row = await findUnique(scope, info, where);
-  return row ? ((await relock(shared, scope, info, [row]))[0] ?? null) : null;
+  return row ? ((await relock(shared, scope, info, [row], lock))[0] ?? null) : null;
 }
 
 /**
  * Locks rows already read, by key, and reads them again: another write may
  * have changed them, or removed them, between the read and the lock.
  */
-async function relock(shared: Shared, scope: Scope, info: ModelInfo, rows: Row[]): Promise<Row[]> {
+async function relock(shared: Shared, scope: Scope, info: ModelInfo, rows: Row[], lock: Lock): Promise<Row[]> {
   if (!canLock(shared, scope) || rows.length === 0 || info.id.length === 0) return rows;
   const keys = rows.map((r) => keyOf(info, r)).filter((k): k is unknown[] => k !== undefined);
   await lockRows(
@@ -449,6 +555,7 @@ async function relock(shared: Shared, scope: Scope, info: ModelInfo, rows: Row[]
     scope,
     info.model,
     keys.map((k) => Object.fromEntries(info.id.map((f, i) => [f, k[i]]))),
+    lock,
   );
   const now = await rowsByKey(scope, info, keys);
   const out: Row[] = [];
@@ -661,9 +768,12 @@ async function readCascade(
         const keys = distinctKeys(parents, ref.to);
         if (keys.length === 0) continue;
         const where = fieldsWhere(ref.fields, keys);
-        const reader = scope.reader[delegateName(ref.model)];
+        const reader = rowsOf(scope.reader, ref.model);
         let found: Row[] = await reader.findMany({ where, take: shared.maxRows + 1 });
-        if (found.length <= shared.maxRows && child) found = await relock(shared, scope, child, found);
+        if (found.length <= shared.maxRows && child) {
+          const lock = lockFor(shared, ref.model, verb === "deleted" ? "delete" : "update", ref.fields);
+          found = await relock(shared, scope, child, found, lock);
+        }
         if (found.length > shared.maxRows) {
           if (child) {
             const counted = await reader.count({ where });
@@ -759,19 +869,23 @@ function otherModel(model: string): ModelInfo {
 /** A write to a model that isn't captured, whose foreign keys can delete or change captured rows. */
 async function followOnly(shared: Shared, scope: Scope, info: ModelInfo, operation: string, args: Row, run: Run) {
   const kind = FOLLOWED[operation] as "update" | "delete";
-  const refs = followed(shared, info.model, kind, operation === "upsert" ? args.update : args.data);
+  const data = operation === "upsert" ? args.update : args.data;
+  const refs = followed(shared, info.model, kind, data);
   if (refs.length === 0) return run(args);
+  const lock = lockFor(shared, info.model, kind, fieldsOf(data));
   const single = operation === "delete" || operation === "update" || operation === "upsert";
   // Locked, so no other transaction adds a row that points at them before the write.
   let before: Row[] = single
-    ? [await findLocked(shared, scope, info, args.where)].filter((r): r is Row => Boolean(r))
-    : await delegate(scope.reader, info).findMany({ where: args.where ?? {}, take: shared.maxRows + 1 });
+    ? [await findLocked(shared, scope, info, args.where, lock, operation === "upsert")].filter((r): r is Row =>
+        Boolean(r),
+      )
+    : await rowsOf(scope.reader, info.model).findMany({ where: args.where ?? {}, take: shared.maxRows + 1 });
   if (before.length > shared.maxRows) {
     const result = await run(args);
     await writeCascade(shared, scope, info.model, sumAll(shared, kind, refs));
     return result;
   }
-  if (!single) before = await relock(shared, scope, info, before);
+  if (!single) before = await relock(shared, scope, info, before, lock);
   const cascade = before.length > 0 ? await readCascade(shared, scope, kind, before, refs) : undefined;
   const result = await run(args);
   if (cascade) await writeCascade(shared, scope, info.model, cascade);
@@ -974,7 +1088,7 @@ async function readLevel(
   const end = level.models.at(-1) as string;
   const info = shared.models.get(end);
   const plan: LevelPlan = { level, info, before: new Map(), summed: undefined, cascades: [] };
-  const reader = scope.reader[delegateName(end)];
+  const reader = rowsOf(scope.reader, end);
   const take = shared.maxRows + 1;
   const idOf = (row: Row) => (info ? keyString(keyOf(info, row) ?? []) : JSON.stringify(normalize(row)));
   const add = (rows: Row[]) => {
@@ -996,7 +1110,9 @@ async function readLevel(
     const step = levels.get(level.fields.slice(0, j).join("."));
     const model = level.models[j] as string;
     for (const where of step?.brings ?? []) {
-      const brought: Row | null = await scope.reader[delegateName(model)].findUnique({ where }).catch(() => null);
+      const brought: Row | null = await rowsOf(scope.reader, model)
+        .findUnique({ where })
+        .catch(() => null);
       if (brought) add(await under(j, rowWhere(keyFieldsOf(shared, model), brought)));
     }
   }
@@ -1008,7 +1124,8 @@ async function readLevel(
   if (plan.before.size > shared.maxRows) plan.summed = `a nested write on more than ${shared.maxRows} related rows`;
   if (plan.summed) return plan;
   if (info) {
-    const fresh = await relock(shared, scope, info, [...plan.before.values()]);
+    const lock = lockFor(shared, end, level.deletes.length > 0 ? "delete" : "update", level.sets.flatMap(fieldsOf));
+    const fresh = await relock(shared, scope, info, [...plan.before.values()], lock);
     plan.before = new Map(fresh.map((row) => [idOf(row), row]));
   }
 
@@ -1059,7 +1176,7 @@ async function writeLevel(shared: Shared, scope: Scope, plan: LevelPlan, top: Ro
     const topWhere = top ? rowWhere(keyFieldsOf(shared, level.models[0] as string), top) : undefined;
     const filter = plan.summed ? undefined : chainWhere(shared, level, 0, topWhere);
     const after: Row[] = filter
-      ? await delegate(scope.reader, info).findMany({ where: filter, take: shared.maxRows + 1 })
+      ? await rowsOf(scope.reader, info.model).findMany({ where: filter, take: shared.maxRows + 1 })
       : [];
     const summed =
       plan.summed ??
@@ -1131,12 +1248,14 @@ async function captureNested(
   const top: Row | undefined =
     operation === "create"
       ? undefined
-      : ((await scope.reader[delegateName(model)].findUnique({ where: args.where }).catch(() => null)) ?? undefined);
+      : ((await rowsOf(scope.reader, model)
+          .findUnique({ where: args.where })
+          .catch(() => null)) ?? undefined);
   const plans: LevelPlan[] = [];
   for (const level of followedLevels) plans.push(await readLevel(shared, scope, level, levels, top));
   // The call's row after the write: its key comes back with the result, even under a select.
-  const self = { id } as unknown as ModelInfo;
-  const k = withKeys(self, args);
+  const self = { model, id };
+  const k = withKeys(scope.reader, self, args);
   const result = await run(k.args);
   const key = id.length > 0 ? keyOf(self, result) : undefined;
   strip(result, k.added);
@@ -1150,7 +1269,7 @@ async function captureNested(
 type Run = (args: Row) => Promise<unknown>;
 
 async function captureCreate(shared: Shared, scope: Scope, info: ModelInfo, args: Row, run: Run) {
-  const k = withKeys(info, args);
+  const k = withKeys(scope.reader, info, args);
   const result = await run(k.args);
   const key = keyOf(info, result);
   strip(result, k.added);
@@ -1159,7 +1278,9 @@ async function captureCreate(shared: Shared, scope: Scope, info: ModelInfo, args
     return result;
   }
   const row = (await rowsByKey(scope, info, [key])).get(keyString(key));
-  if (row) await write(shared, scope, info, [rowEvent(info, "created", row, null, row)]);
+  await write(shared, scope, info, [
+    row ? rowEvent(info, "created", row, null, row) : unreadable(shared, info, "created", key),
+  ]);
   return result;
 }
 
@@ -1185,7 +1306,7 @@ async function captureCreateMany(
   const existing = known && args.skipDuplicates ? await rowsForKeys(scope, info, known) : new Map<string, Row>();
   const existed = new Set([...existing.values()].map((row) => keyString(keyOf(info, row) as unknown[])));
 
-  const k = returning ? withKeys(info, args) : { args, added: [] };
+  const k = returning ? withKeys(scope.reader, info, args) : { args, added: [] };
   const result = await run(k.args);
   const keys = returning && Array.isArray(result) ? result.map((r) => keyOf(info, r)) : undefined;
   strip(result, k.added);
@@ -1229,33 +1350,35 @@ async function captureCreateMany(
 
 async function findUnique(scope: Scope, info: ModelInfo, where: unknown): Promise<Row | null> {
   if (!where || typeof where !== "object") return null;
-  return delegate(scope.reader, info).findUnique({ where });
+  return rowsOf(scope.reader, info.model).findUnique({ where });
 }
 
 async function captureUpdate(shared: Shared, scope: Scope, info: ModelInfo, args: Row, run: Run) {
   warnWithoutSchema(shared);
-  const before = await findLocked(shared, scope, info, args.where);
+  const lock = lockFor(shared, info.model, "update", fieldsOf(args.data));
+  const before = await findLocked(shared, scope, info, args.where, lock);
   if (!before) return run(args); // Prisma throws "record not found".
   const refs = followed(shared, info.model, "update", args.data);
   const cascade = refs.length > 0 ? await readCascade(shared, scope, "update", [before], refs) : undefined;
-  const k = withKeys(info, args);
+  const k = withKeys(scope.reader, info, args);
   const result = await run(k.args);
   const resultKey = keyOf(info, result);
   strip(result, k.added);
   const beforeKey = keyOf(info, before) as unknown[];
   let after = (await rowsByKey(scope, info, [beforeKey])).get(keyString(beforeKey));
   if (!after && resultKey) after = (await rowsByKey(scope, info, [resultKey])).get(keyString(resultKey));
-  if (after) {
-    const event = rowEvent(info, "updated", after, before, after);
-    if (Object.keys(event.changes ?? {}).length > 0) await write(shared, scope, info, [event]);
-  }
+  const event = after
+    ? rowEvent(info, "updated", after, before, after)
+    : unreadable(shared, info, "updated", resultKey ?? beforeKey);
+  if (!after || Object.keys(event.changes ?? {}).length > 0) await write(shared, scope, info, [event]);
   if (cascade) await writeCascade(shared, scope, info.model, cascade);
   return result;
 }
 
 async function captureUpsert(shared: Shared, scope: Scope, info: ModelInfo, args: Row, run: Run) {
   warnWithoutSchema(shared);
-  const before = await findLocked(shared, scope, info, args.where);
+  const lock = lockFor(shared, info.model, "update", fieldsOf(args.update));
+  const before = await findLocked(shared, scope, info, args.where, lock, true);
   // An upsert that updates sets off the foreign keys on the fields its update changes.
   const refs = before ? followed(shared, info.model, "update", args.update) : [];
   const cascade = before && refs.length > 0 ? await readCascade(shared, scope, "update", [before], refs) : undefined;
@@ -1265,7 +1388,7 @@ async function captureUpsert(shared: Shared, scope: Scope, info: ModelInfo, args
 }
 
 async function upsertEvents(shared: Shared, scope: Scope, info: ModelInfo, args: Row, run: Run, before: Row | null) {
-  const k = withKeys(info, args);
+  const k = withKeys(scope.reader, info, args);
   const result = await run(k.args);
   const key = keyOf(info, result) ?? (before ? keyOf(info, before) : undefined);
   strip(result, k.added);
@@ -1276,8 +1399,13 @@ async function upsertEvents(shared: Shared, scope: Scope, info: ModelInfo, args:
     return result;
   }
   const after = (await rowsByKey(scope, info, [key])).get(keyString(key));
-  if (!after) return result;
-  if (!before) {
+  if (!before && (await updatedHere(shared, scope, info, key))) {
+    await write(shared, scope, info, [
+      unreadEvent(info, "updated", key, "old values not read: another transaction added the row meanwhile"),
+    ]);
+  } else if (!after) {
+    await write(shared, scope, info, [unreadable(shared, info, before ? "updated" : "created", key)]);
+  } else if (!before) {
     await write(shared, scope, info, [rowEvent(info, "created", after, null, after)]);
   } else {
     const event = rowEvent(info, "updated", after, before, after);
@@ -1288,7 +1416,7 @@ async function upsertEvents(shared: Shared, scope: Scope, info: ModelInfo, args:
 
 async function captureDelete(shared: Shared, scope: Scope, info: ModelInfo, args: Row, run: Run) {
   warnWithoutSchema(shared);
-  const before = await findLocked(shared, scope, info, args.where);
+  const before = await findLocked(shared, scope, info, args.where, lockFor(shared, info.model, "delete", []));
   const refs = before ? followed(shared, info.model, "delete") : [];
   const cascade = before && refs.length > 0 ? await readCascade(shared, scope, "delete", [before], refs) : undefined;
   const result = await run(args);
@@ -1309,11 +1437,13 @@ async function captureMany(
   const verb: Verb = kind === "update" ? "updated" : "deleted";
   warnWithoutSchema(shared);
   const refs = followed(shared, info.model, kind, args.data);
-  let before: Row[] = await delegate(scope.reader, info).findMany({
+  let before: Row[] = await rowsOf(scope.reader, info.model).findMany({
     where: args.where ?? {},
     take: shared.maxRows + 1,
   });
-  if (before.length <= shared.maxRows) before = await relock(shared, scope, info, before);
+  if (before.length <= shared.maxRows) {
+    before = await relock(shared, scope, info, before, lockFor(shared, info.model, kind, fieldsOf(args.data)));
+  }
   if (before.length > shared.maxRows) {
     const result = await run(args);
     await write(shared, scope, info, [
@@ -1324,7 +1454,7 @@ async function captureMany(
   }
   const cascade =
     before.length > 0 && refs.length > 0 ? await readCascade(shared, scope, kind, before, refs) : undefined;
-  const k = returning ? withKeys(info, args) : { args, added: [] };
+  const k = returning ? withKeys(scope.reader, info, args) : { args, added: [] };
   const result = await run(k.args);
   strip(result, k.added);
   const unread = unreadRows(countOf(result), before.length);
@@ -1386,15 +1516,21 @@ interface QueryParams {
   model?: string;
   operation: string;
   args: Row;
-  query: Run;
-  __internalParams?: { transaction?: { kind?: string } };
+  query: (args: Row, internalParams?: InternalParams) => Promise<unknown>;
+  __internalParams?: InternalParams;
+}
+
+interface InternalParams {
+  transaction?: { kind?: string };
+  /** Where the caller's result is in the call's, for a relation read from a write: `["select", "team"]`. */
+  dataPath?: string[];
 }
 
 function scopeFor(shared: Shared, transaction: { kind?: string } | undefined): Scope {
   if (transaction?.kind !== "itx") {
     // No transaction, or a batch `$transaction([...])`: its queries can't be joined, so Opentrail reads
     // before and after it and writes the events once it has committed.
-    return { reader: shared.client };
+    return { reader: primaryOf(shared.client) };
   }
   const create = shared.client?._createItxClient;
   if (typeof create !== "function") {
@@ -1424,7 +1560,7 @@ function scopeFor(shared: Shared, transaction: { kind?: string } | undefined): S
  * commit or roll back together: the app's interactive
  * `prisma.$transaction(async (tx) => ...)`, or outside one, a transaction
  * Opentrail opens (see `transaction`). On Postgres and MySQL the rows are
- * locked (`SELECT ... FOR UPDATE`) before they are read.
+ * locked, as the write itself locks them, before they are read.
  *
  * Nested writes (`data: { lines: { create: [...] } }`) are recorded for
  * the captured models they reach, from any model: Opentrail reads the related
@@ -1459,6 +1595,8 @@ export function opentrailExtension(audit: Opentrail<AnyPrisma>, options: Opentra
       schema,
       fields: schema ? readRelationFields(schema) : undefined,
       keys: new Map(),
+      keyFields: new Map(),
+      enums: schema ? readEnumValues(schema) : new Map(),
       references: readReferences(schema),
       reaches: new Map(),
       warnedNoSchema: false,
@@ -1494,19 +1632,27 @@ export function opentrailExtension(audit: Opentrail<AnyPrisma>, options: Opentra
               return captureNested(shared, scope, model, operation, a, nested.levels, nested.followed, one);
             };
             const transaction = __internalParams?.transaction;
+            // `db.member.update(...).team()` gives the team: Prisma takes it out of the result. Opentrail needs
+            // the whole result, for the key of the row written, and takes it out itself afterwards.
+            const path = (__internalParams?.dataPath ?? []).filter((step) => step !== "select" && step !== "include");
+            const pick = (result: unknown) =>
+              path.reduce<unknown>((at, step) => (at as Row | null | undefined)?.[step] ?? null, result);
             if (transaction || !shared.transaction || !(READS_FIRST.has(operation) || nested)) {
-              return capture(scopeFor(shared, transaction), query);
+              const run: Run = path.length > 0 ? (x) => query(x, { ...__internalParams, dataPath: [] }) : query;
+              return capture(scopeFor(shared, transaction), run).then(pick);
             }
             // Outside a transaction: open one, on the client under this extension, so the extensions
             // before it still run. The rows are locked before they are read, and the event commits with the change.
-            return shared.client.$transaction(
-              (tx: AnyPrisma) => capture({ reader: tx, tx }, (x: Row) => tx[delegateName(model)][operation](x)),
-              {
-                ...shared.transaction,
-                // MySQL's REPEATABLE READ would read a snapshot from before the lock.
-                ...(shared.provider === "mysql" ? { isolationLevel: "ReadCommitted" } : {}),
-              },
-            );
+            return shared.client
+              .$transaction(
+                (tx: AnyPrisma) => capture({ reader: tx, tx }, (x: Row) => tx[delegateName(model)][operation](x)),
+                {
+                  ...shared.transaction,
+                  // MySQL's REPEATABLE READ would read a snapshot from before the lock.
+                  ...(shared.provider === "mysql" ? { isolationLevel: "ReadCommitted" } : {}),
+                },
+              )
+              .then(pick);
           },
         },
       },

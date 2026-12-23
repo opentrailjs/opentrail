@@ -39,6 +39,9 @@ export interface RolesAccess {
  *   nothing without one.
  * - `{ roles }`: by the person's role in their active organization. A person
  *   with several roles reads what the widest one allows.
+ *
+ *   Both look the person up among the organization's members on each request:
+ *   someone removed from it reads nothing, whatever their session says.
  * - A function of the session and the request's query, returning what
  *   `opentrail({ authorize })` returns.
  */
@@ -184,13 +187,10 @@ function authorizeFor(access: FeedAccess, session: FeedSession, adapter: MemberR
   return async (_request, q) => {
     if (typeof access === "function") return access(session, q);
     const viewer = viewerOf(session);
-    if (access === "organization") {
-      const organizationId = session.session.activeOrganizationId;
-      return organizationId ? { organizationId, viewer } : false;
-    }
-    if (typeof access === "object") {
+    if (access !== "own") {
       const organizationId = session.session.activeOrganizationId;
       if (!organizationId) return false;
+      // The session keeps the organization after someone else removes the person from it.
       const member = await adapter.findOne({
         model: "member",
         where: [
@@ -199,7 +199,8 @@ function authorizeFor(access: FeedAccess, session: FeedSession, adapter: MemberR
         ],
       });
       if (!member) return false;
-      return roleScope(reachOf(member.role, access), session.user.id, organizationId, viewer);
+      const reach = access === "organization" ? access : reachOf(member.role, access);
+      return roleScope(reach, session.user.id, organizationId, viewer);
     }
     // Their activity includes what an agent or an impersonating admin did for them.
     return { actorId: session.user.id, actorType: "user", includeOnBehalfOf: true, viewer };

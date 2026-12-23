@@ -1,13 +1,8 @@
 // How Drizzle's and Prisma's capture write a row's values: one copy, so they can't drift apart.
 import type { Changes } from "./index";
+import { toPlain } from "./values";
 
 export type Row = Record<string, unknown>;
-
-function toBase64(bytes: Uint8Array): string {
-  let s = "";
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s);
-}
 
 /**
  * Makes a value JSON-safe and comparable: dates, BigInt and bytes, and value
@@ -15,20 +10,12 @@ function toBase64(bytes: Uint8Array): string {
  * their `toJSON` writes them.
  */
 export function normalize(value: unknown): unknown {
-  if (value === undefined || value === null) return null;
-  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
-  if (typeof value === "bigint") return value.toString();
-  if (value instanceof Uint8Array) return `base64:${toBase64(value)}`;
-  if (Array.isArray(value)) return value.map(normalize);
-  if (typeof value === "object") {
-    // Prisma.Decimal and similar value objects say how they want to be written.
-    const toJSON = (value as { toJSON?: unknown }).toJSON;
-    if (typeof toJSON === "function") return normalize(toJSON.call(value));
-    const out: Row = {};
-    for (const [k, v] of Object.entries(value as Row)) out[k] = normalize(v);
-    return out;
-  }
-  return value;
+  const plain = toPlain(value) ?? null;
+  if (Array.isArray(plain)) return plain.map(normalize);
+  if (plain === null || typeof plain !== "object") return plain;
+  const out: Row = {};
+  for (const [k, v] of Object.entries(plain)) out[k] = normalize(v);
+  return out;
 }
 
 export function stableString(value: unknown): string {

@@ -202,10 +202,12 @@ Instead of logging each change yourself, let Opentrail record every insert, upda
 
 ```ts title="lib/audit.ts"
 import { withAudit } from "opentrail/drizzle";
+import * as schema from "@/db/schema";
 
 // Use this db for the writes you want recorded.
 export const auditedDb = withAudit(db, audit, {
   tables: { invoices: { ignore: ["updatedAt"], name: (row) => String(row.number) } },
+  schema,
 });
 ```
 

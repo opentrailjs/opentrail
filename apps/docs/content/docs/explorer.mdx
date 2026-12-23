@@ -35,14 +35,13 @@ Give each customer their own organization's log. `authorize` returns `{ organiza
 export const audit = opentrail({
   database: drizzleAdapter(db),
   authorize: async (request) => {
-    const session = await auth.api.getSession({ headers: request.headers });
-    const organizationId = session?.session.activeOrganizationId;
-    return organizationId ? { organizationId } : false;
+    const member = await auth.api.getActiveMember({ headers: request.headers }).catch(() => null);
+    return member ? { organizationId: member.organizationId } : false;
   },
 });
 ```
 
-A customer can't see another organization's events by editing the URL, because the filter comes from their session, not from the page. Searches, the action list and downloads all go through the same check.
+A customer can't see another organization's events by editing the URL, because the filter comes from Better Auth, not from the page. `getActiveMember` looks them up among the organization's members, so someone you removed gets 403 even while they are still signed in. Searches, the action list and downloads all go through the same check.
 
 ## For your own admins
 

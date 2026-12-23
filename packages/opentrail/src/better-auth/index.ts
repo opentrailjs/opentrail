@@ -1,6 +1,7 @@
 import type { BetterAuthPlugin } from "better-auth";
 import { createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { type Actor, type Authorize, defineActions, headersContext, OpentrailError, parseTraceparent } from "../index";
+import { type NodeHeaders, nodeHeaders } from "../node-headers";
 import { cleanIp, inIpRange, ipBytes, ipRange } from "../request";
 import {
   checkRoles,
@@ -249,6 +250,12 @@ const SIGN_IN_PATHS = new Set([
 
 const VERIFY_EMAIL_PATHS = new Set(["/verify-email", "/email-otp/verify-email"]);
 
+/** Routes that set a new password for someone signed out: with a link, or a code by email or phone. */
+const RESET_PASSWORD_PATHS = new Set(["/reset-password", "/email-otp/reset-password", "/phone-number/reset-password"]);
+
+/** Routes where someone signed in changes their own email. */
+const CHANGE_EMAIL_PATHS = new Set(["/change-email", "/email-otp/change-email"]);
+
 /** The admin plugin's routes that change a user: what changed is read before and after. */
 const ADMIN_USER_PATHS = new Set(["/admin/set-role", "/admin/update-user", "/admin/ban-user", "/admin/unban-user"]);
 
@@ -273,6 +280,11 @@ const DECIDES_SIGN_IN: Record<string, string> = { "two-factor": "twoFactor()" };
 /** Better Auth's two-factor plugin keeps a pending sign-in in this cookie between the password and the code. */
 const TWO_FACTOR_COOKIE = "two_factor";
 
+/** Routes that start a session and say so another way: `user.signed_up` and `user.password_changed`. */
+function startsSessionOtherwise(path: string): boolean {
+  return path.startsWith("/sign-up/") || path === "/change-password";
+}
+
 function isSignInPath(path: unknown): path is string {
   if (typeof path !== "string") return false;
   return (
@@ -292,7 +304,10 @@ function failedStatus(returned: unknown): { code?: string } | undefined {
   return typeof body?.code === "string" ? { code: body.code } : {};
 }
 
-/** `"/sign-in/email"` is `"email"`, `"/callback/google"` is `"google"`, `"/magic-link/verify"` is `"magic-link"`. */
+/**
+ * `"/sign-in/email"` is `"email"`, `"/callback/google"` is `"google"`,
+ * `"/magic-link/verify"` is `"magic-link"`, `"/sso/callback/acme"` is `"sso"`.
+ */
 function methodOf(ctx: Ctx): string | undefined {
   const path: unknown = ctx?.path;
   if (typeof path !== "string") return undefined;
@@ -317,6 +332,16 @@ function sessionActor(session: SessionLike): Actor {
   const impersonator = session.session.impersonatedBy;
   if (impersonator) return { type: "user", id: impersonator, onBehalfOf: session.user.id };
   return userActor(session.user);
+}
+
+/**
+ * Who did something with their own account, and in which organization: the one
+ * active in their session, when there is one. Without a session, `user` did it.
+ */
+function actedBy(session: SessionLike | null, user?: UserLike): { actor: Actor; organizationId?: string } {
+  if (!session) return { actor: userActor(user as UserLike) };
+  const organizationId = session.session.activeOrganizationId;
+  return organizationId ? { actor: sessionActor(session), organizationId } : { actor: sessionActor(session) };
 }
 
 function userTarget(user: UserLike): { type: "user"; id: string; name?: string } {
@@ -392,9 +417,12 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
       /** The API key an update or delete is about, as it was before. */
       apiKey?: ApiKeyLike;
       /** The sessions a revoke ends, counted before it runs, and who ends them. */
-      sessions?: { userId: string; count: number; actor: Actor };
+      sessions?: { userId: string; count: number; by: ReturnType<typeof actedBy> };
     }
   >();
+  // Requests that started a session. Better Auth's own paths are known; SSO, device sign-in and any
+  // other plugin's are found by this, whatever their path.
+  const startedSession = new WeakSet<object>();
   // Users created in this request: the account a sign-up makes alongside one isn't a link.
   const createdUsers = new WeakMap<object, Set<string>>();
   const remember = (ctx: Ctx, values: NonNullable<ReturnType<typeof pending.get>>) =>
@@ -452,6 +480,33 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
     }
   }
 
+  /** The person a request without a session names, by the email, username or phone number in its body. */
+  async function userByLogin(
+    ctx: Ctx,
+    body: { email?: unknown; username?: unknown; phoneNumber?: unknown },
+  ): Promise<UserLike | null> {
+    try {
+      if (typeof body.email === "string") {
+        return (await ctx.context.internalAdapter.findUserByEmail(body.email.toLowerCase()))?.user ?? null;
+      }
+      const field = typeof body.username === "string" ? "username" : "phoneNumber";
+      let value = body[field];
+      if (typeof value !== "string") return null;
+      if (field === "username") {
+        // As the username() plugin stores it: in lower case, or as its own option says.
+        const plugins: { id?: unknown; options?: { usernameNormalization?: unknown } }[] =
+          ctx.context.options?.plugins ?? [];
+        const normalize = plugins.find((p) => p?.id === "username")?.options?.usernameNormalization;
+        if (typeof normalize === "function") value = normalize(value);
+        else if (normalize !== false) value = value.toLowerCase();
+      }
+      const where = [{ field, value }];
+      return (await ctx.context.adapter.findOne({ model: "user", where })) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   async function findMember(ctx: Ctx, memberId: unknown): Promise<MemberLike | null> {
     if (typeof memberId !== "string") return null;
     try {
@@ -502,7 +557,8 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
     const adapter = ctx.context.internalAdapter;
     const caller = await resolveSession(ctx);
     if (!caller) return undefined;
-    const actor = sessionActor(caller);
+    // An admin's own organization has nothing to do with whose sessions they end.
+    const by = ctx.path.startsWith("/admin/") ? { actor: sessionActor(caller) } : actedBy(caller);
     const body = (ctx.body ?? {}) as { token?: unknown; sessionToken?: unknown; userId?: unknown };
     const active = async (userId: string) =>
       ((await adapter.listSessions(userId).catch(() => [])) as { token: string; expiresAt: Date | string }[]).filter(
@@ -518,18 +574,18 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
         if (typeof userId !== "string") return undefined;
         // A person may only end their own: Better Auth ignores anyone else's token.
         if (ctx.path === "/revoke-session" && userId !== caller.user.id) return undefined;
-        return { userId, count: 1, actor };
+        return { userId, count: 1, by };
       }
       case "/revoke-other-sessions": {
         const others = (await active(caller.user.id)).filter((s) => s.token !== caller.session.token);
-        return { userId: caller.user.id, count: others.length, actor };
+        return { userId: caller.user.id, count: others.length, by };
       }
       case "/revoke-sessions":
-        return { userId: caller.user.id, count: (await active(caller.user.id)).length, actor };
+        return { userId: caller.user.id, count: (await active(caller.user.id)).length, by };
       case "/admin/revoke-user-sessions": {
         if (typeof body.userId !== "string" && typeof body.userId !== "number") return undefined;
         const userId = String(body.userId);
-        return { userId, count: (await active(userId)).length, actor };
+        return { userId, count: (await active(userId)).length, by };
       }
       default:
         return undefined;
@@ -571,12 +627,12 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
       const later = ids
         .slice(at + 1)
         .find((id): id is string => typeof id === "string" && Object.hasOwn(DECIDES_SIGN_IN, id));
-      // Access by role reads the member, which only the organization() plugin keeps.
+      // Both read the member, which only the organization() plugin keeps.
       const feed = typeof options.feed === "object" ? options.feed : undefined;
-      if (typeof feed?.access === "object" && !ids.includes("organization")) {
+      if ((feed?.access === "organization" || typeof feed?.access === "object") && !ids.includes("organization")) {
         throw new OpentrailError(
           "CONFIG",
-          "opentrailAudit({ feed: { access: { roles } } }) reads each person's role: add Better Auth's organization() plugin.",
+          "opentrailAudit({ feed: { access } }) looks up the person's place in the organization: add Better Auth's organization() plugin.",
         );
       }
       if (at !== -1 && later) {
@@ -602,7 +658,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
                   const user = (await findUser(ctx, userId)) ?? { id: userId };
                   const session = await resolveSession(ctx);
                   await record(ctx, "user.account_linked", {
-                    actor: session ? sessionActor(session) : userActor(user),
+                    ...actedBy(session, user),
                     target: userTarget(user),
                     metadata: { provider: account.providerId },
                   });
@@ -615,10 +671,17 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
                   const user = (await findUser(ctx, account.userId)) ?? { id: account.userId };
                   const session = await resolveSession(ctx);
                   await record(ctx, "user.account_unlinked", {
-                    actor: session ? sessionActor(session) : userActor(user),
+                    ...actedBy(session, user),
                     target: userTarget(user),
                     metadata: { provider: account.providerId },
                   });
+                },
+              },
+            },
+            session: {
+              create: {
+                async after(_session: unknown, ctx: Ctx | null) {
+                  if (ctx?.context) startedSession.add(ctx.context);
                 },
               },
             },
@@ -630,7 +693,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
                     createdUsers.set(ctx.context, (createdUsers.get(ctx.context) ?? new Set()).add(user.id));
                   const session = ctx ? currentSession(ctx) : null;
                   await record(ctx, "user.signed_up", {
-                    actor: session ? sessionActor(session) : userActor(user),
+                    ...actedBy(session, user),
                     target: userTarget(user),
                     metadata: { method: methodOf(ctx) },
                   });
@@ -639,12 +702,12 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
               update: {
                 async after(user: UserLike, ctx: Ctx | null) {
                   if (!ctx) return;
-                  // A new email, from /change-email or the link that confirms it.
+                  // A new email, from the routes that change it or the link that confirms it.
                   const from = pending.get(ctx.context)?.email;
                   if (from && from.userId === user.id && user.email && user.email !== from.before) {
                     const session = currentSession(ctx);
                     await record(ctx, "user.email_changed", {
-                      actor: session ? sessionActor(session) : userActor(user),
+                      ...actedBy(session, user),
                       target: userTarget(user),
                       changes: { email: { before: from.before, after: user.email } },
                     });
@@ -654,7 +717,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
                   if (String(ctx.path).startsWith("/two-factor/") && typeof user.twoFactorEnabled === "boolean") {
                     const session = await resolveSession(ctx);
                     await record(ctx, user.twoFactorEnabled ? "user.two_factor_enabled" : "user.two_factor_disabled", {
-                      actor: session ? sessionActor(session) : userActor(user),
+                      ...actedBy(session, user),
                       target: userTarget(user),
                     });
                     return;
@@ -668,7 +731,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
                 async after(user: UserLike, ctx: Ctx | null) {
                   const session = ctx ? currentSession(ctx) : null;
                   await record(ctx, "user.deleted", {
-                    actor: session ? sessionActor(session) : userActor(user),
+                    ...actedBy(session, user),
                     target: userTarget(user),
                   });
                 },
@@ -741,7 +804,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
               () => null,
             )) as SessionLike | null;
             if (!session) return;
-            await record(ctx, "user.signed_out", { actor: sessionActor(session), target: userTarget(session.user) });
+            await record(ctx, "user.signed_out", { ...actedBy(session), target: userTarget(session.user) });
           }),
         },
         {
@@ -758,7 +821,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
         },
         {
           // Keep the old email: the user is changed before the after hook runs.
-          matcher: (ctx: Ctx) => ctx?.path === "/change-email",
+          matcher: (ctx: Ctx) => CHANGE_EMAIL_PATHS.has(ctx?.path),
           handler: createAuthMiddleware(async (ctx) => {
             if (!enabled("user.email_changed")) return;
             const session = await readSession(ctx);
@@ -830,23 +893,20 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
               // Someone already signed in who confirms an email or turns two-factor on gets a renewed session, not a sign-in.
               if (before?.signedInAs === newSession.user.id) return;
               await record(ctx, "user.signed_in", {
-                actor: sessionActor(newSession),
+                ...actedBy(newSession),
                 target: userTarget(newSession.user),
                 metadata: { method },
               });
               return;
             }
             // Only sign-in forms fail in a way worth recording; failed OAuth callbacks redirect.
-            if (!ctx.path.startsWith("/sign-in/") && !ctx.path.startsWith("/two-factor/")) return;
-            // A wrong code from someone signed in, turning two-factor on, isn't a failed sign-in.
+            const form = ctx.path.startsWith("/sign-in/") || ctx.path.startsWith("/two-factor/");
+            if (!form && ctx.path !== "/phone-number/verify") return;
+            // A wrong code from someone signed in, for two-factor or a new number, isn't a failed sign-in.
             if (before?.signedInAs) return;
-            const body = (ctx.body ?? {}) as { email?: unknown };
+            const body = (ctx.body ?? {}) as { email?: unknown; username?: unknown; phoneNumber?: unknown };
             const email = typeof body.email === "string" ? body.email : undefined;
-            let user: UserLike | null = before?.signingIn ?? null;
-            if (!user && email) {
-              const found = await ctx.context.internalAdapter.findUserByEmail(email).catch(() => null);
-              user = (found?.user as UserLike | undefined) ?? null;
-            }
+            const user = before?.signingIn ?? (await userByLogin(ctx, body));
             // No password or other secret from the body is ever recorded.
             await record(ctx, "user.signed_in", {
               outcome: "failure",
@@ -861,13 +921,33 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
           }),
         },
         {
+          matcher: (ctx: Ctx) =>
+            typeof ctx?.path === "string" &&
+            startedSession.has(ctx.context) &&
+            !isSignInPath(ctx.path) &&
+            !startsSessionOtherwise(ctx.path),
+          handler: createAuthMiddleware(async (ctx) => {
+            const newSession = ctx.context.newSession as SessionLike | null | undefined;
+            // An admin who starts to impersonate someone isn't that person signing in.
+            if (!newSession?.user || newSession.session.impersonatedBy || failedStatus(ctx.context.returned)) return;
+            // Someone already signed in gets a renewed session, not a sign-in.
+            if ((await resolveSession(ctx))?.user.id === newSession.user.id) return;
+            const provider: unknown = ctx.params?.providerId;
+            await record(ctx, "user.signed_in", {
+              ...actedBy(newSession),
+              target: userTarget(newSession.user),
+              metadata: { method: methodOf(ctx), provider: typeof provider === "string" ? provider : undefined },
+            });
+          }),
+        },
+        {
           matcher: (ctx: Ctx) => ctx?.path === "/change-password",
           handler: createAuthMiddleware(async (ctx) => {
             if (!succeeded(ctx)) return;
             const session = await resolveSession(ctx);
             if (!session) return;
             await record(ctx, "user.password_changed", {
-              actor: sessionActor(session),
+              ...actedBy(session),
               target: userTarget(session.user),
             });
           }),
@@ -934,7 +1014,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
               await record(ctx, "user.password_set", { actor: sessionActor(session), target: userTarget(user) });
               return;
             }
-            await record(ctx, "user.password_set", { actor: sessionActor(session), target: userTarget(session.user) });
+            await record(ctx, "user.password_set", { ...actedBy(session), target: userTarget(session.user) });
           }),
         },
         {
@@ -946,7 +1026,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
             if (!succeeded(ctx) || !ended || out?.status === false || out?.success === false) return;
             const user = (await findUser(ctx, ended.userId)) ?? { id: ended.userId };
             await record(ctx, "user.session_revoked", {
-              actor: ended.actor,
+              ...ended.by,
               target: userTarget(user),
               metadata: { sessions: SESSION_REVOKE_PATHS[ctx.path], count: ended.count },
             });
@@ -963,7 +1043,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
             const user = (await findUser(ctx, key.userId)) ?? { id: key.userId };
             const session = await resolveSession(ctx);
             await record(ctx, added ? "user.passkey_added" : "user.passkey_removed", {
-              actor: session ? sessionActor(session) : userActor(user),
+              ...actedBy(session, user),
               target: userTarget(user),
               metadata: { passkeyId: key.id, name: key.name ?? undefined, deviceType: key.deviceType },
             });
@@ -1013,11 +1093,14 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
           }),
         },
         {
-          matcher: (ctx: Ctx) => ctx?.path === "/reset-password",
+          matcher: (ctx: Ctx) => RESET_PASSWORD_PATHS.has(ctx?.path),
           handler: createAuthMiddleware(async (ctx) => {
+            if (!succeeded(ctx) || !enabled("user.password_reset")) return;
             const userId = pending.get(ctx.context)?.userId;
-            if (!succeeded(ctx) || !userId) return;
-            const user = (await findUser(ctx, userId)) ?? { id: userId };
+            const user = userId
+              ? ((await findUser(ctx, userId)) ?? { id: userId })
+              : await userByLogin(ctx, ctx.body ?? {});
+            if (!user) return;
             await record(ctx, "user.password_reset", { actor: userActor(user), target: userTarget(user) });
           }),
         },
@@ -1167,8 +1250,8 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
   } satisfies BetterAuthPlugin;
 }
 
-/** Anything that carries the request: a `Request`, or a Hono context. */
-type RequestSource = Request | { req: { raw: Request } };
+/** Anything that carries the request: a `Request`, a Hono context, or the request of Express, Fastify or Node. */
+type RequestSource = Request | { req: { raw: Request } } | { headers: NodeHeaders };
 
 /** The part of a Better Auth instance `betterAuthContext` uses. */
 export interface SessionReader {
@@ -1180,23 +1263,23 @@ export interface SessionReader {
 
 /**
  * Fills the Opentrail actor and organization from the Better Auth session, for
- * the rest of the app. Spread it into the Next.js or Hono helper:
+ * the rest of the app. Pass it to your framework's helper:
  *
  * ```ts
- * export const POST = withOpentrail(audit, handler, betterAuthContext(auth));
- * app.use(opentrailHono(audit, betterAuthContext(auth)));
+ * export const POST = withOpentrail(audit, handler, betterAuthContext(auth)); // Next.js
+ * app.use(opentrailHono(audit, betterAuthContext(auth))); // and Express, Fastify and NestJS
  * ```
  *
  * The session is read once per request.
  */
 export function betterAuthContext(auth: SessionReader) {
-  const cache = new WeakMap<Request, Promise<SessionLike | null>>();
+  const cache = new WeakMap<object, Promise<SessionLike | null>>();
   function read(input: RequestSource): Promise<SessionLike | null> {
-    const request = input instanceof Request ? input : input.req.raw;
+    const request = "headers" in input ? input : input.req.raw;
     let pendingSession = cache.get(request);
     if (!pendingSession) {
       pendingSession = auth.api
-        .getSession({ headers: request.headers })
+        .getSession({ headers: request.headers instanceof Headers ? request.headers : nodeHeaders(request.headers) })
         .then((s: SessionLike | null) => (s?.user ? s : null));
       cache.set(request, pendingSession);
     }
@@ -1221,6 +1304,24 @@ export interface MemberRoleReader {
   };
 }
 
+/** For what Better Auth refuses, with a 4xx: nothing. Any other error, such as the database being down, is thrown on. */
+function refused(error: unknown): null {
+  const status = (error as { statusCode?: unknown } | null)?.statusCode;
+  if (typeof status === "number" && status < 500) return null;
+  throw error;
+}
+
+/**
+ * The person's member row in the organization, or null when they aren't in it.
+ * The session alone doesn't say: it keeps the organization after someone else
+ * removes the person from it.
+ */
+async function memberOf(auth: MemberRoleReader, headers: Headers, userId: string, organizationId: string) {
+  // Not a member: Better Auth answers 400.
+  const member = await auth.api.getActiveMember?.({ headers }).catch(refused);
+  return member && member.userId === userId && member.organizationId === organizationId ? member : null;
+}
+
 /**
  * An `authorize` that reads by the person's role in their active
  * organization, for a feed served by `audit.handler` on a route of your own.
@@ -1233,8 +1334,7 @@ export interface MemberRoleReader {
  * ```
  */
 export function accessByRole(auth: MemberRoleReader, access: RolesAccess): Authorize {
-  const getActiveMember = auth.api.getActiveMember;
-  if (typeof getActiveMember !== "function") {
+  if (typeof auth.api.getActiveMember !== "function") {
     throw new OpentrailError(
       "CONFIG",
       "accessByRole reads each person's role through auth.api.getActiveMember: add Better Auth's organization() plugin.",
@@ -1242,17 +1342,12 @@ export function accessByRole(auth: MemberRoleReader, access: RolesAccess): Autho
   }
   checkRoles(access, "accessByRole");
   return async (request) => {
-    const session = (await auth.api.getSession({ headers: request.headers }).catch(() => null)) as SessionLike | null;
+    const session = (await auth.api.getSession({ headers: request.headers }).catch(refused)) as SessionLike | null;
     if (!session?.user?.id) return false;
     const organizationId = session.session?.activeOrganizationId;
     if (!organizationId) return false;
-    const member = await getActiveMember.call(auth.api, { headers: request.headers }).catch((error: unknown) => {
-      // Not a member: Better Auth answers 400. Anything else, such as the database being down, is a failure.
-      const status = (error as { statusCode?: unknown } | null)?.statusCode;
-      if (typeof status === "number" && status < 500) return null;
-      throw error;
-    });
-    if (!member || member.userId !== session.user.id || member.organizationId !== organizationId) return false;
+    const member = await memberOf(auth, request.headers, session.user.id, organizationId);
+    if (!member) return false;
     const viewer = sessionActor({ ...session, session: session.session ?? {} } as SessionLike);
     return roleScope(reachOf(member.role, access), session.user.id, organizationId, viewer as never);
   };
@@ -1263,27 +1358,28 @@ export function accessByRole(auth: MemberRoleReader, access: RolesAccess): Autho
  * every feed read is limited to events the signed-in user did, or that an
  * agent or an admin impersonating them did for them, and a signed-out
  * request gets 403. Pass `{ organization: true }` to also keep the
- * reads inside the user's active organization. The signed-in user is the
+ * reads inside the user's active organization, while they are a member of it.
+ * The signed-in user is the
  * `viewer`: the actor of the `audit_log.exported` event each download logs.
  *
  * ```ts
  * export const audit = opentrail({ database, actions, authorize: ownActivity(auth) });
  * ```
  */
-export function ownActivity(auth: SessionReader, options: { organization?: boolean } = {}): Authorize {
+export function ownActivity(auth: MemberRoleReader, options: { organization?: boolean } = {}): Authorize {
   return async (request) => {
-    const session = (await auth.api.getSession({ headers: request.headers }).catch(() => null)) as SessionLike | null;
+    const session = (await auth.api.getSession({ headers: request.headers }).catch(refused)) as SessionLike | null;
     if (!session?.user?.id) return false;
     // An admin impersonating the user reads the user's events, and is the one who did.
     const viewer = sessionActor({ ...session, session: session.session ?? {} } as SessionLike);
     if (options.organization) {
-      return {
-        actorId: session.user.id,
-        actorType: "user",
-        includeOnBehalfOf: true,
-        organizationId: session.session?.activeOrganizationId,
-        viewer,
-      };
+      const organizationId = session.session?.activeOrganizationId;
+      if (!organizationId) return false;
+      // Without the organization() plugin the app keeps the organization itself, and there is no member to look up.
+      if (auth.api.getActiveMember && !(await memberOf(auth, request.headers, session.user.id, organizationId))) {
+        return false;
+      }
+      return { actorId: session.user.id, actorType: "user", includeOnBehalfOf: true, organizationId, viewer };
     }
     return { actorId: session.user.id, actorType: "user", includeOnBehalfOf: true, viewer };
   };

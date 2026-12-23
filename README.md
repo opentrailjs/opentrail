@@ -84,7 +84,7 @@ With Prisma use `prismaAdapter(prisma)` from `opentrail/prisma`, and with Kysely
 import { drizzleAdapter, withAudit } from "opentrail/drizzle";
 
 export const audit = opentrail({ database: drizzleAdapter(db), actions });
-export const auditedDb = withAudit(db, audit, { tables: { invoices: { ignore: ["updatedAt"] } } });
+export const auditedDb = withAudit(db, audit, { tables: { invoices: { ignore: ["updatedAt"] } }, schema });
 
 await auditedDb.update(invoices).set({ amount: 120 }).where(eq(invoices.id, "inv_1"));
 // → invoice.updated with changes { amount: { before: 100, after: 120 } }
@@ -129,9 +129,8 @@ export const { GET, POST, PATCH, PUT, DELETE, OPTIONS } = toNextJsHandler(audit)
 opentrail({
   // ...
   authorize: async (request) => {
-    const session = await auth.api.getSession({ headers: request.headers });
-    const organizationId = session?.session.activeOrganizationId;
-    return organizationId ? { organizationId } : false; // every read stays in that organization
+    const member = await auth.api.getActiveMember({ headers: request.headers }).catch(() => null);
+    return member ? { organizationId: member.organizationId } : false; // every read stays in that organization
   },
 });
 ```

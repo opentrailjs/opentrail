@@ -6,6 +6,8 @@ import { idTimestamp, maxIdAt, minIdAt } from "./id";
 import type { Duration, Logger, OpentrailPlugin, OpentrailSink } from "./plugin";
 import type { ColumnNames, DeadLetterField, DeliveryField } from "./schema";
 import { fromStoredEvent } from "./stored";
+import { storableText } from "./text";
+import { within } from "./timeout";
 import { SPAN_STATUS_ERROR, type SpanLike, type TracerLike } from "./tracing";
 import type { AuditEvent, OpentrailAdapter, StoredEvent } from "./types";
 
@@ -118,29 +120,35 @@ export interface SinkReport {
   busy?: boolean;
 }
 
+/** `stopped` ends the run after the batch in flight. */
+interface RunOptions extends DeliverOptions {
+  stopped?: () => boolean;
+}
+
 export interface DeliveryReport {
   sinks: SinkReport[];
 }
 
 export interface StartDeliveryOptions extends DeliverOptions {
   /**
-   * Time to wait before the next run once every sink has caught up, or is
-   * waiting to retry. A run that leaves a sink with events waiting is followed
-   * by the next one at once. Default `"5s"`.
+   * Time a sink waits before its next run once it has caught up, or while it
+   * waits to retry. A run that leaves events waiting is followed by the next
+   * one at once. Default `"5s"`.
    */
   every?: Duration;
   /** Stops delivery when aborted, like calling `stop()`. */
   signal?: AbortSignal;
   /**
-   * Called after each run with what every sink sent and whether it failed,
-   * for example to count sends and failures in your metrics. An error it
-   * throws is logged and delivery goes on.
+   * Called after each run of a sink with what it sent and whether it failed,
+   * for example to count sends and failures in your metrics. Each sink runs
+   * at its own pace, so a report holds one sink. An error it throws is
+   * logged and delivery goes on.
    */
   onReport?: (report: DeliveryReport) => void | Promise<void>;
 }
 
 export interface DeliveryWorker {
-  /** Stops after the run in progress, if any, and resolves once it has ended. */
+  /** Stops after the batch each sink is sending, if any, and resolves once those are done. */
   stop(): Promise<void>;
 }
 
@@ -153,6 +161,7 @@ export interface DeliveryWorker {
 export const MAX_RECENT = 2000;
 const DEFAULT_BATCH = 100;
 const DEFAULT_MAX_BATCHES = 50;
+const DEFAULT_TIMEOUT = "2m";
 const MAX_ERROR_LENGTH = 250;
 /** While a run sends batch after batch, the mark is saved at most this often, and always when the run ends. */
 const SAVE_EVERY = 1000;
@@ -264,7 +273,8 @@ export function settledUntil(now: number, window: number): string {
 
 function errorText(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
-  return text.length > MAX_ERROR_LENGTH ? `${text.slice(0, MAX_ERROR_LENGTH - 1)}…` : text;
+  // Kept on the mark and on dead letters: text a database refuses would stop the sink for good.
+  return storableText(text.length > MAX_ERROR_LENGTH ? `${text.slice(0, MAX_ERROR_LENGTH - 1)}…` : text);
 }
 
 /**
@@ -277,7 +287,11 @@ function errorText(error: unknown): string {
 export function createDelivery(deps: Deps) {
   const sinks = deps.plugins.filter((p): p is OpentrailPlugin & { sink: OpentrailSink } => Boolean(p.sink));
   if (!(deps.lease > 0)) throw new OpentrailError("CONFIG", "delivery.lease must be longer than 0.");
-  for (const s of sinks) if (s.sink.maxWait !== undefined) parseDuration(s.sink.maxWait, `Sink "${s.id}" maxWait`);
+  const timeouts = new Map<string, number>();
+  for (const s of sinks) {
+    if (s.sink.maxWait !== undefined) parseDuration(s.sink.maxWait, `Sink "${s.id}" maxWait`);
+    timeouts.set(s.id, parseDuration(s.sink.timeout ?? DEFAULT_TIMEOUT, `Sink "${s.id}" timeout`));
+  }
   /** Whether any sink passes over refused events, and so keeps dead letters. */
   const skipping = sinks.some((s) => s.sink.onRejected === "skip");
   /**
@@ -291,7 +305,24 @@ export function createDelivery(deps: Deps) {
     const size = Math.max(1, Math.floor(plugin.sink.batchSize ?? DEFAULT_BATCH));
     return Math.min(size, smaller.get(plugin.id) ?? size);
   };
-  let queue: Promise<unknown> = Promise.resolve();
+  /** The last run of each sink in this process. The next one waits for it. */
+  const queues = new Map<string, Promise<unknown>>();
+
+  /** Sends one batch with `sink.send`, and gives up on it after the sink's timeout. */
+  async function sendBatch(plugin: OpentrailPlugin & { sink: OpentrailSink }, rows: StoredEvent[], attempt: number) {
+    const events = deps.toEvents ? await deps.toEvents(rows) : rows.map((e) => fromStoredEvent(e));
+    const timeout = timeouts.get(plugin.id) as number;
+    const controller = new AbortController();
+    try {
+      const sent = plugin.sink.send(events, { attempt, signal: controller.signal });
+      await (timeout > 0
+        ? within(Promise.resolve(sent), timeout, `The send didn't finish within ${timeout}ms.`)
+        : sent);
+    } catch (error) {
+      controller.abort(error);
+      throw error;
+    }
+  }
 
   function requireAdapter() {
     const { adapter } = deps;
@@ -542,7 +573,7 @@ export function createDelivery(deps: Deps) {
   }
 
   /** Runs one sink, if no other process is sending to it. */
-  async function runSink(plugin: OpentrailPlugin & { sink: OpentrailSink }, opts: DeliverOptions): Promise<SinkReport> {
+  async function runSink(plugin: OpentrailPlugin & { sink: OpentrailSink }, opts: RunOptions): Promise<SinkReport> {
     const adapter = requireAdapter();
     const report: SinkReport = { id: plugin.id, sent: 0, caughtUp: false };
     const stored = await adapter.getRow(deps.tableName, plugin.id);
@@ -578,7 +609,7 @@ export function createDelivery(deps: Deps) {
   /** Sends what the sink has waiting, counting into `report`. Throws LOST when another process took the sink over. */
   async function sendSink(
     plugin: OpentrailPlugin & { sink: OpentrailSink },
-    opts: DeliverOptions,
+    opts: RunOptions,
     report: SinkReport,
     start: DeliveryMark | null,
     lease: Lease | undefined,
@@ -607,12 +638,31 @@ export function createDelivery(deps: Deps) {
       await save(mark);
     }
 
+    /**
+     * Renews the lease while `work` goes on, so a send that takes longer than
+     * the lease isn't started again by another process. When that fails, the
+     * next write finds out who has the sink.
+     */
+    const keeping = async (work: Promise<unknown>) => {
+      if (!lease) return work;
+      let renewal: Promise<unknown> = Promise.resolve();
+      const timer = setInterval(() => {
+        renewal = renewal.then(() => keep()).catch(() => {});
+      }, deps.lease / 3);
+      try {
+        return await work;
+      } finally {
+        clearInterval(timer);
+        // Each write changes the lease's token: the next one waits for this one.
+        await renewal;
+      }
+    };
+
     /** Sends `rows`; returns the error, if `send` threw. With a tracer, in a span of its own. */
     const send = async (rows: StoredEvent[], attempt: number): Promise<unknown> => {
       const attempted = async (span?: SpanLike): Promise<unknown> => {
         try {
-          const events = deps.toEvents ? await deps.toEvents(rows) : rows.map((e) => fromStoredEvent(e));
-          await sink.send(events, { attempt });
+          await keeping(sendBatch(plugin, rows, attempt));
           return undefined;
         } catch (error) {
           // `undefined` means success here, so a thrown `undefined` becomes an error.
@@ -645,7 +695,7 @@ export function createDelivery(deps: Deps) {
     };
 
     try {
-      for (let i = 0; i < maxBatches; i++) {
+      for (let i = 0; i < maxBatches && !opts.stopped?.(); i++) {
         await keep();
         const now = Date.now();
         // A batch that failed goes again just as it was. Its read moves the position nowhere,
@@ -867,7 +917,6 @@ export function createDelivery(deps: Deps) {
     if (ids.some((id) => typeof id !== "string" || id === "")) {
       throw new OpentrailError("VALIDATION", "redeliver() event ids must be non-empty strings.");
     }
-    const sink = (plugin as OpentrailPlugin & { sink: OpentrailSink }).sink;
     const rows: StoredEvent[] = [];
     const missing: string[] = [];
     for (const id of ids) {
@@ -881,8 +930,7 @@ export function createDelivery(deps: Deps) {
     for (let i = 0; i < rows.length; i += size) {
       const batch = rows.slice(i, i + size);
       try {
-        const events = deps.toEvents ? await deps.toEvents(batch) : batch.map((e) => fromStoredEvent(e));
-        await sink.send(events, { attempt: 1 });
+        await sendBatch(plugin as OpentrailPlugin & { sink: OpentrailSink }, batch, 1);
       } catch (error) {
         report.error = error ?? new Error("send failed");
         return report;
@@ -906,24 +954,27 @@ export function createDelivery(deps: Deps) {
     return sinks.filter((s) => ids.includes(s.id));
   }
 
-  async function deliver(opts: DeliverOptions = {}): Promise<DeliveryReport> {
+  /** Runs a sink once its run in progress in this process, if any, has ended. Two at once would send events twice. */
+  function runQueued(plugin: OpentrailPlugin & { sink: OpentrailSink }, opts: RunOptions): Promise<SinkReport> {
+    const run = (queues.get(plugin.id) ?? Promise.resolve()).then(() => runSink(plugin, opts));
+    queues.set(
+      plugin.id,
+      run.catch(() => {}),
+    );
+    return run;
+  }
+
+  async function deliver(opts: RunOptions = {}): Promise<DeliveryReport> {
     await deps.ensureInit();
     if (sinks.length === 0) return { sinks: [] };
     requireAdapter();
     const chosen = chooseSinks(opts.sinks);
     if (chosen.some((s) => s.sink.onRejected === "skip")) deadLetterAdapter();
     // Side by side, so a slow or failing sink doesn't hold up the others. Each has its own mark.
-    const runs = await Promise.allSettled(chosen.map((s) => runSink(s, opts)));
+    const runs = await Promise.allSettled(chosen.map((s) => runQueued(s, opts)));
     const thrown = runs.find((r): r is PromiseRejectedResult => r.status === "rejected");
     if (thrown) throw thrown.reason;
     return { sinks: runs.map((r) => (r as PromiseFulfilledResult<SinkReport>).value) };
-  }
-
-  /** Runs one delivery at a time in this process; a call made during a run waits for it. */
-  function deliverQueued(opts?: DeliverOptions): Promise<DeliveryReport> {
-    const run = queue.then(() => deliver(opts));
-    queue = run.catch(() => {});
-    return run;
   }
 
   /** Reads where each sink stands. The code that counts loads on first use. */
@@ -946,7 +997,7 @@ export function createDelivery(deps: Deps) {
 
   return {
     sinkCount: sinks.length,
-    deliver: deliverQueued,
+    deliver: (opts?: DeliverOptions) => deliver(opts),
     health,
     deadLetters,
     redeliver,
@@ -955,47 +1006,47 @@ export function createDelivery(deps: Deps) {
       if (sinks.length === 0) throw new OpentrailError("CONFIG", "startDelivery() needs at least one sink plugin.");
       requireAdapter();
       let stopped = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let current: Promise<unknown> = Promise.resolve();
-      let wake: (() => void) | undefined;
+      const waking = new Set<() => void>();
+      const pause = (ms: number) =>
+        new Promise<void>((resolve) => {
+          const done = () => {
+            clearTimeout(timer);
+            waking.delete(done);
+            resolve();
+          };
+          const timer = setTimeout(done, ms);
+          waking.add(done);
+        });
 
-      const loop = async () => {
+      /** Runs one sink until stopped. Each has a loop of its own, so one that hangs holds up no other. */
+      const loop = async (id: string) => {
         while (!stopped) {
           // A sink that sent maxBatches and has more waiting runs again at once, without waiting `every`.
           // One another process is sending to doesn't count: that process is on it.
           let behind = false;
-          const run = deliverQueued(opts).then(
-            async (report) => {
-              behind = report.sinks.some((s) => !s.caughtUp && s.error === undefined && !s.waiting && !s.busy);
-              try {
-                await opts.onReport?.(report);
-              } catch (error) {
-                deps.logger.warn("[opentrail] startDelivery onReport failed.", error);
-              }
-            },
-            (error) => {
-              deps.logger.warn("[opentrail] Delivery failed.", error);
-            },
-          );
-          current = run;
-          await run;
-          if (stopped) break;
-          await new Promise<void>((resolve) => {
-            wake = resolve;
-            // Even when behind, let other work in the process run between runs.
-            timer = setTimeout(resolve, behind ? 0 : every);
-          });
+          try {
+            const report = await deliver({ ...opts, sinks: [id], stopped: () => stopped });
+            behind = report.sinks.some((s) => !s.caughtUp && s.error === undefined && !s.waiting && !s.busy);
+            try {
+              await opts.onReport?.(report);
+            } catch (error) {
+              deps.logger.warn("[opentrail] startDelivery onReport failed.", error);
+            }
+          } catch (error) {
+            deps.logger.warn(`[opentrail] Delivery to sink "${id}" failed.`, error);
+          }
+          // Even when behind, let other work in the process run between runs.
+          if (!stopped) await pause(behind ? 0 : every);
         }
       };
+      if (opts.signal?.aborted) stopped = true;
+      const loops = chooseSinks(opts.sinks).map((s) => loop(s.id));
       const stop = async () => {
         stopped = true;
-        if (timer) clearTimeout(timer);
-        wake?.();
-        await current;
+        for (const wake of [...waking]) wake();
+        await Promise.all(loops);
       };
       opts.signal?.addEventListener("abort", () => void stop(), { once: true });
-      if (opts.signal?.aborted) stopped = true;
-      void loop();
       return { stop };
     },
   };

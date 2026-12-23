@@ -112,6 +112,19 @@ describe("auditTool", () => {
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('the "bad" tool call'), expect.any(Error));
   });
 
+  it("logs only the reason when the database refuses the event", async () => {
+    const logger = { warn: vi.fn() };
+    const database = {
+      ...memoryAdapter(),
+      insert: async () => {
+        throw Object.assign(new Error("disk full"), { detail: "Failing row contains (Sara Private)" });
+      },
+    };
+    const audit = opentrail({ database, onError: "throw", logger });
+    await expect(auditTool(audit, "ok", () => "done", { agent: bot })({})).resolves.toBe("done");
+    expect(logger.warn.mock.calls).toEqual([['[opentrail] Could not record the "ok" tool call.', "disk full"]]);
+  });
+
   it("names actions per tool, adds a target and metadata, and can leave out arguments", async () => {
     const audit = opentrail({
       database: memoryAdapter(),
@@ -335,6 +348,49 @@ describe("opentrailTools (AI SDK)", () => {
     expect(call?.context?.traceId).toBe(inner?.context?.traceId);
   });
 
+  it("gives the model the last value of a stream that a plain function returns", async () => {
+    const audit = make();
+    async function* report(month: string) {
+      yield { status: "working" };
+      await audit.log({ action: "report.created", target: { type: "report", id: month } });
+      yield { status: "done", month };
+    }
+    const inputSchema = jsonSchema<{ month: string }>({
+      type: "object",
+      properties: { month: { type: "string" } },
+      required: ["month"],
+    });
+    for (const plain of [
+      tool({ inputSchema, execute: ({ month }) => report(month) }),
+      tool({ inputSchema, execute: async ({ month }) => report(month) }),
+    ]) {
+      const tools = opentrailTools(audit, { report: plain }, { agent: { id: "support-bot" } });
+      const result = await generateText({
+        model: toolCallModel("report", { month: "2026-11" }),
+        tools,
+        prompt: "Report",
+      });
+      // Without this the model got `{}`: the stream itself, as JSON.
+      expect(result.toolResults.map((r) => r.output)).toEqual([{ status: "done", month: "2026-11" }]);
+      const [inner, call] = (await events(audit)).slice(-2);
+      expect(inner).toMatchObject({ action: "report.created", actor: { type: "agent", id: "support-bot" } });
+      expect(call).toMatchObject({ action: "tool.called", outcome: "success", metadata: { tool: "report" } });
+      expect(call?.context?.traceId).toBe(inner?.context?.traceId);
+    }
+  });
+
+  it("logs a stream from a plain function that fails", async () => {
+    const audit = make();
+    async function* broken() {
+      yield 1;
+      throw new Error("Out of paper");
+    }
+    const tools = opentrailTools(audit, { report: { execute: () => broken() } }, { agent: bot });
+    await expect((tools.report.execute as unknown as () => Promise<unknown>)()).rejects.toThrow("Out of paper");
+    const [call] = await events(audit);
+    expect(call).toMatchObject({ outcome: "failure", metadata: { error: "Error" } });
+  });
+
   it("logs a streaming tool that fails", async () => {
     const audit = make();
     const tools = opentrailTools(
@@ -521,6 +577,53 @@ describe("opentrailMcp (MCP SDK version 1)", () => {
     const client = await connectV1(server);
     await client.callTool({ name: "ping" });
     expect(await events(audit)).toHaveLength(1);
+  });
+});
+
+describe("a tool changed while the MCP server runs", () => {
+  const reply = (text: string) => async () => ({ content: [{ type: "text" as const, text }] });
+  const servers = {
+    "version 1": async () => {
+      const audit = make();
+      const server = opentrailMcp(audit, new McpServer({ name: "billing", version: "1.0.0" }), { agent: bot });
+      return { audit, tool: server.registerTool("ping", {}, reply("one")), client: () => connectV1(server) };
+    },
+    "version 1, tool()": async () => {
+      const audit = make();
+      const server = opentrailMcp(audit, new McpServer({ name: "billing", version: "1.0.0" }), { agent: bot });
+      return { audit, tool: server.tool("ping", reply("one")), client: () => connectV1(server) };
+    },
+    "version 2": async () => {
+      const audit = make();
+      const server = opentrailMcp(audit, new McpServerV2({ name: "billing", version: "2.0.0" }), { agent: bot });
+      return {
+        audit,
+        tool: server.registerTool("ping", {}, reply("one")),
+        client: async () => {
+          const [clientTransport, serverTransport] = InMemoryTransportV2.createLinkedPair();
+          const client = new Client({ name: "claude-desktop", version: "1.0.0" });
+          await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+          return client;
+        },
+      };
+    },
+  };
+
+  it.each(Object.entries(servers))("is still logged, by its new name (%s)", async (_version, setup) => {
+    const { audit, tool, client: connect } = await setup();
+    const client = await connect();
+    const call = async (name: string) => (await client.callTool({ name })).content;
+    tool.update({ callback: reply("two") });
+    expect(await call("ping")).toEqual([{ type: "text", text: "two" }]);
+    tool.update({ name: "pong" });
+    await call("pong");
+    tool.update({ name: "pang", callback: reply("three") });
+    expect(await call("pang")).toEqual([{ type: "text", text: "three" }]);
+    // The server's own disable() and enable() go through update() too.
+    tool.disable();
+    tool.enable();
+    await call("pang");
+    expect((await events(audit)).map((e) => e.metadata?.tool)).toEqual(["ping", "pong", "pang", "pang"]);
   });
 });
 

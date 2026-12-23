@@ -14,18 +14,19 @@ An audit log holds who did what in your app, so it deserves the same care as the
 opentrail({
   // ...
   authorize: async (request) => {
-    const session = await auth.api.getSession({ headers: request.headers });
-    const organizationId = session?.session.activeOrganizationId;
-    return organizationId ? { organizationId } : false;
+    const member = await auth.api.getActiveMember({ headers: request.headers }).catch(() => null);
+    return member ? { organizationId: member.organizationId } : false;
   },
 });
 ```
 
+Check that the person still belongs to the organization, as `getActiveMember` does here, and not only that their session names it: a session outlives a membership, so someone you removed could go on reading.
+
 Return `{ organizationId }` to keep each customer inside their own organization, or `{ actorId }` to show each person only their own activity. An empty id answers 403, never "everyone". The full table is on [The feed endpoint](/docs/feed#who-can-read-what).
 
-`authorize` runs before anything else, so a refused caller gets 403 even when its query is bad. Only a plain object with an id, or `{ all: true }`, allows a read. An empty object gets 403, so `{ ...(orgId && { organizationId: orgId }) }` for a user with no active organization never reads everyone's events. Anything else, such as a session object, gets 403. Returning `true`, an object with keys other than `organizationId`, `actorId`, `actorType` and `all`, or `all: true` next to an id is a mistake in your code: the request fails with 500 and a warning is logged, so a typo never widens a read. Numeric ids are read as text.
+`authorize` runs before anything else, so a refused caller gets 403 even when its query is bad. Only a plain object with an id, or `{ all: true }`, allows a read. An empty object gets 403, so `{ ...(orgId && { organizationId: orgId }) }` for a user with no active organization never reads everyone's events. Anything else, such as a session object, gets 403. Returning `true`, an object with keys other than `organizationId`, `actorId`, `actorType`, `includeOnBehalfOf`, `viewer`, `hide` and `all`, or `all: true` next to an id is a mistake in your code: the request fails with 500 and a warning is logged, so a typo never widens a read. Numeric ids are read as text.
 
-Asking for one event by id outside those limits returns 404, the same as an id that doesn't exist. Organization and actor ids compare exactly, case included, on every database: on MySQL and SQL Server, whose default collations ignore case, Opentrail checks every read again in JavaScript, so `org_a` never reads `ORG_A`'s events. Responses carry `cache-control: no-store`, and the handler adds no CORS headers, so other sites can't read the feed from a user's browser.
+Asking for one event by id outside those limits returns 404, the same as an id that doesn't exist. Organization and actor ids compare exactly, case included, on every database: on MySQL and SQL Server, whose default collations ignore case, Opentrail checks every read again in JavaScript, so `org_a` never reads `ORG_A`'s events. Responses carry `cache-control: no-store`. The handler adds CORS headers only for origins you list in [`trustedOrigins`](#requests-from-other-sites), so other sites can't read the feed from a user's browser.
 
 Return `{ organizationId }` or `{ actorId }` for anything your customers can see. Return `{ all: true }` only where you have already checked that the user is one of your own admins.
 
@@ -46,7 +47,7 @@ opentrail({
 });
 ```
 
-`*.example.com` trusts any subdomain on any protocol, and `https://*.example.com` only on https. `trustedOrigins` can also be a function of the request that returns the list. A trusted origin gets CORS headers: `OPTIONS` answers its preflight, and its pages can read the answers with cookies, including the `opentrail-next-cursor` header of an export. `disableCSRFCheck: true` turns the check off, for a handler no browser can reach.
+`*.example.com` trusts any subdomain on any protocol, and `https://*.example.com` only on https. `trustedOrigins` can also be a function of the request that returns the list; one with `"*"` in it, which would trust every site, answers 500 and logs why. A trusted origin gets CORS headers: `OPTIONS` answers its preflight, and its pages can read the answers with cookies, including the `opentrail-export-count` and `opentrail-next-cursor` headers of an export. `disableCSRFCheck: true` turns the check off, for a handler no browser can reach.
 
 ## Rate limiting
 
@@ -99,6 +100,10 @@ Redaction works on key names. A secret stored under an ordinary name (a `notes` 
 
 For values that should be hidden but still show that they changed, use `{ key, mode: "hash" }`. With [the secret](#the-secret) set, the hash is keyed, so nobody can guess a short value by hashing candidates.
 
+## Text a database refuses
+
+Postgres refuses a NUL character, and half an emoji inside JSON. Opentrail stores each as `�` (U+FFFD), so nobody can keep what they did out of the log by putting one in a title.
+
 ## The secret
 
 One secret serves every feature that needs a key: `secret` in `opentrail()`, or `OPENTRAIL_SECRET` from the environment when the option isn't set. It is at least 32 characters; `opentrail secret` prints a new one. Keep it out of the database and out of git.
@@ -124,7 +129,7 @@ Drop the old one only when nothing needs it anymore:
 - personal data keys need it until you run [`opentrail rewrap-keys`](/docs/personal-data#turn-it-on);
 - checkpoints signed with it need it to verify, for as long as you keep them.
 
-That last one is a reason to sign checkpoints with an [Ed25519 key pair](/docs/tamper-evident#sign-with-a-key-pair): the private key is separate from the secret, and auditors verify with the public key alone. If the secret leaks, a checkpoint signed with it proves nothing the leaker couldn't have forged.
+That last one is a reason to sign checkpoints with an [Ed25519 key pair](/docs/tamper-evident#sign-with-a-key-pair): the private key is separate from the secret, and auditors verify with the public key alone. With a key pair set, a checkpoint signed with the secret isn't accepted at all, so a leaked secret can't be used to sign a changed log. Without one, a checkpoint proves nothing against someone who has the secret.
 
 ## Personal data
 

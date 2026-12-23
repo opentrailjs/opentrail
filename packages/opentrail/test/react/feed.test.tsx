@@ -90,6 +90,28 @@ describe("RelativeTime", () => {
   });
 });
 
+describe("RelativeTime on a page the server made a while ago", () => {
+  it("is right once in the browser, as on a page a CDN kept", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const container = document.createElement("div");
+    document.body.append(container);
+    try {
+      const date = new Date("2026-01-01T10:00:00Z");
+      vi.setSystemTime(date);
+      container.innerHTML = renderToString(<RelativeTime date={date} />);
+      expect(container.textContent).toBe("just now");
+      vi.setSystemTime(new Date("2026-01-01T13:00:00Z"));
+      const root = await act(async () => hydrateRoot(container, <RelativeTime date={date} />));
+      expect(container.textContent).toBe("3 hours ago");
+      expect(container.querySelectorAll("time")).toHaveLength(1);
+      act(() => root.unmount());
+    } finally {
+      vi.useRealTimers();
+      container.remove();
+    }
+  });
+});
+
 describe("ActivityFeed", () => {
   it("renders the feed as sentences, newest first", async () => {
     const { audit, client } = setup();
@@ -300,6 +322,80 @@ describe("useActivity", () => {
     await act(() => result.current.refresh());
     expect(result.current.events.map((e) => e.action)).toEqual(["invoice.sent", "invoice.created"]);
     expect(result.current.actions["invoice.sent"]?.message).toBe("{actor} sent invoice {target}");
+  });
+
+  describe("while the next page loads", () => {
+    /** A client whose pages past the first wait until `release()`, over events numbered newest first. */
+    function slowPages(numbers: number[]) {
+      const at = Date.UTC(2026, 0, 1);
+      const state = { numbers };
+      let release = () => {};
+      const waiting = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const event = (n: number) => ({
+        id: `019b0000-0000-7000-8000-${String(n).padStart(12, "0")}`,
+        occurredAt: new Date(at + n * 1000).toISOString(),
+        action: "invoice.updated",
+        outcome: "success",
+        actor: abebe,
+        schemaVersion: 1,
+      });
+      const fetch = async (url: string) => {
+        const { searchParams } = new URL(url);
+        const cursor = searchParams.get("cursor");
+        if (cursor) await waiting;
+        const rest = state.numbers.filter((n) => !cursor || n < Number(cursor));
+        const page = rest.slice(0, 3);
+        const more = rest.length > 3 ? { nextCursor: String(page[2]) } : {};
+        return Response.json({ events: page.map(event), actions: {}, ...more });
+      };
+      const client = createOpentrailClient({ baseURL: "https://app.example/api/audit", fetch: fetch as never });
+      return { client, state, release: () => release() };
+    }
+    const shown = (events: { id: string }[]) => events.map((e) => Number(e.id.slice(-12)));
+
+    it("can load more again after the filters change", async () => {
+      const { client, release } = slowPages([9, 8, 7, 6, 5, 4, 3, 2, 1]);
+      const { result, rerender } = renderHook(({ id }) => useActivity({ client, target: { type: "invoice", id } }), {
+        initialProps: { id: "a" },
+      });
+      await waitFor(() => expect(result.current.status).toBe("success"));
+      act(() => void result.current.loadMore());
+      expect(result.current.loadingMore).toBe(true);
+      rerender({ id: "b" });
+      await waitFor(() => expect(result.current.status).toBe("success"));
+      expect(result.current.loadingMore).toBe(false);
+      await act(async () => release());
+      // The page asked for with the old filters isn't added to the new list.
+      expect(shown(result.current.events)).toEqual([9, 8, 7]);
+      await act(() => result.current.loadMore());
+      expect(shown(result.current.events)).toEqual([9, 8, 7, 6, 5, 4]);
+    });
+
+    it("leaves no gap when a refresh starts the list again", async () => {
+      const { client, state, release } = slowPages([6, 5, 4, 3, 2, 1]);
+      const { result } = renderHook(() => useActivity({ client }));
+      await waitFor(() => expect(result.current.events).toHaveLength(3));
+      act(() => void result.current.loadMore());
+      // More new events than one page.
+      state.numbers = [14, 13, 12, 11, 10, 9, 8, 7, ...state.numbers];
+      await act(() => result.current.refresh());
+      await act(async () => release());
+      expect(shown(result.current.events)).toEqual([14, 13, 12]);
+      expect(result.current).toMatchObject({ loadingMore: false, hasMore: true });
+      await act(() => result.current.loadMore());
+      expect(shown(result.current.events)).toEqual([14, 13, 12, 11, 10, 9]);
+    });
+
+    it("puts an event that committed late in its place on refresh", async () => {
+      const { client, state } = slowPages([5, 3]);
+      const { result } = renderHook(() => useActivity({ client }));
+      await waitFor(() => expect(result.current.events).toHaveLength(2));
+      state.numbers = [6, 5, 4, 3];
+      await act(() => result.current.refresh());
+      expect(shown(result.current.events)).toEqual([6, 5, 4, 3]);
+    });
   });
 
   it("waits while disabled", async () => {

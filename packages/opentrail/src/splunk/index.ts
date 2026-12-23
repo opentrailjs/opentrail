@@ -63,6 +63,12 @@ export interface SplunkSinkOptions {
   timeout?: Duration;
   /** Waits between tries after a failure. Default 1s, doubling up to 5m. */
   retry?: { base?: Duration; max?: Duration };
+  /**
+   * What to do with an event the receiver refuses for good. `"stop"`, the
+   * default, keeps trying it and holds the events after it; `"skip"` keeps a
+   * dead letter (see `audit.deadLetters()`) and goes on.
+   */
+  onRejected?: "stop" | "skip";
   /** The fetch to use, for example one that trusts your Splunk's own certificate. Default the global `fetch`. */
   fetch?: typeof fetch;
 }
@@ -343,8 +349,11 @@ export function splunkSink(options: SplunkSinkOptions): OpentrailPlugin {
     id: options.id ?? "splunk",
     sink: {
       batchSize,
+      // Every request has its own limit, `timeout`.
+      timeout: 0,
       startFrom: options.startFrom ?? "beginning",
       retry: options.retry,
+      onRejected: options.onRejected,
       async send(events) {
         const lines = events.map((event) => JSON.stringify(toSplunkEvent(event, options)));
         const ids: number[] = [];

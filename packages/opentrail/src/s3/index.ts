@@ -63,12 +63,21 @@ export interface S3SinkOptions extends S3Options {
   startFrom?: "beginning" | "now";
   /** Waits between tries after a failure. Default 1s, doubling up to 5m. */
   retry?: { base?: Duration; max?: Duration };
+  /**
+   * What to do with an event the receiver refuses for good. `"stop"`, the
+   * default, keeps trying it and holds the events after it; `"skip"` keeps a
+   * dead letter (see `audit.deadLetters()`) and goes on.
+   */
+  onRejected?: "stop" | "skip";
 }
 
 /** Writes objects to one bucket. */
 export interface S3Writer {
-  /** Writes one object and resolves once S3 has stored it. */
-  put(key: string, body: string, contentType: string): Promise<void>;
+  /**
+   * Writes one object and resolves once S3 has stored it. With `once`, an
+   * object that is already there stays as it is.
+   */
+  put(key: string, body: string, contentType: string, opts?: { once?: boolean }): Promise<void>;
   /** The object key for a name, with the prefix. */
   key(name: string): string;
 }
@@ -114,7 +123,7 @@ export function s3Writer(options: S3Options): S3Writer {
 
   return {
     key: (name) => `${prefix}${name}`,
-    async put(key, body, contentType) {
+    async put(key, body, contentType, opts = {}) {
       const credentials = typeof options.credentials === "function" ? await options.credentials() : options.credentials;
       const bytes = new TextEncoder().encode(body);
       const digest = await sha256(bytes);
@@ -124,6 +133,7 @@ export function s3Writer(options: S3Options): S3Writer {
         "x-amz-checksum-sha256": base64(digest),
         "x-amz-sdk-checksum-algorithm": "SHA256",
       };
+      if (opts.once) headers["if-none-match"] = "*";
       if (lock) {
         headers["x-amz-object-lock-mode"] = lock.mode;
         headers["x-amz-object-lock-retain-until-date"] = new Date(Date.now() + retain).toISOString();
@@ -144,7 +154,8 @@ export function s3Writer(options: S3Options): S3Writer {
         body: bytes,
         signal: AbortSignal.timeout(timeout),
       });
-      if (response.ok) {
+      // 412: with If-None-Match, the object is already there.
+      if (response.ok || (opts.once && response.status === 412)) {
         await response.body?.cancel().catch(() => {});
         return;
       }
@@ -199,9 +210,12 @@ export function s3Sink(options: S3SinkOptions): OpentrailPlugin {
     id: options.id ?? "s3",
     sink: {
       batchSize: options.batchSize ?? 1000,
+      // Every request has its own limit, `timeout`.
+      timeout: 0,
       maxWait: options.maxWait ?? "5m",
       startFrom: options.startFrom,
       retry: options.retry,
+      onRejected: options.onRejected,
       async send(events: AuditEvent[]) {
         const first = events[0];
         const last = events[events.length - 1];
@@ -219,9 +233,10 @@ export function s3Sink(options: S3SinkOptions): OpentrailPlugin {
 
 /**
  * Copies checkpoints to S3, one object each under
- * `<prefix>checkpoints/<seq>.json`. Run it after `audit.checkpoint()`. With
- * `objectLock`, someone who can rewrite both the events and the checkpoint
- * table still can't rewrite this copy, so `verify()` against it catches them.
+ * `<prefix>checkpoints/<seq>_<hash>.json`. Run it after `audit.checkpoint()`.
+ * A copy is never written over, and with `objectLock` never deleted, so
+ * someone who can rewrite both the events and the checkpoint table can't make
+ * it agree: `verify({ expect: hash })` with a hash from the bucket catches them.
  *
  * ```ts
  * const { created } = await audit.checkpoint();
@@ -235,7 +250,8 @@ export async function archiveCheckpoints(
   const writer = "put" in options ? options : s3Writer(options);
   for (const cp of checkpoints) {
     const body = JSON.stringify({ ...cp, createdAt: cp.createdAt.toISOString() });
-    await writer.put(writer.key(`checkpoints/${String(cp.seq).padStart(12, "0")}.json`), body, "application/json");
+    const name = `checkpoints/${String(cp.seq).padStart(12, "0")}_${cp.hash}.json`;
+    await writer.put(writer.key(name), body, "application/json", { once: true });
   }
   return { archived: checkpoints.length };
 }

@@ -5,6 +5,7 @@ import { memoryAdapter } from "../../src/adapters/memory";
 import type { PluginRateLimitRule, RateLimitOptions, RateLimitStorage, TrustedOrigins } from "../../src/index";
 import { toNodeHandler } from "../../src/node";
 import { type OpentrailOptions, opentrail } from "../../src/opentrail";
+import { memoryStore } from "../../src/rate-limit";
 import { opentrailSchema, rateLimitTable } from "../../src/schema";
 import { checkDeleteRow, checkSharedCount, pingPlugin } from "./rate-limit-checks";
 
@@ -136,6 +137,17 @@ describe("rate limiting", () => {
     const seen = await statuses(audit, () => from("203.0.113.5", "/export"), 11);
     expect(seen.slice(0, 10).every((s) => s === 200)).toBe(true);
     expect(seen[10]).toBe(429);
+  });
+
+  it("drops the oldest count to make room for a new client once it holds as many as it keeps", async () => {
+    const store = memoryStore(3);
+    const allowed = async (key: string) => (await store.consume(key, { window: 60, max: 1 })).allowed;
+    for (const key of ["a", "b", "c"]) expect(await allowed(key)).toBe(true);
+    // A client it knows takes no room.
+    expect(await allowed("a")).toBe(false);
+    expect(await allowed("d")).toBe(true);
+    expect([await allowed("b"), await allowed("c"), await allowed("d")]).toEqual([false, false, false]);
+    expect(await allowed("a")).toBe(true);
   });
 
   it("asks customStorage, with the key and the rule", async () => {
@@ -314,6 +326,18 @@ describe("rate limit counts in the database", () => {
     const database = memoryAdapter();
     opentrail({ database, ...options() });
     await checkDeleteRow(database, TABLE);
+  });
+
+  it("gives up with 429, and says why once, when it can't read back the count it wrote", async () => {
+    // As reads that go to a replica which lags behind.
+    const database = memoryAdapter();
+    const getRow = vi.fn(async () => null);
+    const opts = options();
+    const audit = opentrail({ database: { ...database, getRow }, ...opts });
+    expect((await audit.handler(from("203.0.113.5"))).status).toBe(429);
+    expect((await audit.handler(from("203.0.113.5"))).status).toBe(429);
+    expect(getRow.mock.calls.length).toBeLessThanOrEqual(40);
+    expect(opts.logger.warn.mock.calls.map(([m]) => m)).toEqual([expect.stringContaining("couldn't read back")]);
   });
 
   it("lets exactly max requests through when two servers count at once", async () => {

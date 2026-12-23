@@ -45,6 +45,7 @@ An error answers `{ "error": { "code": "...", "message": "..." } }`. The codes, 
 | `INVALID_ORIGIN`, `MISSING_OR_NULL_ORIGIN` | 403 | A request with cookies from another site. See [Requests from other sites](/docs/security#requests-from-other-sites) |
 | `NOT_FOUND` | 404 | No such route, or no such event |
 | `METHOD_NOT_ALLOWED` | 405 | A route that doesn't take this method |
+| `PAYLOAD_TOO_LARGE` | 413 | A body over the limit of [`toNodeHandler`](/docs/frameworks#express), 1 MB by default |
 | `TOO_MANY_REQUESTS` | 429 | The [rate limit](/docs/security#rate-limiting), with `Retry-After` |
 | `INTERNAL_ERROR` | 500 | Something failed while answering. The cause goes to your `logger` |
 
@@ -58,12 +59,13 @@ The handler answers 403 to every request until you pass `authorize`. Your functi
 opentrail({
   // ...
   authorize: async (request) => {
-    const session = await auth.api.getSession({ headers: request.headers });
-    const organizationId = session?.session.activeOrganizationId;
-    return organizationId ? { organizationId } : false;
+    const member = await auth.api.getActiveMember({ headers: request.headers }).catch(() => null);
+    return member ? { organizationId: member.organizationId } : false;
   },
 });
 ```
+
+`getActiveMember` is Better Auth's: the person's row among the members of their active organization. With other auth, look the membership up yourself. The organization in a session isn't enough, because a session outlives a membership, and someone you removed could go on reading.
 
 | `authorize` returns                         | What happens                                                              |
 | ------------------------------------------- | ------------------------------------------------------------------------- |
@@ -94,11 +96,11 @@ Not every reader needs every detail. `hide` leaves parts of each event out of wh
 
 ```ts
 authorize: async (request) => {
-  const session = await auth.api.getSession({ headers: request.headers });
-  if (!session?.session.activeOrganizationId) return false;
-  const hr = session.user.role === "hr";
+  const member = await auth.api.getActiveMember({ headers: request.headers }).catch(() => null);
+  if (!member) return false;
+  const hr = member.role === "hr";
   return {
-    organizationId: session.session.activeOrganizationId,
+    organizationId: member.organizationId,
     hide: hr ? ["ip", "userAgent"] : ["ip", "userAgent", "changes.salary"],
   };
 },

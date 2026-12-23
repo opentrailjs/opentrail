@@ -1,4 +1,6 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,7 +13,7 @@ import { prismaAdapter } from "../../src/prisma";
 function io(cwd: string) {
   const out: string[] = [];
   const err: string[] = [];
-  return { cwd, out: (t: string) => out.push(t), err: (t: string) => err.push(t), stdout: out, stderr: err };
+  return { cwd, out: (t: string) => void out.push(t), err: (t: string) => void err.push(t), stdout: out, stderr: err };
 }
 
 describe("opentrail generate", () => {
@@ -243,7 +245,7 @@ describe("opentrail guard", () => {
     const mysql = io(cwd);
     expect(await run(["guard", "--provider", "mysql", "--config", "audit.mjs", "-o", "-"], mysql)).toBe(0);
     const sql = mysql.stdout.join("");
-    expect(sql).toContain("OLD.`region` <=> NEW.`region`");
+    expect(sql).toContain("CAST(OLD.`region` AS BINARY) <=> CAST(NEW.`region` AS BINARY)");
     expect(sql).toContain("CREATE TRIGGER `proof_no_delete` BEFORE DELETE ON `proof`");
     expect(sql).toContain("log_bin_trust_function_creators");
 
@@ -292,7 +294,7 @@ describe("opentrail guard", () => {
     expect(sqlite.stdout.join("")).toContain(`WHERE "proof_id" = NEW."proof_id"`);
     const mysql = io(cwd);
     expect(await run(["guard", "--config", "mysql.mjs", "-o", "-"], mysql)).toBe(0);
-    expect(mysql.stdout.join("")).toContain("OLD.`area` <=> NEW.`area`");
+    expect(mysql.stdout.join("")).toContain("CAST(OLD.`area` AS BINARY) <=> CAST(NEW.`area` AS BINARY)");
     expect(mysql.stdout.join("")).toContain("IF NOT (OLD.`created_at` < UTC_TIMESTAMP(3)");
     const mssql = io(cwd);
     expect(await run(["guard", "--config", "mssql.mjs", "-o", "-"], mssql)).toBe(0);
@@ -363,8 +365,8 @@ export const audit = opentrail({ database, checkpoints: { delay: 0 } });
   ])("finds %s by itself, with path aliases and the secret from .env", async (path) => {
     const cwd = project(app(path));
     const t = io(cwd);
-    expect(await run(["verify"], t)).toBe(0);
-    expect(t.stdout.join("")).toContain("no checkpoints yet");
+    expect(await run(["checkpoint"], t)).toBe(0);
+    expect(t.stdout.join("")).toContain("No events to cover yet");
   });
 
   it("reads .env.local before .env, and the shell's environment before both", async () => {
@@ -405,7 +407,7 @@ export const audit = opentrail({ database, checkpoints: { delay: 0 } });
     const config = join(cwd, "lib/audit.ts");
     writeFileSync(config, `import "server-only";\n${readFileSync(config, "utf8")}`);
     const t = io(cwd);
-    expect(await run(["verify"], t)).toBe(0);
+    expect(await run(["checkpoint"], t)).toBe(0);
   });
 
   it("says where it looked when there is no config, and why one didn't load", async () => {
@@ -455,8 +457,8 @@ export const audit = opentrail({
     const { audit, database } = await import(file);
 
     const empty = io(cwd);
-    expect(await run(["verify", "--config", "audit.mjs"], empty)).toBe(0);
-    expect(empty.stdout.join("")).toContain("no checkpoints yet");
+    expect(await run(["verify", "--config", "audit.mjs"], empty)).toBe(1);
+    expect(empty.stderr.join("")).toContain("There are no checkpoints.");
 
     for (let i = 0; i < 3; i++) await audit.log({ action: "invoice.updated" });
     await new Promise((r) => setTimeout(r, 5));
@@ -470,6 +472,17 @@ export const audit = opentrail({
     const ok = io(cwd);
     expect(await run(["verify", "--config", "audit.mjs"], ok)).toBe(0);
     expect(ok.stdout.join("")).toContain("Verified 1 checkpoint and 3 events.");
+    const hash = /hash (\S+)/.exec(ok.stdout.join(""))?.[1] as string;
+    const kept = io(cwd);
+    expect(await run(["verify", "--config", "audit.mjs", "--expect", hash], kept)).toBe(0);
+    expect(kept.stdout.join("")).toContain("Every hash you expected is in the chain.");
+    const gone = io(cwd);
+    expect(await run(["verify", "--config", "audit.mjs", "--expect", hash, "--expect", "another"], gone)).toBe(1);
+    expect(gone.stderr.join("")).toContain("No checkpoint has the hash another you kept.");
+    // A hash is base64url, so one in 64 starts with a dash.
+    const dash = io(cwd);
+    expect(await run(["verify", "--config", "audit.mjs", "--expect", "-kept"], dash)).toBe(1);
+    expect(dash.stderr.join("")).toContain("No checkpoint has the hash -kept you kept.");
 
     database.events[1].action = "invoice.deleted";
     const bad = io(cwd);
@@ -588,6 +601,58 @@ export const audit = opentrail({ database, retention: { keep: "365d", maxEvents:
     expect(err).toContain("needs retention turned on");
     expect(err).toContain("--format csv or --format ndjson");
     expect(err).toContain("--from must be an ISO date");
+  });
+
+  it("keeps the old file when an export fails, and refuses a folder", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const file = join(cwd, "audit.mjs");
+    writeFileSync(file, config);
+    const { audit, database } = await import(file);
+    const { oldEvents } = await import("../core/old-events");
+    await database.insert(oldEvents(1500, 400));
+    await audit.log({ action: "invoice.created" });
+    writeFileSync(join(cwd, "events.csv"), "the last good export");
+    const { query } = database;
+    let reads = 0;
+    database.query = async (q: never) => {
+      if (++reads > 1) throw new Error("connection lost");
+      return query(q);
+    };
+    const failed = io(cwd);
+    expect(await run(["export", "--config", "audit.mjs", "-o", "events.csv", "--force"], failed)).toBe(1);
+    expect(failed.stderr.join("")).toContain("connection lost");
+    expect(reads).toBe(2);
+    expect(readFileSync(join(cwd, "events.csv"), "utf8")).toBe("the last good export");
+    expect(readdirSync(cwd).sort()).toEqual(["audit.mjs", "events.csv"]);
+    database.query = query;
+    expect(await run(["export", "--config", "audit.mjs", "-o", "events.csv", "--force"], io(cwd))).toBe(0);
+    expect(readFileSync(join(cwd, "events.csv"), "utf8")).toContain("invoice.created");
+    expect(readdirSync(cwd).sort()).toEqual(["audit.mjs", "events.csv"]);
+
+    mkdirSync(join(cwd, "exports"));
+    for (const argv of [["export"], ["generate", "--adapter", "drizzle", "--provider", "pg"]]) {
+      const folder = io(cwd);
+      expect(await run([...argv, "--config", "audit.mjs", "-o", "exports", "--force"], folder), argv[0]).toBe(1);
+      expect(folder.stderr.join(""), argv[0]).toContain("exports is a folder. Pass the name of a file.");
+    }
+  });
+
+  it("ends quietly when the reader of its pipe leaves, as head does", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const events =
+      'Array.from({ length: 3000 }, () => ({ action: "note.added", metadata: { note: "x".repeat(500) } }))';
+    writeFileSync(join(cwd, "audit.mjs"), `${config}\nawait audit.logMany(${events});\n`);
+    const jiti = join(__dirname, "../../node_modules/jiti/lib/jiti-cli.mjs");
+    const argv = [jiti, join(src, "cli/index.ts"), "export", "--config", "audit.mjs", "-o", "-"];
+    const child = spawn(process.execPath, argv, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", (text) => {
+      stderr += text;
+    });
+    child.stdout.once("data", () => child.stdout.destroy());
+    const [code] = await once(child, "close");
+    expect(stderr).toBe("");
+    expect(code).toBe(0);
   });
 
   it("asks before pruning in a terminal", async () => {
@@ -919,6 +984,30 @@ export const audit = opentrail({ database, secret: "a-personal-data-secret-of-32
     const again = io(cwd);
     expect(await run(["erase", "user_1", "--config", "audit.mjs", "-y"], again)).toBe(0);
     expect(again.stdout.join("")).toContain("was already erased");
+  });
+
+  it("refuses an option the command doesn't have, before it does anything", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    writeFileSync(join(cwd, "audit.mjs"), config);
+    const { audit } = await import(join(cwd, "audit.mjs"));
+    await audit.log({ action: "user.updated", actor: { type: "user", id: "user_1", name: "Ada" } });
+    // It would erase for good, though a rehearsal was asked for.
+    const t = io(cwd);
+    expect(await run(["erase", "user_1", "--config", "audit.mjs", "--dry-run", "--yes"], t)).toBe(1);
+    expect(t.stderr.join("")).toContain("opentrail erase has no --dry-run option.");
+    expect(t.stderr.join("")).toContain("--config, --yes, --reason, --ignore-holds");
+    expect((await audit.query()).events[0].actor.name).toBe("Ada");
+    const cases: [argv: string[], message: string][] = [
+      [["verify", "--from", "2026-01-01"], "opentrail verify has no --from option."],
+      [["migrate", "--table", "events"], "opentrail migrate has no --table option."],
+      [["secret", "--json"], "opentrail secret has no --json option. It takes none."],
+      [["prune", "org_1", "--yes"], 'opentrail prune doesn\'t take "org_1".'],
+    ];
+    for (const [argv, message] of cases) {
+      const other = io(cwd);
+      expect(await run(argv, other), argv.join(" ")).toBe(1);
+      expect(other.stderr.join(""), argv.join(" ")).toContain(message);
+    }
   });
 
   it("needs the personalData option", async () => {

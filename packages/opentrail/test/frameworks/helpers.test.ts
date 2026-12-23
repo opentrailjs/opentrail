@@ -5,9 +5,10 @@ import type { CanActivate, ExecutionContext } from "@nestjs/common";
 import { Controller, Get, type INestApplication, Injectable, Module, Post, UseGuards } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
 import { initTRPC } from "@trpc/server";
+import { observable, observableToPromise } from "@trpc/server/observable";
 import express from "express";
-import Fastify from "fastify";
-import { afterAll, describe, expect, it } from "vitest";
+import Fastify, { type FastifyRequest } from "fastify";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
 import { opentrailExpress } from "../../src/express";
 import { opentrailFastify } from "../../src/fastify";
@@ -194,6 +195,42 @@ describe("opentrailFastify", () => {
     await app.close();
   });
 
+  it("sees the user an auth hook of the route, or of its plugin, sets", async () => {
+    const { audit, options } = make();
+    const getActor = vi.fn(options.getActor);
+    const app = Fastify();
+    await app.register(opentrailFastify(audit, { ...options, getActor }));
+    const signIn = async (req: FastifyRequest) => {
+      req.user = { id: "u1", org: "org_1" };
+    };
+    const log = () => audit.log({ action: "invoice.created" });
+    // An array, as @fastify/auth's docs show, a single function, and a hook of the plugin the route is in.
+    app.post("/array", { preHandler: [signIn] }, log);
+    app.post("/callback", { preHandler: (req, _reply, next) => void signIn(req).then(() => next()) }, log);
+    await app.register(async (api) => {
+      api.addHook("preHandler", signIn);
+      api.post("/plugin", log);
+    });
+    // What a hook of the route logs has the request's context too, without the user it is about to find.
+    const refuse = async () => {
+      await audit.log({ action: "access.denied", outcome: "failure" });
+    };
+    app.post("/refused", { preHandler: [refuse, signIn] }, log);
+    app.post("/early", { onRequest: signIn }, log);
+    for (const url of ["/array", "/callback", "/plugin", "/refused"]) {
+      const res = await app.inject({ method: "POST", url, headers, remoteAddress: "203.0.113.7" });
+      const context = { ...expected.context, ip: "203.0.113.7" };
+      expect(res.json(), url).toMatchObject({ ...expected, context });
+    }
+    const denied = (await audit.query({ action: "access.denied" })).events[0];
+    expect(denied).toMatchObject({ actor: { type: "system" }, context: { ip: "203.0.113.7" } });
+    // A user who is there from the start is looked up once.
+    getActor.mockClear();
+    await app.inject({ method: "POST", url: "/early", headers });
+    expect(getActor).toHaveBeenCalledTimes(1);
+    await app.close();
+  });
+
   it("returns a 500 when getActor fails", async () => {
     const audit = opentrail({ database: memoryAdapter() });
     const app = Fastify();
@@ -296,6 +333,51 @@ describe("opentrailTrpc", () => {
     });
     const { event } = await caller.create();
     expect(event).toMatchObject({ ...expected, context: { ...expected.context, ip: "203.0.113.7" } });
+  });
+
+  it("keeps the context while a subscription or a streamed answer runs", async () => {
+    const { audit } = make();
+    const t = initTRPC.context<{ user: User }>().create();
+    const procedure = t.procedure.use(
+      opentrailTrpc(audit, { getActor: (ctx) => ({ type: "user", id: ctx.user.id }), source: "api" }),
+    );
+    let closed: unknown;
+    async function* steps() {
+      try {
+        yield (await audit.log({ action: "report.started" }))?.actor.id;
+        await new Promise((r) => setTimeout(r, 1));
+        yield (await audit.log({ action: "report.finished" }))?.actor.id;
+      } finally {
+        closed = audit.context()?.actor?.id;
+      }
+    }
+    const router = t.router({
+      subscription: procedure.subscription(steps),
+      query: procedure.query(steps),
+      // The older way to write a subscription.
+      observable: procedure.subscription(() =>
+        observable<string | undefined>((observer) => {
+          void audit.log({ action: "report.started" }).then((event) => {
+            observer.next(event?.actor.id);
+            observer.complete();
+          });
+        }),
+      ),
+    });
+    const caller = t.createCallerFactory(router)({ user: { id: "u1", org: "org_1" } });
+    for (const start of [() => caller.subscription(), () => caller.query()]) {
+      const seen: unknown[] = [];
+      for await (const id of await start()) seen.push(id);
+      expect(seen).toEqual(["u1", "u1"]);
+      closed = undefined;
+      // Someone who closes the page ends the stream early.
+      for await (const _ of await start()) break;
+      expect(closed).toBe("u1");
+    }
+    const first = await observableToPromise(await caller.observable());
+    expect(first).toBe("u1");
+    // Nothing leaks out of the stream.
+    expect(audit.context()).toBeUndefined();
   });
 
   it("reads a Node request, or one from getRequest", async () => {

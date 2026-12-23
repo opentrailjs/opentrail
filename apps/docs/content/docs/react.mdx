@@ -26,6 +26,8 @@ const opentrailClient = createOpentrailClient<typeof audit>({ baseURL: "/api/aud
 <ActivityFeed client={opentrailClient} organizationId={org.id} limit={20} refreshInterval={30_000} />
 ```
 
+Pass `organizationId` when people can switch organization. The feed then loads again when they do; without it, the events on screen stay until the next refresh.
+
 The sentence comes from the `message` in `defineActions` when there is one (`"{actor} sent invoice {target}"`, also `{targetType}` and `{metadata.key}`), then built-in wording for the Better Auth events, then a sentence built from the action name. Hidden values read "hidden". A person with no name reads by their id ("User u_1"), and an actor with `onBehalfOf`, such as an admin impersonating someone, reads "Sara (on behalf of Abebe)": named when that person is the event's target, else by id. To change the wording for one action:
 
 ```tsx
@@ -70,6 +72,29 @@ events.map((event) => <Row key={event.id} text={formatEvent(event, { actions, sh
 ```
 
 `describeEvent` returns the same sentence in pieces (actor, target, field, value) for styling each one.
+
+### In a Server Component
+
+`opentrail/react` is for the browser. In a Server Component, or in an email your server sends, take the sentences from `opentrail`:
+
+```tsx title="app/activity/page.tsx"
+import { headers } from "next/headers";
+import { formatEvent } from "opentrail";
+import { audit } from "@/lib/audit";
+
+export default async function ActivityPage() {
+  const { events, actions } = await audit.api.feed({ headers: await headers() });
+  return (
+    <ul>
+      {events.map((event) => (
+        <li key={event.id}>{formatEvent(event, { actions })}</li>
+      ))}
+    </ul>
+  );
+}
+```
+
+Vue, Svelte and other frameworks have the same functions in [`opentrail/client`](/docs/client), which has no React in it.
 
 ## shadcn/ui
 

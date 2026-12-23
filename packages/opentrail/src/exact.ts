@@ -51,9 +51,11 @@ export function withExactQuery(adapter: OpentrailAdapter): OpentrailAdapter {
     return next === undefined ? { events } : { events, nextCursor: next };
   }
   return new Proxy(adapter, {
-    get(target, prop, receiver) {
+    get(target, prop) {
       if (prop === "query") return query;
-      return Reflect.get(target, prop, receiver);
+      const value = Reflect.get(target, prop, target);
+      // Called on the adapter itself: a class's private fields don't exist on the proxy.
+      return typeof value === "function" ? value.bind(target) : value;
     },
   });
 }

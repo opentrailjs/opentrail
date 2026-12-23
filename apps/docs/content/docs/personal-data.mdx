@@ -6,7 +6,7 @@ icon: UserX
 
 Audit events usually hold personal data: a name, an IP address, an email in a change. The [append-only guard and checkpoints](/docs/tamper-evident) stop anyone from editing or deleting events, so you can't remove one person's details from them either.
 
-With `personalData` on, Opentrail encrypts each person's details with a key of their own. Erasing a person deletes their key. Their events stay where they are, unchanged, so the guard never has to let a change through and `opentrail verify` still passes. Nobody can read the erased details again, not even with the database and the secret.
+With `personalData` on, Opentrail encrypts each person's details with a key of their own. Erasing a person deletes their key. Their events stay where they are, unchanged, so the guard never has to let a change through and `opentrail verify` still passes. Nobody can read the erased details in the database again, not even with the secret.
 
 ## Turn it on
 
@@ -90,7 +90,7 @@ Events logged for the person after erasure are stored without their details too.
 
 ### Legal holds
 
-With [retention](/docs/retention) on, `erase()` refuses with the code `LEGAL_HOLD` while an active hold names the person, or covers any event with them as the actor or target, such as a hold over their whole organization or a time range. The hold means their data must be kept. Release the hold first, or pass `{ ignoreHolds: true }` (`--ignore-holds` on the command line), which is recorded in the erasure event. Events whose person `subjects` takes from somewhere else, such as `onBehalfOf`, aren't found this way.
+With [retention](/docs/retention) on, `erase()` refuses with the code `LEGAL_HOLD` while an active hold names the person, or covers any event they did, that is about them, or that an agent did on their behalf. A hold over their whole organization or a time range counts too. The hold means their data must be kept. Release the hold first, or pass `{ ignoreHolds: true }` (`--ignore-holds` on the command line), which is recorded in the erasure event. Events whose person your own `subjects` takes from somewhere else, such as `metadata`, aren't found this way.
 
 ## With checkpoints and the guard
 
@@ -103,6 +103,7 @@ Checkpoints hash events as they are stored, encrypted. Erasing changes no event,
 ## Things to know
 
 - **Copies already sent**: events sent to sinks or archived to S3 are readable copies, unless you set `encryptCopies`. Erasure can't reach them, so remove the person there too, or turn on `encryptCopies` and decrypt with `audit.decrypt(events)` where you read them.
+- **Backups**: a database backup, replica snapshot or write-ahead log from before the erasure still holds the person's key, so with the secret their details can be read there. Let old backups expire on a schedule, and erase the person again after restoring one.
 - **Other processes**: a process that read a person's key keeps it for up to `cacheTtl` after erasure.
 - **Lost secret**: without the secret, nobody can read any personal details in the log. Keep it with your other secrets, and keep old ones in the list until no key needs them.
 - **Turning it on later**: events written before stay readable as they were.

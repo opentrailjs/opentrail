@@ -107,9 +107,9 @@ await db.transaction(async (tx) => {
 });
 ```
 
-`withAudit` for [Drizzle](/docs/drizzle) and `opentrailExtension` for [Prisma](/docs/prisma) do this for you.
+`withAudit` for [Drizzle](/docs/drizzle) and `opentrailExtension` for [Prisma](/docs/prisma) do this for you: each change they record commits together with its event, or not at all.
 
-Without `tx`, a failed write logs a warning and your request goes on, so an audit problem never takes your app down. Set `onError: "throw"` on `opentrail()` to make every failed write throw.
+Without `tx`, a failed write logs a warning and your request goes on, so an audit problem never takes your app down. The warning names the action and the reason, and leaves out what was in the event. Set `onError: "throw"` on `opentrail()` to make every failed write throw.
 
 ## Log once
 
@@ -123,7 +123,7 @@ await audit.log({
 });
 ```
 
-A key is unique across the whole table and up to 255 characters long. Using one again for different work (another organization, action, actor or target) throws, so one customer never gets another's event back.
+A key is unique across the whole table and up to 255 characters long. Using one again for different work (another organization, action, actor, target or outcome) throws, so one customer never gets another's event back.
 
 To store many events in one insert, use `audit.logMany([event1, event2])`.
 
@@ -150,9 +150,17 @@ export const audit = opentrail({
 
 `mode: "hash"` stores a hash in place of the value, so the feed can show that a salary changed without showing it. Set [the secret](/docs/security#the-secret) with it: without one, the hash is plain SHA-256, and anyone who can read the log could find a short value by trying them all.
 
-**Hidden by default:** `password`, `passwd`, `pwd`, `passphrase`, `token`, `jwt`, `bearer`, `secret`, `apiKey`, `accessKey`, `privateKey`, `credential`, `authorization`, `cookie`, `sessionId`, `otp`, `pin`, `backupCode`, `recoveryCode`, `cardNumber`, `cvv`, `cvc`, `iban`, `ssn`, `connectionString`, `dsn`.
+**Hidden by default:**
 
-**How a key matches:** by its words, in any spelling. `accessToken`, `api_key`, `X-Api-Key` and `passwordHash` are hidden; `tokenizer` and `author` are not. Your keys work the same way: `salary` also hides `baseSalary` and `salary_amount`, but not `salaried`.
+- Passwords: `password`, `passwd`, `pwd`, `pass`, `dbPass`, `smtpPass`, `passcode`, `passphrase`
+- Tokens and keys: `token`, `jwt`, `bearer`, `secret`, `apiKey`, `accessKey`, `privateKey`, `signingKey`, `encryptionKey`, `credential`, `authorization`, `cookie`, `sessionId`
+- One-time codes: `otp`, `pin`, `mfaCode`, `verificationCode`, `securityCode`, `backupCode`, `recoveryCode`
+- Cards, accounts and ids: `cardNumber`, `creditCard`, `cvv`, `cvc`, `bankAccountNumber`, `routingNumber`, `iban`, `ssn`, `socialSecurity`
+- Databases: `connectionString`, `dsn`
+
+**How a key matches:** by its words, in any spelling. `accessToken`, `api_key`, `X-Api-Key`, `passwordHash` and `newpassword` are hidden; `tokenizer` and `author` are not. Your keys work the same way, in any language: `salary` also hides `baseSalary`, `salary_amount` and `basesalary`, but not `salaried`.
+
+**What stays readable:** `true` and `false` (`hasPassword: true`), and a number that counts tokens (`maxTokens: 4096`). Those are never a secret.
 
 Redaction goes by the key's name, not by what the value looks like, so don't put a secret under a harmless name like `note`.
 
@@ -180,6 +188,8 @@ Events come newest first. Combine any of these filters:
 | `traceId`                                 | Every event of one piece of work, across services                      |
 | `search: "inv-001"`                       | Text in the action, or in the actor's or target's id and name          |
 | `from`, `to`                              | A time range. `from` is included, `to` is not                          |
+
+If `organizationId` is `undefined`, for example because a session has no active organization, the call throws instead of reading everyone's events. Leave it out to read every organization.
 
 `audit.query()` reads **every** event and checks no permissions: use it in jobs and admin code. To read as the signed-in person, use [`audit.api.feed({ headers })`](/docs/feed#reading-on-the-server), which returns only what they may see.
 
@@ -223,9 +233,10 @@ Opentrail keeps IP addresses as they are. To keep less, set `ip` on `opentrail()
 
 ## Details
 
-- **Lengths:** `action`, `actor.id`, `actor.onBehalfOf`, `target.type`, `target.id` and `organizationId` can be up to 255 characters. Numeric ids are stored as text. `search` takes up to 100 characters.
+- **Lengths:** `action`, `actor.id`, `actor.onBehalfOf`, `target.type`, `target.id` and `organizationId` can be up to 255 characters. Ids can be numbers, such as a serial primary key: they are stored and found as text. `search` takes up to 100 characters.
+- **Values:** `changes` and `metadata` are stored as JSON. Dates, decimals and URLs are stored as they write themselves with `toJSON`, a `bigint` as text, a `Map` as an object, a `Set` as a list, bytes as base64, and an error as its name and message.
 - **Fields you may see on an event:** `fields` holds the columns [plugins](/docs/plugins) add. `erased` says a person the event names was [erased](/docs/personal-data). `context.contextHeader` says how a [context header](/docs/queues) from another process checked out.
-- **Events Opentrail logs itself**, which `strictActions` always accepts: `audit_log.exported` for each [download](/docs/retention#let-people-download-their-own-events), `audit_log.pruned`, `legal_hold.placed` and `legal_hold.released` from [retention](/docs/retention), and `personal_data.erased` from [erasure](/docs/personal-data).
+- **Events Opentrail logs itself**, which `strictActions` always accepts: `audit_log.exported` for each [download](/docs/retention#let-people-download-their-own-events), `audit_log.pruned`, `legal_hold.placed` and `legal_hold.released` from [retention](/docs/retention), `audit_log.late_accepted` from [accepting a late event](/docs/tamper-evident#accept-a-late-event), and `personal_data.erased` from [erasure](/docs/personal-data).
 - **Queries that run when awaited:** the `withContext` callback can return a Drizzle or Prisma query without awaiting it. `withContext` awaits it inside the context.
 - **Where context works:** it uses AsyncLocalStorage, so it follows `await` in Node, Bun, Deno, Next.js and Cloudflare Workers (with the `nodejs_als` or `nodejs_compat` flag).
 - **Idempotency keys and case:** keys compare exactly. A MySQL or SQL Server table without a binary collation may count `inv_abc` and `inv_ABC` as one key: then the second `log()` throws a `VALIDATION` error, instead of returning an event that wasn't stored. See [the duplicate guard](/docs/queues#the-duplicate-guard).
