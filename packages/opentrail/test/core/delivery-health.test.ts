@@ -136,6 +136,8 @@ describe("audit.deliveryHealth()", () => {
     const sink = definePlugin({
       id: "odd",
       sink: {
+        batchSize: 1,
+        retry: { base: "1m", max: "1m" },
         async send() {
           throw new Error(`bad byte \u0000 and ${"😀".slice(0, 1)}`);
         },
