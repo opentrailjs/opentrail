@@ -335,6 +335,49 @@ describe("opentrailTools (AI SDK)", () => {
     expect(call?.context?.traceId).toBe(inner?.context?.traceId);
   });
 
+  it("gives the model the last value of a stream that a plain function returns", async () => {
+    const audit = make();
+    async function* report(month: string) {
+      yield { status: "working" };
+      await audit.log({ action: "report.created", target: { type: "report", id: month } });
+      yield { status: "done", month };
+    }
+    const inputSchema = jsonSchema<{ month: string }>({
+      type: "object",
+      properties: { month: { type: "string" } },
+      required: ["month"],
+    });
+    for (const plain of [
+      tool({ inputSchema, execute: ({ month }) => report(month) }),
+      tool({ inputSchema, execute: async ({ month }) => report(month) }),
+    ]) {
+      const tools = opentrailTools(audit, { report: plain }, { agent: { id: "support-bot" } });
+      const result = await generateText({
+        model: toolCallModel("report", { month: "2026-11" }),
+        tools,
+        prompt: "Report",
+      });
+      // Without this the model got `{}`: the stream itself, as JSON.
+      expect(result.toolResults.map((r) => r.output)).toEqual([{ status: "done", month: "2026-11" }]);
+      const [inner, call] = (await events(audit)).slice(-2);
+      expect(inner).toMatchObject({ action: "report.created", actor: { type: "agent", id: "support-bot" } });
+      expect(call).toMatchObject({ action: "tool.called", outcome: "success", metadata: { tool: "report" } });
+      expect(call?.context?.traceId).toBe(inner?.context?.traceId);
+    }
+  });
+
+  it("logs a stream from a plain function that fails", async () => {
+    const audit = make();
+    async function* broken() {
+      yield 1;
+      throw new Error("Out of paper");
+    }
+    const tools = opentrailTools(audit, { report: { execute: () => broken() } }, { agent: bot });
+    await expect((tools.report.execute as unknown as () => Promise<unknown>)()).rejects.toThrow("Out of paper");
+    const [call] = await events(audit);
+    expect(call).toMatchObject({ outcome: "failure", metadata: { error: "Error" } });
+  });
+
   it("logs a streaming tool that fails", async () => {
     const audit = make();
     const tools = opentrailTools(
