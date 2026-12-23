@@ -207,6 +207,8 @@ describe("GET /feed", () => {
     ["limit=0", "limit"],
     ["from=yesterday", "from"],
     ["from=1", "from"],
+    ["from=2026-02-30", "from"],
+    ["to=2026-04-31T09:00:00Z", "to"],
     ["to=2026-12-01T09:00:00", "to"],
     [Array.from({ length: 51 }, (_, i) => `action=a.b${i}`).join("&"), "50 actions"],
     ["actorType=robot&actorId=x", "actorType"],
@@ -516,8 +518,9 @@ describe("per-user limit", () => {
         count: {
           path: "/count",
           async handler({ queryEvents, scope }) {
-            const { events } = await queryEvents({ actor: { id: "u_bob" }, limit: 100 });
-            return { count: events.length, scope };
+            const mine = await queryEvents({ limit: 100 });
+            const bobs = await queryEvents({ actor: { id: "u_bob" }, limit: 100 });
+            return { mine: mine.events.length, bobs: bobs.events.length, scope };
           },
         },
       },
@@ -525,7 +528,7 @@ describe("per-user limit", () => {
     const { audit } = setup({ authorize: () => ({ actorId: "u_alice", actorType: "user" }), plugins: [plugin] });
     await seed(audit);
     const body = await (await audit.handler(get("/api/audit/count"))).json();
-    expect(body).toEqual({ count: 2, scope: { actor: { id: "u_alice", type: "user" } } });
+    expect(body).toEqual({ mine: 2, bobs: 0, scope: { actor: { id: "u_alice", type: "user" } } });
   });
 });
 
@@ -581,6 +584,19 @@ describe("what was done on someone's behalf", () => {
     expect(paid.body?.events.map((e) => e.actor.id)).toEqual(["agent_1", "u_alice"]);
     expect((await feed(audit, "/api/audit/feed?actorId=u_bob")).status).toBe(403);
     expect((await feed(audit, "/api/audit/feed?onBehalfOf=u_bob")).body?.events).toEqual([]);
+  });
+
+  it("lets a request narrow the scope by the actor's type, or to what they did themselves", async () => {
+    const { audit } = await seeded(() => ({ actorId: "u_alice", includeOnBehalfOf: true }));
+    await audit.log({ action: "invoice.paid", actor: { type: "api_key", id: "u_alice" } });
+    const types = async (query: string) =>
+      (await feed(audit, `/api/audit/feed?actorId=u_alice${query}`)).body?.events.map((e) => e.actor.type);
+    expect(await types("&includeOnBehalfOf=false")).toEqual(["api_key", "user", "user"]);
+    expect(await types("&includeOnBehalfOf=false&actorType=api_key")).toEqual(["api_key"]);
+    const { audit: own } = await seeded(() => ({ actorId: "u_alice" }));
+    await own.log({ action: "invoice.paid", actor: { type: "api_key", id: "u_alice" } });
+    const { body } = await feed(own, "/api/audit/feed?actorId=u_alice&actorType=api_key");
+    expect(body?.events.map((e) => e.actor.type)).toEqual(["api_key"]);
   });
 
   it("doesn't let a request widen the scope with ?includeOnBehalfOf=", async () => {
