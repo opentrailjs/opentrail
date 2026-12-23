@@ -89,7 +89,16 @@ In another framework:
 
 </Step>
 
+<<<<<<< HEAD
 <Step>
+=======
+| Route                       | Returns                                         |
+| --------------------------- | ----------------------------------------------- |
+| `GET {basePath}/feed`       | `{ events, nextCursor, actions }`, newest first |
+| `GET {basePath}/events/:id` | One event, or 404                               |
+| `GET {basePath}/export`     | The events as a CSV or NDJSON file. See [Export](/docs/export) |
+| `GET {basePath}/actions`    | `{ actions }`: every action from `defineActions`, for a filter list |
+>>>>>>> origin/main
 
 ### Show it
 
@@ -99,8 +108,106 @@ import { ActivityFeed, createOpentrailClient } from "opentrail/react";
 
 const opentrailClient = createOpentrailClient({ baseURL: "/api/audit" });
 
+<<<<<<< HEAD
 export function Activity() {
   return <ActivityFeed client={opentrailClient} />;
+=======
+| Code | Status | When |
+| --- | --- | --- |
+| `INVALID_QUERY` | 400 | A filter that isn't valid. The message says which |
+| `INVALID_CURSOR` | 400 | A cursor that this feed didn't give |
+| `FORBIDDEN` | 403 | `authorize` refused the request |
+| `INVALID_ORIGIN`, `MISSING_OR_NULL_ORIGIN` | 403 | A request with cookies from another site. See [Requests from other sites](/docs/security#requests-from-other-sites) |
+| `NOT_FOUND` | 404 | No such route, or no such event |
+| `METHOD_NOT_ALLOWED` | 405 | A route that doesn't take this method |
+| `PAYLOAD_TOO_LARGE` | 413 | A body over the limit of [`toNodeHandler`](/docs/frameworks#express), 1 MB by default |
+| `TOO_MANY_REQUESTS` | 429 | The [rate limit](/docs/security#rate-limiting), with `Retry-After` |
+| `INTERNAL_ERROR` | 500 | Something failed while answering. The cause goes to your `logger` |
+
+Check `error.code`, not the message, which can say more than the one in `$ERROR_CODES`.
+
+## Who can read what
+
+The handler answers 403 to every request until you pass `authorize`. Your function sees the request and the query, and returns what this person may read:
+
+```ts
+opentrail({
+  // ...
+  authorize: async (request) => {
+    const member = await auth.api.getActiveMember({ headers: request.headers }).catch(() => null);
+    return member ? { organizationId: member.organizationId } : false;
+  },
+});
+```
+
+`getActiveMember` is Better Auth's: the person's row among the members of their active organization. With other auth, look the membership up yourself. The organization in a session isn't enough, because a session outlives a membership, and someone you removed could go on reading.
+
+| `authorize` returns                         | What happens                                                              |
+| ------------------------------------------- | ------------------------------------------------------------------------- |
+| `false`, `null`, nothing                    | 403                                                                       |
+| `{ organizationId }`                        | Every read is limited to that organization. A request for another one gets 403 |
+| `{ actorId }`                               | Every read is limited to that person's own events. A request for another actor gets 403 |
+| `{ actorId, actorType }`                    | The same, for one kind of actor, such as `"user"` or `"api_key"`          |
+| `{ actorId, includeOnBehalfOf: true }`      | That person's own events, and what an agent or an admin impersonating them did for them. `actorType` applies to their own |
+| `{ organizationId, actorId }`               | Both: that person's own events in that organization                       |
+| `organizationId` or `actorId` empty         | 403. A missing id never means "everyone"                                  |
+| `{}` or `{ all: false }`                    | 403. An empty scope never means "everyone"                                |
+| `{ all: true }`                             | Every event can be read. Only for an admin screen behind its own check    |
+| `true`                                      | 500, and a warning says to return `{ all: true }`                         |
+| anything else, such as a session object     | 403                                                                       |
+| an object with other keys                   | 500, and a warning is logged, so a typo never widens a read               |
+| `{ all: true }` with an id                  | 500, and a warning is logged                                              |
+| any of these with `viewer` or `hide`        | The same. `viewer` names who is reading, `hide` what they don't see       |
+| `hide` with a name it doesn't know          | 500, and a warning is logged, so a typo never shows a field               |
+| throws                                      | 500, with no details in the response                                      |
+
+`authorize` runs before anything else, so a refused caller gets 403 even when its query is bad, and only an allowed caller learns why a query is bad. Numeric ids are read as text.
+
+`viewer` is never a limit. It is the person reading, as an actor: `{ id, type?, name?, onBehalfOf? }`, with `type` `"user"` when left out. Each download from `/export` logs an `audit_log.exported` event with the viewer as its actor. See [downloads](/docs/export#let-people-download-their-own-events).
+
+## Hiding fields from some readers
+
+Not every reader needs every detail. `hide` leaves parts of each event out of what one reader gets, such as IP addresses for a support team, or salary changes for everyone but HR:
+
+```ts
+authorize: async (request) => {
+  const member = await auth.api.getActiveMember({ headers: request.headers }).catch(() => null);
+  if (!member) return false;
+  const hr = member.role === "hr";
+  return {
+    organizationId: member.organizationId,
+    hide: hr ? ["ip", "userAgent"] : ["ip", "userAgent", "changes.salary"],
+  };
+},
+```
+
+| `hide` takes                                   | Leaves out                                   |
+| ---------------------------------------------- | -------------------------------------------- |
+| `"ip"`, `"userAgent"`                          | That part of the request's context           |
+| `"changes"`, `"metadata"`, `"fields"`          | All of it                                    |
+| `"changes.salary"`, `"metadata.reason"`, ...   | One key. Everything after the first dot is the key |
+
+Every route leaves them out: the feed, one event, CSV and NDJSON downloads, and `queryEvents` in [plugin](/docs/plugins) routes. What is stored is untouched. A part that hiding leaves empty is dropped, so the explorer shows nothing for it. The download's `audit_log.exported` event lists what was hidden.
+
+Names can't be hidden: `search` matches actor and target names, so a reader could still find them out. To keep names from some readers, turn on [personal data](/docs/personal-data) instead.
+
+Asking for one event by id outside those limits returns 404, the same as an id that doesn't exist. The limits also apply to every route that [plugins](/docs/plugins) add.
+
+## Reading on the server
+
+`audit.api` calls the handler's routes from your server code, as the person in the headers would, as Better Auth's `auth.api` does. `authorize` decides the scope and what is hidden, exactly as for the feed:
+
+```tsx title="app/invoices/[id]/history.tsx"
+import { headers } from "next/headers";
+import { audit } from "@/lib/audit";
+
+export default async function History({ id }: { id: string }) {
+  const { events } = await audit.api.feed({
+    headers: await headers(),
+    query: { targetType: "invoice", targetId: id, limit: 20 },
+  });
+  return events.map((event) => <p key={event.id}>{event.action}</p>);
+>>>>>>> origin/main
 }
 ```
 
