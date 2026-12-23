@@ -1,6 +1,6 @@
 import { OpentrailError } from "../errors";
 import type { MaybePromise } from "../integrations";
-import type { LogInput, OpentrailOptions } from "../opentrail";
+import type { ContextResult, LogInput, OpentrailOptions } from "../opentrail";
 import type { Actor, RequestContext, Target } from "../types";
 
 /** The action recorded for a tool call, unless `action` says otherwise. */
@@ -21,7 +21,7 @@ const MAX_ERROR_LENGTH = 500;
 /** The part of an audit instance the agent helpers need. */
 export interface AgentAuditor {
   log(event: LogInput<OpentrailOptions, string>): Promise<unknown>;
-  withContext<T>(ctx: RequestContext, fn: () => T): T;
+  withContext<T>(ctx: RequestContext, fn: () => T): ContextResult<T>;
   context(): RequestContext | undefined;
   /** Where a failure to record a call is reported. Default `console`. */
   readonly options?: OpentrailOptions;
@@ -292,7 +292,8 @@ async function runToolCall<Extra, R>(
   const { ctx, finish } = await begin(audit, call, options, hooks);
   let result: Awaited<R>;
   try {
-    result = await audit.withContext(ctx, fn);
+    // Awaiting ContextResult<R> always gives Awaited<R>; TypeScript can't follow the conditional type.
+    result = (await audit.withContext(ctx, fn)) as Awaited<R>;
   } catch (error) {
     await finish({ outcome: "failure", error });
     throw error;

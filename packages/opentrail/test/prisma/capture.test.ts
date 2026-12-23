@@ -177,6 +177,15 @@ for (const target of testDatabases) {
       expect(event?.organizationId).toBe("org_1");
     });
 
+    it("takes the context for a query the callback returns without awaiting it", async () => {
+      await audit.withContext({ actor: { type: "user", id: "user_1" }, organizationId: "org_1" }, () =>
+        db.invoice.create({ data: newInvoice() }),
+      );
+      const [event] = await all();
+      expect(event?.actor).toEqual({ type: "user", id: "user_1" });
+      expect(event?.organizationId).toBe("org_1");
+    });
+
     it("leaves models that are not listed alone", async () => {
       await db.note.create({ data: { body: "hello" } });
       await db.note.updateMany({ data: { body: "bye" } });
