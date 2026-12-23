@@ -11,6 +11,8 @@ Who changed what, when, and from where.
 
 [Documentation](https://opentrail.dev/docs) · [Installation](https://opentrail.dev/docs/installation) · [Examples](#examples) · [Roadmap](https://opentrail.dev/docs/roadmap)
 
+<img src="apps/docs/public/og.png" alt="Opentrail's activity feed: Abebe changed amount on INV-001 from 100 to 120" width="800">
+
 </div>
 
 Sooner or later someone asks "who changed this?": a customer, your support team, or an auditor. Most teams answer with an `audit_log` table they build themselves, and then have to add everything around it: values before and after, no passwords in the log, a page customers can read, proof that nobody edited it.

@@ -8,6 +8,8 @@
 
 [Documentation](https://opentrail.dev/docs) · [Installation](https://opentrail.dev/docs/installation) · [GitHub](https://github.com/opentrailjs/opentrail) · [Examples](https://github.com/opentrailjs/opentrail/tree/main/examples)
 
+![Opentrail's activity feed: Abebe changed amount on INV-001 from 100 to 120](https://opentrail.dev/og.png)
+
 Opentrail is a library, not a service. It runs inside your app and writes to the database you already have: Postgres, MySQL, SQLite or SQL Server, with Drizzle, Prisma or Kysely.
 
 - Records inserts, updates and deletes with the values before and after, with Drizzle and Prisma
