@@ -3,6 +3,15 @@ import type { ColumnNames } from "./schema";
 /** Who did it. */
 export type ActorType = "user" | "system" | "api_key" | "agent";
 
+/** An id as your database gives it. Numbers, such as a serial primary key, are stored as text. */
+export type Id = string | number | bigint;
+
+/** An `Actor` as you pass it in. */
+export type ActorInput = Omit<Actor, "id" | "onBehalfOf"> & { id: Id; onBehalfOf?: Id };
+
+/** A `Target` as you pass it in. */
+export type TargetInput<T extends string = string> = Omit<Target<T>, "id"> & { id: Id };
+
 export interface Actor {
   type: ActorType;
   id: string;
@@ -246,6 +255,12 @@ export interface RowReadOptions {
   /** By primary key. Default `"asc"`. */
   order?: "asc" | "desc";
 }
+
+/** A `RequestContext` as you pass it to `withContext`. */
+export type RequestContextInput = Omit<RequestContext, "actor" | "organizationId"> & {
+  actor?: ActorInput;
+  organizationId?: Id;
+};
 
 /** What `withContext` holds for the length of a request or job. */
 export interface RequestContext {

@@ -127,4 +127,21 @@ describe("withOpentrail", () => {
     const res = await POST(request({ "x-user": "u9", "user-agent": "next" }), { params: { id: "inv_1" } });
     expect(await res.json()).toEqual({ actor: "u9", ua: "next", method: "POST" });
   });
+
+  it("takes a handler that reads Next's NextRequest, and ids that are numbers", async () => {
+    class NextRequest extends Request {
+      nextUrl = new URL(this.url);
+    }
+    const audit = opentrail({ database: memoryAdapter() });
+    const POST = withOpentrail(
+      audit,
+      async (req: NextRequest) => {
+        const e = await audit.log({ action: "invoice.updated", target: { type: "invoice", id: 7 } });
+        return Response.json({ path: req.nextUrl.pathname, actor: e?.actor.id, org: e?.organizationId });
+      },
+      { getActor: () => ({ type: "user", id: 42 }), getOrganizationId: () => 9n },
+    );
+    const res = await POST(new NextRequest("https://app.test/api/invoices", { method: "POST" }));
+    expect(await res.json()).toEqual({ path: "/api/invoices", actor: "42", org: "9" });
+  });
 });

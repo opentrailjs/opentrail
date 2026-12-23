@@ -12,7 +12,7 @@ import { BASE_ERROR_CODES } from "./error-codes";
 type CheckpointPrune = Pick<ReturnType<typeof import("./checkpoint").createCheckpoints>, "prune">;
 
 import { type CheckpointOptions, resolveCheckpointOptions } from "./checkpoint-config";
-import { createContextStore } from "./context";
+import { asId, createContextStore, toActor } from "./context";
 import { decodeCursor, encodeCursor } from "./cursor";
 import {
   createDelivery,
@@ -79,6 +79,7 @@ import { fromStoredEvent, toStoredEvent } from "./stored";
 import { storableValue } from "./text";
 import type {
   Actor,
+  ActorInput,
   ActorType,
   AdapterQueryResult,
   AuditEvent,
@@ -86,12 +87,14 @@ import type {
   ContextHeaderStatus,
   EventContext,
   FieldValue,
+  Id,
   NormalizedQuery,
   OpentrailAdapter,
   Outcome,
   RequestContext,
+  RequestContextInput,
   StoredEvent,
-  Target,
+  TargetInput,
 } from "./types";
 import { plainCopy } from "./values";
 
@@ -228,19 +231,19 @@ export type ActionName<O> = (keyof ActionsOf<O> & string) | (StrictOf<O> extends
 
 type TargetFor<O, A extends string> = A extends keyof ActionsOf<O>
   ? ActionsOf<O>[A] extends { target: infer T extends string }
-    ? { target: Target<T> }
-    : { target?: Target }
-  : { target?: Target };
+    ? { target: TargetInput<T> }
+    : { target?: TargetInput }
+  : { target?: TargetInput };
 
 /** What `audit.log()` takes. Fields left out come from the current context. */
 export type LogInput<O, A extends string> = {
   action: A;
   outcome?: Outcome;
   /** Defaults to the context actor, then to `{ type: "system", id: "system" }`. */
-  actor?: Actor;
+  actor?: ActorInput;
   changes?: Changes;
   context?: EventContext;
-  organizationId?: string;
+  organizationId?: Id;
   metadata?: Record<string, unknown>;
   /** Values for the extra columns that plugins add with `schema`. */
   fields?: Record<string, FieldValue>;
@@ -267,17 +270,17 @@ type AnyLogInput<O> =
 export type ContextResult<T> = T extends Promise<unknown> ? T : T extends PromiseLike<infer U> ? Promise<U> : T;
 
 export interface QueryInput<A extends string = string> {
-  target?: { type: string; id: string };
+  target?: { type: string; id: Id };
   /**
    * What one actor did. With `includeOnBehalfOf`, also what others did for
    * them, with this id as `actor.onBehalfOf`: an agent, or an admin
    * impersonating them. `type` applies to what they did themselves.
    */
-  actor?: { id: string; type?: ActorType; includeOnBehalfOf?: boolean };
+  actor?: { id: Id; type?: ActorType; includeOnBehalfOf?: boolean };
   /** What actors did for this person: events with it as `actor.onBehalfOf`. */
-  onBehalfOf?: string;
+  onBehalfOf?: Id;
   action?: A | A[];
-  organizationId?: string;
+  organizationId?: Id;
   /** Every event of one piece of work: an API call and the queue jobs it started. */
   traceId?: string;
   /** Only successes, or only failures. */
@@ -328,7 +331,7 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
    * runs only when awaited, so it is awaited inside the context and you get
    * back a promise of its result.
    */
-  withContext<T>(ctx: RequestContext, fn: () => T): ContextResult<T>;
+  withContext<T>(ctx: RequestContextInput, fn: () => T): ContextResult<T>;
   /** Reads the current context. */
   context(): RequestContext | undefined;
   /**
@@ -609,11 +612,6 @@ function snapshot<T extends LogInput<OpentrailOptions, string>>(input: T): T {
   return copy;
 }
 
-/** Numeric ids, such as a serial or bigint primary key, are stored as text. */
-function asId<T>(value: T): T {
-  return (typeof value === "number" || typeof value === "bigint" ? String(value) : value) as T;
-}
-
 const keyReused = () =>
   new OpentrailError(
     "VALIDATION",
@@ -737,11 +735,9 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       occurredAt: new Date(ms),
       action: input.action,
       outcome: input.outcome ?? "success",
-      actor: { ...(input.actor ?? ctx?.actor ?? SYSTEM_ACTOR) },
+      actor: toActor(input.actor ?? ctx?.actor ?? SYSTEM_ACTOR),
       schemaVersion: 1,
     };
-    event.actor.id = asId(event.actor.id);
-    if (event.actor.onBehalfOf !== undefined) event.actor.onBehalfOf = asId(event.actor.onBehalfOf);
     if (input.target) event.target = { ...input.target, id: asId(input.target.id) };
     if (input.changes) event.changes = input.changes;
     if (context) event.context = context;
@@ -934,13 +930,15 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     if (!Number.isInteger(limit) || limit < 1) bad("limit must be a whole number of at least 1.");
     const out: NormalizedQuery = { limit: Math.min(limit, MAX_LIMIT) };
     if (q.target) {
-      if (!isNonEmptyString(q.target.type) || !isNonEmptyString(q.target.id)) bad("target needs a type and an id.");
+      const id = asId(q.target.id);
+      if (!isNonEmptyString(q.target.type) || !isNonEmptyString(id)) bad("target needs a type and an id.");
       out.targetType = q.target.type;
-      out.targetId = q.target.id;
+      out.targetId = id;
     }
     if (q.actor) {
-      if (!isNonEmptyString(q.actor.id)) bad("actor needs an id.");
-      out.actorId = q.actor.id;
+      const id = asId(q.actor.id);
+      if (!isNonEmptyString(id)) bad("actor needs an id.");
+      out.actorId = id;
       if (q.actor.type !== undefined) out.actorType = q.actor.type;
     }
     if (q.action !== undefined) {
@@ -949,13 +947,14 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       out.actions = actions;
     }
     if (q.onBehalfOf !== undefined) {
-      if (!isNonEmptyString(q.onBehalfOf)) bad("onBehalfOf must be a non-empty string.");
-      out.onBehalfOf = q.onBehalfOf;
+      const id = asId(q.onBehalfOf);
+      if (!isNonEmptyString(id)) bad("onBehalfOf must be a non-empty string.");
+      out.onBehalfOf = id;
     }
     if (q.actor?.includeOnBehalfOf !== undefined && typeof q.actor.includeOnBehalfOf !== "boolean") {
       bad("actor.includeOnBehalfOf must be true or false.");
     }
-    if (q.organizationId !== undefined) out.organizationId = q.organizationId;
+    if (q.organizationId !== undefined) out.organizationId = asId(q.organizationId);
     if (q.traceId !== undefined) {
       if (!isNonEmptyString(q.traceId)) bad("traceId must be a non-empty string.");
       out.traceId = q.traceId;
@@ -1172,7 +1171,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       const row = await adapter.get(id);
       return row ? ((await readable([fromStoredEvent<ActionName<O>>(row)]))[0] ?? null) : null;
     },
-    withContext: <T>(ctx: RequestContext, fn: () => T) =>
+    withContext: <T>(ctx: RequestContextInput, fn: () => T) =>
       store.run(ctx, () => {
         const result = fn();
         // A Drizzle or Prisma query runs only when awaited. Awaited after run() returns, it

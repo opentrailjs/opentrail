@@ -36,7 +36,7 @@ interface AuditEvent {
 
 Names (`actor.name`, `target.name`) are kept as they were when the event happened, so the log still reads right after someone renames an invoice or a user changes their name.
 
-- `action`, `actor.id`, `actor.onBehalfOf`, `target.type`, `target.id` and `organizationId` can be up to 255 characters. Numeric ids are stored as text.
+- `action`, `actor.id`, `actor.onBehalfOf`, `target.type`, `target.id` and `organizationId` can be up to 255 characters. Ids can be numbers, such as a serial primary key: `log`, `query` and `withContext` read them as text.
 - `changes` and `metadata` are stored as JSON. Dates, decimals and URLs are stored as they write themselves with `toJSON`, a `bigint` as text, a `Map` as an object, a `Set` as a list, bytes as base64, and an error as its name and message.
 - `fields` holds the values of extra columns that [plugins](/docs/plugins) add.
 - `erased` is set when [personal data](/docs/personal-data) is on and a person the event names was erased. Ids stay; names, IP and user agent, or the target's details, are gone.
