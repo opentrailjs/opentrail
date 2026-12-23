@@ -17,6 +17,7 @@ export {
   type CheckpointOptions,
   checkpointTable,
   DEFAULT_CHECKPOINT_TABLE,
+  LATE_ACTION,
 } from "./checkpoint-config";
 export { mergeContext } from "./context";
 export { decodeCursor, encodeCursor } from "./cursor";
