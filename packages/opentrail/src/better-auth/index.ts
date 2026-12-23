@@ -249,6 +249,12 @@ const SIGN_IN_PATHS = new Set([
 
 const VERIFY_EMAIL_PATHS = new Set(["/verify-email", "/email-otp/verify-email"]);
 
+/** Routes that set a new password for someone signed out: with a link, or a code by email or phone. */
+const RESET_PASSWORD_PATHS = new Set(["/reset-password", "/email-otp/reset-password", "/phone-number/reset-password"]);
+
+/** Routes where someone signed in changes their own email. */
+const CHANGE_EMAIL_PATHS = new Set(["/change-email", "/email-otp/change-email"]);
+
 /** The admin plugin's routes that change a user: what changed is read before and after. */
 const ADMIN_USER_PATHS = new Set(["/admin/set-role", "/admin/update-user", "/admin/ban-user", "/admin/unban-user"]);
 
@@ -463,6 +469,20 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
     }
   }
 
+  /** The person a request without a session names, by the email or phone number in its body. */
+  async function userByLogin(ctx: Ctx, body: { email?: unknown; phoneNumber?: unknown }): Promise<UserLike | null> {
+    try {
+      if (typeof body.email === "string") {
+        return (await ctx.context.internalAdapter.findUserByEmail(body.email.toLowerCase()))?.user ?? null;
+      }
+      if (typeof body.phoneNumber !== "string") return null;
+      const where = [{ field: "phoneNumber", value: body.phoneNumber }];
+      return (await ctx.context.adapter.findOne({ model: "user", where })) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   async function findMember(ctx: Ctx, memberId: unknown): Promise<MemberLike | null> {
     if (typeof memberId !== "string") return null;
     try {
@@ -657,7 +677,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
               update: {
                 async after(user: UserLike, ctx: Ctx | null) {
                   if (!ctx) return;
-                  // A new email, from /change-email or the link that confirms it.
+                  // A new email, from the routes that change it or the link that confirms it.
                   const from = pending.get(ctx.context)?.email;
                   if (from && from.userId === user.id && user.email && user.email !== from.before) {
                     const session = currentSession(ctx);
@@ -776,7 +796,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
         },
         {
           // Keep the old email: the user is changed before the after hook runs.
-          matcher: (ctx: Ctx) => ctx?.path === "/change-email",
+          matcher: (ctx: Ctx) => CHANGE_EMAIL_PATHS.has(ctx?.path),
           handler: createAuthMiddleware(async (ctx) => {
             if (!enabled("user.email_changed")) return;
             const session = await readSession(ctx);
@@ -860,11 +880,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
             if (before?.signedInAs) return;
             const body = (ctx.body ?? {}) as { email?: unknown };
             const email = typeof body.email === "string" ? body.email : undefined;
-            let user: UserLike | null = before?.signingIn ?? null;
-            if (!user && email) {
-              const found = await ctx.context.internalAdapter.findUserByEmail(email).catch(() => null);
-              user = (found?.user as UserLike | undefined) ?? null;
-            }
+            const user = before?.signingIn ?? (email ? await userByLogin(ctx, { email }) : null);
             // No password or other secret from the body is ever recorded.
             await record(ctx, "user.signed_in", {
               outcome: "failure",
@@ -1051,11 +1067,14 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
           }),
         },
         {
-          matcher: (ctx: Ctx) => ctx?.path === "/reset-password",
+          matcher: (ctx: Ctx) => RESET_PASSWORD_PATHS.has(ctx?.path),
           handler: createAuthMiddleware(async (ctx) => {
+            if (!succeeded(ctx) || !enabled("user.password_reset")) return;
             const userId = pending.get(ctx.context)?.userId;
-            if (!succeeded(ctx) || !userId) return;
-            const user = (await findUser(ctx, userId)) ?? { id: userId };
+            const user = userId
+              ? ((await findUser(ctx, userId)) ?? { id: userId })
+              : await userByLogin(ctx, ctx.body ?? {});
+            if (!user) return;
             await record(ctx, "user.password_reset", { actor: userActor(user), target: userTarget(user) });
           }),
         },

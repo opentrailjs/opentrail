@@ -1,9 +1,10 @@
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { apiKey } from "@better-auth/api-key";
 import { passkey } from "@better-auth/passkey";
+import type { BetterAuthPlugin } from "better-auth";
 import { createAuthEndpoint } from "better-auth/api";
 import { setSessionCookie } from "better-auth/cookies";
-import { deviceAuthorization } from "better-auth/plugins";
+import { deviceAuthorization, emailOTP, phoneNumber } from "better-auth/plugins";
 import { getTestInstance } from "better-auth/test";
 import { describe, expect, it, vi } from "vitest";
 import { type AuthAction, authActions, opentrailAudit } from "../../src/better-auth";
@@ -31,7 +32,7 @@ interface PasskeyApi {
   deletePasskey(input: { headers: Headers; body: { id: string } }): Promise<unknown>;
 }
 
-async function setup() {
+async function setup(more: BetterAuthPlugin[] = []) {
   // strictActions proves every event the plugin writes is one it declares.
   const audit = opentrail({
     database: memoryAdapter(),
@@ -46,7 +47,7 @@ async function setup() {
       socialProviders: { google: { clientId: "test", clientSecret: "test", verifyIdToken: async () => true } },
       // Signing in through Google with a verified account's email links to that account.
       account: { accountLinking: { trustedProviders: ["google"] } },
-      plugins: [passkey({ rpID: "localhost", origin: ORIGIN }), apiKey(), opentrailAudit({ audit })],
+      plugins: [passkey({ rpID: "localhost", origin: ORIGIN }), apiKey(), ...more, opentrailAudit({ audit })],
     },
     { disableTestUser: true },
   );
@@ -240,6 +241,72 @@ describe("API keys", () => {
     ]);
     const everything = (await t.audit.query({ limit: 100 })).events;
     expect(JSON.stringify(everything)).not.toContain(created.key);
+  });
+});
+
+describe("codes by email and phone", () => {
+  const PHONE = "+251911000000";
+  async function withCodes() {
+    const codes: string[] = [];
+    const t = await setup([
+      emailOTP({
+        sendVerificationOTP: async ({ otp }) => void codes.push(otp),
+        changeEmail: { enabled: true },
+      }),
+      phoneNumber({
+        sendOTP: ({ code }) => void codes.push(code),
+        sendPasswordResetOTP: ({ code }) => void codes.push(code),
+      }),
+    ]);
+    const post = (path: string, body: unknown, headers = new Headers()) => {
+      headers.set("content-type", "application/json");
+      headers.set("origin", ORIGIN);
+      return t.auth.handler(
+        new Request(`${ORIGIN}/api/auth${path}`, { method: "POST", headers, body: JSON.stringify(body) }),
+      );
+    };
+    return { ...t, post, lastCode: () => codes.at(-1) as string };
+  }
+
+  it("records a password reset with a code by email", async () => {
+    const t = await withCodes();
+    const { id } = await t.person("abebe@example.com", "Abebe");
+    await t.post("/email-otp/request-password-reset", { email: "abebe@example.com" });
+    const body = { email: "Abebe@example.com", password: "a brand new password" };
+    expect((await t.post("/email-otp/reset-password", { ...body, otp: "000000x" })).status).toBe(400);
+    expect(await t.all("user.password_reset")).toEqual([]);
+    expect((await t.post("/email-otp/reset-password", { ...body, otp: t.lastCode() })).status).toBe(200);
+    expect(await t.all("user.password_reset")).toMatchObject([
+      { actor: { type: "user", id, name: "Abebe" }, target: { type: "user", id, name: "Abebe" } },
+    ]);
+    expect(JSON.stringify(await t.all("user.password_reset"))).not.toContain("brand new");
+  });
+
+  it("records a password reset with a code by phone", async () => {
+    const t = await withCodes();
+    const { id, headers } = await t.person("abebe@example.com", "Abebe");
+    await t.post("/phone-number/send-otp", { phoneNumber: PHONE });
+    const verify = { phoneNumber: PHONE, code: t.lastCode(), updatePhoneNumber: true };
+    expect((await t.post("/phone-number/verify", verify, headers)).status).toBe(200);
+    await t.post("/phone-number/request-password-reset", { phoneNumber: PHONE });
+    const reset = { phoneNumber: PHONE, otp: t.lastCode(), newPassword: "a brand new password" };
+    expect((await t.post("/phone-number/reset-password", reset)).status).toBe(200);
+    expect(await t.all("user.password_reset")).toMatchObject([{ actor: { id, name: "Abebe" }, target: { id } }]);
+  });
+
+  it("records an email changed with a code", async () => {
+    const t = await withCodes();
+    const { id, headers } = await t.person("abebe@example.com", "Abebe");
+    await t.post("/email-otp/request-email-change", { newEmail: "abebe@new.example.com" }, headers);
+    const change = { newEmail: "abebe@new.example.com", otp: t.lastCode() };
+    expect((await t.post("/email-otp/change-email", change, headers)).status).toBe(200);
+    expect(await t.all("user.email_changed")).toMatchObject([
+      {
+        actor: { id },
+        target: { id },
+        changes: { email: { before: "abebe@example.com", after: "abebe@new.example.com" } },
+      },
+    ]);
   });
 });
 
