@@ -3,6 +3,18 @@ import type { ActionMap, ActionsResponse, ActorType, AuditEvent, FeedResponse, O
 import type { PluginEndpointsOf } from "../plugin";
 
 export type { ActionMap, AuditEvent, Changes } from "../index";
+export {
+  actorName,
+  type DescribeOptions,
+  describeEvent,
+  formatEvent,
+  formatValue,
+  humanize,
+  relativeTime,
+  type Segment,
+  targetName,
+} from "../react/format";
+export { type ActivityGroup, groupByTrace } from "../react/trace";
 
 type MaybePromise<T> = T | Promise<T>;
 
