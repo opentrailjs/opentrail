@@ -1,0 +1,307 @@
+---
+title: Basic usage
+description: Record events, say who did them, capture row changes, and show the feed.
+icon: Play
+---
+
+This page uses the `audit` instance and the client from [Installation](/docs/installation).
+
+## Log an event
+
+Call `audit.log` from your server code when something happens:
+
+```ts title="app/invoices/send.ts"
+import { audit } from "@/lib/audit";
+
+await audit.log({
+  action: "invoice.sent",
+  actor: { type: "user", id: user.id, name: user.name },
+  target: { type: "invoice", id: invoice.id, name: invoice.number },
+  organizationId: user.organizationId,
+  metadata: { to: customer.email },
+});
+```
+
+- `actor` is who did it: a `user`, a `system` job, an `api_key` or an `agent`.
+- `target` is the record it happened to. Its `name` is kept as it was, so the log still reads right after the invoice is renamed.
+- `organizationId` is the team or tenant it belongs to. The feed is limited by it.
+- `changes` holds before and after values, such as `{ amount: { before: 100, after: 120 } }`.
+
+Passwords, tokens and keys like `apiKey` or `cardNumber` are stored as `"[REDACTED]"`, at any depth, even when you pass them by mistake. See [Redaction](/docs/concepts#redaction).
+
+### In the same transaction
+
+Pass the transaction, so the change and its event are saved together or not at all:
+
+<Tabs groupId="orm" persist items={["Drizzle", "Prisma", "Kysely"]}>
+
+<Tab value="Drizzle">
+
+```ts
+await db.transaction(async (tx) => {
+  await tx.update(invoices).set({ status: "sent" }).where(eq(invoices.id, id));
+  await audit.log({ action: "invoice.sent", target: { type: "invoice", id } }, { tx });
+});
+```
+
+</Tab>
+
+<Tab value="Prisma">
+
+```ts
+await prisma.$transaction(async (tx) => {
+  await tx.invoice.update({ where: { id }, data: { status: "sent" } });
+  await audit.log({ action: "invoice.sent", target: { type: "invoice", id } }, { tx });
+});
+```
+
+</Tab>
+
+<Tab value="Kysely">
+
+```ts
+await db.transaction().execute(async (tx) => {
+  await tx.updateTable("invoices").set({ status: "sent" }).where("id", "=", id).execute();
+  await audit.log({ action: "invoice.sent", target: { type: "invoice", id } }, { tx });
+});
+```
+
+</Tab>
+
+</Tabs>
+
+## Say who is acting
+
+Passing the actor to every call gets old. Set it once for each request instead: every event inside it gets the actor, the organization, the IP address, the user agent and the request id. That includes the events recorded for you below.
+
+<Tabs groupId="framework" persist items={["Next.js", "Express", "Fastify", "Hono", "NestJS", "Other"]}>
+
+<Tab value="Next.js">
+
+In a server action, wrap the work in `audit.withContext`:
+
+```ts title="app/invoices/actions.ts"
+"use server";
+import { headers } from "next/headers";
+import { headersContext } from "opentrail";
+import { audit } from "@/lib/audit";
+
+export async function sendInvoice(id: string) {
+  const user = await requireUser(); // your session lookup
+  await audit.withContext(
+    {
+      ...headersContext(await headers()), // IP, user agent, request id
+      actor: { type: "user", id: user.id, name: user.name },
+      organizationId: user.organizationId,
+    },
+    () => markSent(id),
+  );
+}
+```
+
+In a route handler, `withOpentrail` does it for you. With Better Auth, `betterAuthContext(auth)` reads the session:
+
+```ts title="app/api/invoices/[id]/route.ts"
+import { betterAuthContext } from "opentrail/better-auth";
+import { withOpentrail } from "opentrail/next";
+import { audit } from "@/lib/audit";
+import { auth } from "@/lib/auth";
+
+export const PATCH = withOpentrail(audit, updateInvoice, betterAuthContext(auth));
+```
+
+</Tab>
+
+<Tab value="Express">
+
+Add the middleware after your auth middleware, so it can read the user:
+
+```ts title="server.ts"
+import { opentrailExpress } from "opentrail/express";
+
+app.use(
+  opentrailExpress(audit, {
+    getActor: (req) => (req.user ? { type: "user", id: req.user.id, name: req.user.name } : null),
+    getOrganizationId: (req) => req.user?.organizationId,
+  }),
+);
+```
+
+</Tab>
+
+<Tab value="Fastify">
+
+Register the plugin after your auth hooks:
+
+```ts title="server.ts"
+import { opentrailFastify } from "opentrail/fastify";
+
+await app.register(
+  opentrailFastify(audit, {
+    getActor: (request) => (request.user ? { type: "user", id: request.user.id } : null),
+  }),
+);
+```
+
+</Tab>
+
+<Tab value="Hono">
+
+```ts title="src/index.ts"
+import { opentrailHono } from "opentrail/hono";
+
+app.use(
+  opentrailHono(audit, {
+    getActor: (c) => (c.get("user") ? { type: "user", id: c.get("user").id } : null),
+    getOrganizationId: (c) => c.get("user")?.organizationId,
+  }),
+);
+```
+
+</Tab>
+
+<Tab value="NestJS">
+
+```ts title="main.ts"
+import { OpentrailInterceptor } from "opentrail/nestjs";
+
+app.useGlobalInterceptors(
+  new OpentrailInterceptor(audit, {
+    getActor: (req) => (req.user ? { type: "user", id: req.user.id } : null),
+  }),
+);
+```
+
+</Tab>
+
+<Tab value="Other">
+
+```ts
+import { requestContext } from "opentrail";
+
+// A request
+await audit.withContext({ ...requestContext(request), actor }, () => handle(request));
+
+// A background job
+await audit.withContext({ actor: { type: "system", id: "billing-job" } }, () => runBilling());
+```
+
+</Tab>
+
+</Tabs>
+
+See [Frameworks](/docs/frameworks) for tRPC, client IPs behind a proxy, and more.
+
+## Record changes automatically
+
+Instead of logging each change yourself, let Opentrail record every insert, update and delete on the tables you list, with the fields that changed:
+
+<Tabs groupId="orm" persist items={["Drizzle", "Prisma", "Kysely"]}>
+
+<Tab value="Drizzle">
+
+```ts title="lib/audit.ts"
+import { withAudit } from "opentrail/drizzle";
+
+// Use this db for the writes you want recorded.
+export const auditedDb = withAudit(db, audit, {
+  tables: { invoices: { ignore: ["updatedAt"], name: (row) => String(row.number) } },
+});
+```
+
+```ts
+await auditedDb.update(invoices).set({ amount: 120 }).where(eq(invoices.id, "inv_1"));
+// → invoice.updated, changes { amount: { before: 100, after: 120 } }
+```
+
+See [Drizzle](/docs/drizzle#record-changes-automatically).
+
+</Tab>
+
+<Tab value="Prisma">
+
+```ts title="lib/db.ts"
+import { opentrailExtension } from "opentrail/prisma";
+
+// Use this client for the writes you want recorded.
+export const db = prisma.$extends(
+  opentrailExtension(audit, {
+    models: { Invoice: { ignore: ["updatedAt"], name: (row) => String(row.number) } },
+  }),
+);
+```
+
+```ts
+await db.invoice.update({ where: { id: "inv_1" }, data: { amount: 120 } });
+// → invoice.updated, changes { amount: { before: 100, after: 120 } }
+```
+
+See [Prisma](/docs/prisma#record-changes-automatically).
+
+</Tab>
+
+<Tab value="Kysely">
+
+Kysely has no hooks, so nothing is recorded automatically. Log each change with `audit.log`, in the same transaction, and say what changed with `changes`.
+
+</Tab>
+
+</Tabs>
+
+Actions are `invoice.created`, `invoice.updated` and `invoice.deleted`, one event per row. `ignore` leaves out fields that change on every write, and `name` gives the feed a readable name for the row.
+
+## Show the feed
+
+`ActivityFeed` reads the feed with your client and renders it as sentences: "Abebe changed amount from 100 to 120".
+
+```tsx title="components/invoice-history.tsx"
+"use client";
+import { ActivityFeed } from "opentrail/react";
+import { opentrailClient } from "@/lib/audit-client";
+
+export function InvoiceHistory({ id }: { id: string }) {
+  return <ActivityFeed client={opentrailClient} target={{ type: "invoice", id }} />;
+}
+```
+
+Leave out `target` for the whole organization's activity. The markup is plain HTML with `data-opentrail` attributes, so you can style it with CSS or Tailwind. See [React](/docs/react).
+
+If your app uses shadcn/ui, copy in a styled feed instead and change it as you like:
+
+<Run download command="shadcn@latest add https://opentrail.dev/r/activity-feed.json" />
+
+It lands in `components/activity-feed.tsx` and takes the same props as `ActivityFeed`.
+
+## Read on the server
+
+`audit.api` reads the feed from your server code as the signed-in person, with the same `authorize`:
+
+```tsx title="app/invoices/[id]/history.tsx"
+import { headers } from "next/headers";
+import { audit } from "@/lib/audit";
+
+export async function History({ id }: { id: string }) {
+  const { events } = await audit.api.feed({
+    headers: await headers(),
+    query: { targetType: "invoice", targetId: id, limit: 20 },
+  });
+  return (
+    <ul>
+      {events.map((event) => (
+        <li key={event.id}>{event.action}</li>
+      ))}
+    </ul>
+  );
+}
+```
+
+In code that decides access itself, such as a job or an admin script, `audit.query()` reads every event with no `authorize`. See [Reading on the server](/docs/feed#reading-on-the-server).
+
+## Next steps
+
+- [Better Auth](/docs/better-auth): record sign-ins, sessions and team changes with no code in your routes.
+- [Log explorer](/docs/explorer): search, filter and download, for admins and your customers.
+- [Tamper-evident log](/docs/tamper-evident): prove nobody edited the log.
+- [Retention](/docs/retention): keep events as long as you must, and remove them after.
+- [Delivery](/docs/delivery): send events to Datadog, Splunk, S3, a webhook, Kafka or RabbitMQ.
+- [Security](/docs/security): what Opentrail protects by default, and what is up to you.

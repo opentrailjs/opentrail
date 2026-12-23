@@ -1,166 +1,277 @@
 ---
 title: Installation
-description: From npm i opentrail to a working activity feed in a Next.js app with Drizzle.
+description: Add Opentrail to your project, from the package to a feed your users can read.
 icon: Download
 ---
 
-This guide uses Next.js, Drizzle and SQLite, the same stack as the [invoices example](https://github.com/opentrailjs/opentrail/tree/main/examples/next-drizzle-better-auth). For Prisma, Hono or Better Auth, the steps are the same with the pieces from [Prisma](/docs/prisma), [Frameworks](/docs/frameworks) and [Better Auth](/docs/better-auth).
-
-You need Node 22 or later.
+You need Node 22 or later, and a database your app already uses through Drizzle, Prisma or Kysely.
 
 <Steps>
 
 <Step>
 
-### Install
+### Install the package
 
-<Install packages="opentrail drizzle-orm @libsql/client" />
+Add Opentrail to your project:
 
-`@libsql/client` is the SQLite driver this guide uses: with Postgres, install `pg` or `postgres`, and with MySQL, `mysql2`. Drizzle also needs `drizzle-kit`, as a dev dependency, to create migrations:
+<Install packages="opentrail" />
 
-<Install packages="drizzle-kit" dev />
-
-One package holds everything. Drizzle, React and Better Auth are peer dependencies, so you use the versions your app already has.
+One package holds everything. Your ORM, React, Better Auth and your framework are peer dependencies, so Opentrail uses the versions your app already has. If your client and server are separate projects, install it in both.
 
 </Step>
 
 <Step>
 
-### Set the secret
+### Set the environment variable
 
-Checkpoints, personal data encryption, queue context headers and hashed values need a secret. Make one and add it to your `.env`:
+Create a `.env` file in the root of your project, or open the one you have, and add a secret. It must be at least 32 characters. Click the button to make one, or run `npx opentrail secret`:
 
-<Run command="opentrail secret" />
+<GenerateSecret />
 
-```txt title=".env"
-OPENTRAIL_SECRET=...
-```
-
-`opentrail()` reads `OPENTRAIL_SECRET` itself. The audit log and the feed work without it, and a feature that needs it says so when you turn it on. See [The secret](/docs/security#the-secret).
+The secret signs [checkpoints](/docs/tamper-evident) and encrypts [personal data](/docs/personal-data) keys. The audit log and the feed work without it, and a feature that needs it says so when you turn it on. Keep it out of git. See [The secret](/docs/security#the-secret).
 
 </Step>
 
 <Step>
 
-### Add the table
+### Create an Opentrail instance
 
-Add the audit table to your Drizzle schema, next to your own tables, such as `invoices` here:
+Create a file named `audit.ts` in one of these places:
 
-```ts title="db/schema.ts"
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
-import { sqliteAuditTable } from "opentrail/drizzle";
+- the project root
+- the `lib/` folder
+- the `utils/` folder
 
-export const auditEvent = sqliteAuditTable(); // pgAuditTable(), mysqlAuditTable()
+You can also put any of these folders under `src/`, `app/` or `server/`, for example `src/lib/audit.ts`. The [CLI](/docs/cli) finds the file there by itself.
 
-export const invoices = sqliteTable("invoices", {
-  id: text("id").primaryKey(),
-  number: text("number").notNull(),
-  amount: integer("amount").notNull(),
-  updatedAt: integer("updated_at", { mode: "timestamp_ms" }),
+In this file, import Opentrail and create your instance. Export it as `audit`, or as the default export.
+
+```ts title="lib/audit.ts"
+import { opentrail } from "opentrail";
+
+export const audit = opentrail({
+  // ...
 });
 ```
 
-Connect to the database with the schema, and point `drizzle-kit` at it:
+</Step>
 
-```ts title="lib/db.ts"
-import { createClient } from "@libsql/client";
-import { drizzle } from "drizzle-orm/libsql";
-import * as schema from "@/db/schema";
+<Step>
 
-export const db = drizzle(createClient({ url: process.env.DATABASE_URL ?? "file:local.db" }), { schema });
+### Configure the database
+
+Opentrail writes events to a table in your own database, through the ORM your app already uses. Postgres, MySQL and SQLite work with all three, and SQL Server with Kysely.
+
+<Tabs groupId="orm" persist items={["Drizzle", "Prisma", "Kysely"]}>
+
+<Tab value="Drizzle">
+
+```ts title="lib/audit.ts"
+import { opentrail } from "opentrail";
+import { drizzleAdapter } from "opentrail/drizzle";
+import { db } from "@/db"; // your Drizzle instance
+
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+});
 ```
+
+The adapter reads the database from `db`, so there is nothing more to set. See [Drizzle](/docs/drizzle).
+
+</Tab>
+
+<Tab value="Prisma">
+
+```ts title="lib/audit.ts"
+import { opentrail } from "opentrail";
+import { prismaAdapter } from "opentrail/prisma";
+import { prisma } from "@/lib/prisma"; // your Prisma client
+
+export const audit = opentrail({
+  database: prismaAdapter(prisma),
+});
+```
+
+Prisma 7, with the `prisma-client` generator and a driver adapter. See [Prisma](/docs/prisma).
+
+</Tab>
+
+<Tab value="Kysely">
+
+```ts title="lib/audit.ts"
+import { opentrail } from "opentrail";
+import { kyselyAdapter } from "opentrail/kysely";
+import { db } from "@/db"; // your Kysely instance
+
+export const audit = opentrail({
+  database: kyselyAdapter(db),
+});
+```
+
+No ORM yet? Kysely is the lightest way in. With Postgres:
+
+<Install packages="kysely pg" />
+
+```ts title="db/index.ts"
+import { Kysely, PostgresDialect } from "kysely";
+import { Pool } from "pg";
+
+export const db = new Kysely({
+  dialect: new PostgresDialect({ pool: new Pool({ connectionString: process.env.DATABASE_URL }) }),
+});
+```
+
+See [Kysely](/docs/kysely) for MySQL, SQLite and SQL Server.
+
+</Tab>
+
+</Tabs>
+
+</Step>
+
+<Step>
+
+### Create the database table
+
+Opentrail's CLI reads your `audit.ts` and writes the table for your ORM and database.
+
+<Tabs groupId="orm" persist items={["Drizzle", "Prisma", "Kysely"]}>
+
+<Tab value="Drizzle">
+
+<Run command="opentrail generate" />
+
+This writes the table to `audit-schema.ts`. Add that file to `schema` in your `drizzle.config.ts`:
 
 ```ts title="drizzle.config.ts"
-import { defineConfig } from "drizzle-kit";
-
 export default defineConfig({
-  dialect: "turso", // libSQL: a local file or Turso. "postgresql" or "mysql" for those databases
-  schema: "./db/schema.ts",
-  dbCredentials: { url: process.env.DATABASE_URL ?? "file:local.db" },
+  schema: ["./db/schema.ts", "./audit-schema.ts"],
+  // ...
 });
 ```
 
-Then create the tables the way you create your other tables, for example:
+Then create the migration and run it, as for your other tables:
 
 <Run command="drizzle-kit generate" />
 
 <Run command="drizzle-kit migrate" />
 
-`opentrail generate --adapter drizzle --provider sqlite` writes the same table to a file instead, if you prefer to keep it separate.
+</Tab>
+
+<Tab value="Prisma">
+
+<Run command="opentrail generate" />
+
+This writes an `AuditEvent` model to `audit-model.prisma`. Copy it into your `schema.prisma`, or keep the file beside it if your schema is a folder. Then create the migration and run it:
+
+<Run command="prisma migrate dev --name audit" />
+
+And update the client, so it has the new model. Prisma 7's `migrate dev` doesn't do it for you:
+
+<Run command="prisma generate" />
+
+On MySQL, the command prints one more line to add to that migration. See [Prisma on MySQL](/docs/prisma#mysql-compare-keys-with-case).
+
+</Tab>
+
+<Tab value="Kysely">
+
+<Run command="opentrail migrate" />
+
+This shows the SQL that creates the table and runs it when you say yes. To add the SQL to your own migrations instead, run `npx opentrail generate`, which writes it to `audit-schema.sql`.
+
+</Tab>
+
+</Tabs>
 
 </Step>
 
 <Step>
 
-### Create the audit log
+### Define your actions
+
+An action names what happened, in the form `resource.verb`: `invoice.created`, `invoice.updated`, `member.invited`. Declare the ones your app records, with the kind of record each one is about:
 
 ```ts title="lib/audit.ts"
 import { defineActions, opentrail } from "opentrail";
-import { drizzleAdapter, withAudit } from "opentrail/drizzle";
-import { db as rawDb } from "./db";
-import { getUser } from "./session"; // your session lookup
 
 export const audit = opentrail({
-  database: drizzleAdapter(rawDb),
+  // ...other options
   actions: defineActions({
     "invoice.created": { target: "invoice" },
     "invoice.updated": { target: "invoice" },
-    "invoice.deleted": { target: "invoice" },
+    "invoice.sent": { target: "invoice", message: "{actor} sent invoice {target}" },
   }),
-  // Who may read the feed. Without this, every read gets 403.
+});
+```
+
+Your editor then completes action names, and TypeScript rejects an action logged with the wrong kind of record. `message` is the sentence the feed shows. Without one, the feed builds a sentence from the action and what changed, such as "Abebe changed amount from 100 to 120". See [Actions](/docs/concepts#actions).
+
+</Step>
+
+<Step>
+
+### Decide who can read the feed
+
+The feed serves your events to your users. Until you say who may read what, it answers 403 to everyone, so nobody reads the log by accident. Add `authorize`, which gets each request and returns what that person may read:
+
+<Tabs groupId="auth" persist items={["Better Auth", "Other auth"]}>
+
+<Tab value="Better Auth">
+
+```ts title="lib/audit.ts"
+import { ownActivity } from "opentrail/better-auth";
+import { auth } from "@/lib/auth"; // your Better Auth instance
+
+export const audit = opentrail({
+  // ...other options
+  authorize: ownActivity(auth, { organization: true }),
+});
+```
+
+Each signed-in person reads their own activity in their active organization. Does your `lib/auth.ts` add Opentrail's Better Auth plugin? Then let Better Auth serve the feed instead, so the two files don't import each other. See [The feed, served by Better Auth](/docs/better-auth#the-feed-served-by-better-auth).
+
+</Tab>
+
+<Tab value="Other auth">
+
+```ts title="lib/audit.ts"
+export const audit = opentrail({
+  // ...other options
   authorize: async (request) => {
-    const user = await getUser(request);
-    return user ? { organizationId: user.organizationId } : false;
+    const user = await getSessionUser(request); // your auth library's session lookup
+    if (!user) return false; // signed out: 403
+    return { organizationId: user.organizationId }; // everything in their organization
   },
 });
-
-// Use this db for writes you want recorded.
-export const db = withAudit(rawDb, audit, {
-  tables: { invoices: { ignore: ["updatedAt"], name: (row) => String(row.number) } },
-});
 ```
 
-`withAudit` records every insert, update and delete on `invoices` with the fields that changed. To record something that is not a row change, call `audit.log()` yourself.
+`getSessionUser` stands for the way your app reads the signed-in user from a request.
+
+</Tab>
+
+</Tabs>
+
+| Return                | They can read                                           |
+| --------------------- | ------------------------------------------------------- |
+| `false`               | Nothing: the request gets 403                           |
+| `{ organizationId }`  | Every event in that organization                        |
+| `{ actorId }`         | Only what they did themselves                           |
+| `{ all: true }`       | Every event. Only for an admin screen behind its own check |
+
+See [Who can read what](/docs/feed#who-can-read-what) for every choice.
 
 </Step>
 
 <Step>
 
-### Say who is acting
+### Mount the handler
 
-Wrap the work of each request in `audit.withContext`, so every event knows the user, the team and the request:
+The handler serves the feed at `/api/audit`. Add a catch-all route for it in your framework:
 
-```ts title="app/actions.ts"
-"use server";
-import { eq } from "drizzle-orm";
-import { headers } from "next/headers";
-import { headersContext } from "opentrail";
-import { invoices } from "@/db/schema";
-import { audit, db } from "@/lib/audit";
-import { requireUser } from "@/lib/session"; // your session lookup
+<Tabs groupId="framework" persist items={["Next.js", "Express", "Fastify", "Hono", "NestJS", "Other"]}>
 
-export async function updateInvoice(id: string, amount: number) {
-  const user = await requireUser();
-  await audit.withContext(
-    {
-      ...headersContext(await headers()), // IP, user agent, request id
-      actor: { type: "user", id: user.id, name: user.name },
-      organizationId: user.organizationId,
-    },
-    () => db.update(invoices).set({ amount }).where(eq(invoices.id, id)),
-  );
-}
-```
-
-The callback can return the query as it is: `withContext` waits for it inside the context. In route handlers, `withOpentrail` from `opentrail/next` does this for you. See [Frameworks](/docs/frameworks).
-
-</Step>
-
-<Step>
-
-### Serve the feed
-
-See [The feed endpoint](/docs/feed) for who can read what.
+<Tab value="Next.js">
 
 ```ts title="app/api/audit/[...path]/route.ts"
 import { toNextJsHandler } from "opentrail/next";
@@ -169,46 +280,89 @@ import { audit } from "@/lib/audit";
 export const { GET, POST, PATCH, PUT, DELETE, OPTIONS } = toNextJsHandler(audit);
 ```
 
+</Tab>
+
+<Tab value="Express">
+
+```ts title="server.ts"
+import { toNodeHandler } from "opentrail/node";
+import { audit } from "./lib/audit";
+
+app.all("/api/audit/*splat", toNodeHandler(audit)); // Express 4: "/api/audit/*"
+```
+
+</Tab>
+
+<Tab value="Fastify">
+
+```ts title="server.ts"
+import { toFastifyHandler } from "opentrail/fastify";
+import { audit } from "./lib/audit";
+
+app.all("/api/audit/*", toFastifyHandler(audit));
+```
+
+</Tab>
+
+<Tab value="Hono">
+
+```ts title="src/index.ts"
+import { audit } from "./lib/audit";
+
+app.all("/api/audit/*", (c) => audit.handler(c.req.raw));
+```
+
+</Tab>
+
+<Tab value="NestJS">
+
+```ts title="main.ts"
+import { toNodeHandler } from "opentrail/node";
+import { audit } from "./lib/audit";
+
+app.use("/api/audit", toNodeHandler(audit));
+```
+
+</Tab>
+
+<Tab value="Other">
+
+`audit.handler` takes a `Request` and returns a `Response`, so it works with Bun, Deno, Cloudflare Workers and any server built on them. Send it every request under `/api/audit/`:
+
+```ts
+const response = await audit.handler(request);
+```
+
+</Tab>
+
+</Tabs>
+
 </Step>
 
 <Step>
 
-### Show it
+### Create the client
 
-```tsx title="components/invoice-history.tsx"
-"use client";
-import { ActivityFeed, createOpentrailClient } from "opentrail/react";
+The client reads the feed from the browser, with the types of your instance. Create it once and import it wherever you show the feed:
+
+```ts title="lib/audit-client.ts"
+import { createOpentrailClient } from "opentrail/client";
 import type { audit } from "@/lib/audit";
 
-const opentrailClient = createOpentrailClient<typeof audit>({ baseURL: "/api/audit" });
-
-export function InvoiceHistory({ id }: { id: string }) {
-  // "Abebe changed amount from 100 to 120"
-  return <ActivityFeed client={opentrailClient} target={{ type: "invoice", id }} />;
-}
+export const opentrailClient = createOpentrailClient<typeof audit>({
+  baseURL: "/api/audit", // where you mounted the handler
+});
 ```
 
-Change an invoice and its history appears. For the whole team's activity, leave out `target`.
-
-#### Styled with shadcn/ui
-
-If your app uses shadcn/ui, copy in the styled feed instead and change it as you like:
-
-<Run download command="shadcn@latest add https://opentrail.dev/r/activity-feed.json" />
-
-It lands in `components/activity-feed.tsx` and takes the same props as `ActivityFeed`.
+`import type` keeps your server code out of the browser: the client only reads its types. If the feed is on another origin, pass its full URL and add your page's origin to [`trustedOrigins`](/docs/security#requests-from-other-sites). See [Client](/docs/client).
 
 </Step>
 
 </Steps>
 
-## Next steps
+## That's it
 
-- [Better Auth](/docs/better-auth): record sign-ins, sessions and team changes without code, and let Better Auth serve the feed.
-- [The feed endpoint](/docs/feed): who can read what, and reading on the server with `audit.api`.
-- [Log explorer](/docs/explorer): search, filter and download, for admins and your customers.
-- [Tamper-evident log](/docs/tamper-evident) and [Retention](/docs/retention): prove nobody edited the log, and keep it as long as you must.
-- [Security](/docs/security): what Opentrail protects by default, and what is up to you.
+Opentrail is ready. Continue to [Basic usage](/docs/basic-usage) to record your first events and show them to your users.
 
 ## Set up with an AI assistant
 
@@ -216,13 +370,14 @@ Copy this prompt into your coding assistant. It points the assistant at these do
 
 ```txt
 Add Opentrail audit logs to this app. Read https://opentrail.dev/llms-full.txt first.
-1. Install the opentrail package. Import the adapter for our ORM from opentrail/drizzle or opentrail/prisma, and the feed from opentrail/react.
-2. Add the audit table to our schema and create a migration.
-3. Create lib/audit.ts with opentrail(), the adapter, defineActions for our main records,
-   and an authorize function that only lets signed-in users read their own organization.
+1. Install the opentrail package and add OPENTRAIL_SECRET to .env (npx opentrail secret).
+2. Create lib/audit.ts with opentrail(), the adapter for our ORM (opentrail/drizzle, opentrail/prisma
+   or opentrail/kysely), defineActions for our main records, and an authorize function that only
+   lets signed-in users read their own organization.
+3. Create the audit table with npx opentrail generate (Drizzle, Prisma) or npx opentrail migrate (Kysely).
 4. Record changes to our main tables with withAudit (Drizzle) or opentrailExtension (Prisma).
 5. Wrap request handlers or server actions in audit.withContext with the signed-in user.
-6. Serve audit.handler at /api/audit and add an ActivityFeed to the record pages.
+6. Mount audit.handler at /api/audit, create the client, and add an ActivityFeed to the record pages.
 Don't log passwords or tokens by hand; Opentrail redacts them anyway. Ask before changing auth code.
 ```
 
