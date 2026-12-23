@@ -580,6 +580,53 @@ describe("opentrailMcp (MCP SDK version 1)", () => {
   });
 });
 
+describe("a tool changed while the MCP server runs", () => {
+  const reply = (text: string) => async () => ({ content: [{ type: "text" as const, text }] });
+  const servers = {
+    "version 1": async () => {
+      const audit = make();
+      const server = opentrailMcp(audit, new McpServer({ name: "billing", version: "1.0.0" }), { agent: bot });
+      return { audit, tool: server.registerTool("ping", {}, reply("one")), client: () => connectV1(server) };
+    },
+    "version 1, tool()": async () => {
+      const audit = make();
+      const server = opentrailMcp(audit, new McpServer({ name: "billing", version: "1.0.0" }), { agent: bot });
+      return { audit, tool: server.tool("ping", reply("one")), client: () => connectV1(server) };
+    },
+    "version 2": async () => {
+      const audit = make();
+      const server = opentrailMcp(audit, new McpServerV2({ name: "billing", version: "2.0.0" }), { agent: bot });
+      return {
+        audit,
+        tool: server.registerTool("ping", {}, reply("one")),
+        client: async () => {
+          const [clientTransport, serverTransport] = InMemoryTransportV2.createLinkedPair();
+          const client = new Client({ name: "claude-desktop", version: "1.0.0" });
+          await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+          return client;
+        },
+      };
+    },
+  };
+
+  it.each(Object.entries(servers))("is still logged, by its new name (%s)", async (_version, setup) => {
+    const { audit, tool, client: connect } = await setup();
+    const client = await connect();
+    const call = async (name: string) => (await client.callTool({ name })).content;
+    tool.update({ callback: reply("two") });
+    expect(await call("ping")).toEqual([{ type: "text", text: "two" }]);
+    tool.update({ name: "pong" });
+    await call("pong");
+    tool.update({ name: "pang", callback: reply("three") });
+    expect(await call("pang")).toEqual([{ type: "text", text: "three" }]);
+    // The server's own disable() and enable() go through update() too.
+    tool.disable();
+    tool.enable();
+    await call("pang");
+    expect((await events(audit)).map((e) => e.metadata?.tool)).toEqual(["ping", "pong", "pang", "pang"]);
+  });
+});
+
 describe("opentrailMcp (MCP SDK version 2)", () => {
   it("logs tool calls on a @modelcontextprotocol/server McpServer", async () => {
     const audit = make();
