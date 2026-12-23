@@ -1,6 +1,6 @@
 import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
-import { notSet } from "../given";
+import { refuseUnset, sinkUnlessBuilding } from "../given";
 import { answered, httpError, NO_REDIRECT } from "../http-sink";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import type { AuditEvent } from "../types";
@@ -155,8 +155,12 @@ const SITE = /^[a-z0-9]+([.-][a-z0-9]+)*\.[a-z]{2,}$/;
  * ```
  */
 export function datadogSink(options: DatadogSinkOptions): OpentrailPlugin {
+  return sinkUnlessBuilding(options.id ?? "datadog", () => createSink(options));
+}
+
+function createSink(options: DatadogSinkOptions): OpentrailPlugin {
+  refuseUnset(options, ["apiKey"], "datadogSink()");
   const { apiKey } = options;
-  if ("apiKey" in options && apiKey === undefined) throw notSet("datadogSink() apiKey");
   if (typeof apiKey !== "string" || apiKey.length === 0) {
     throw new OpentrailError("CONFIG", "datadogSink() needs an apiKey.");
   }

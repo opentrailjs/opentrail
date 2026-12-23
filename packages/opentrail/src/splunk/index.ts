@@ -1,6 +1,6 @@
 import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
-import { notSet } from "../given";
+import { refuseUnset, sinkUnlessBuilding } from "../given";
 import { answered, httpError, isRedirect, NO_REDIRECT } from "../http-sink";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import type { AuditEvent } from "../types";
@@ -275,7 +275,11 @@ async function refusal(response: Response, events: boolean): Promise<Error> {
  * ```
  */
 export function splunkSink(options: SplunkSinkOptions): OpentrailPlugin {
-  if ("token" in options && options.token === undefined) throw notSet("splunkSink() token");
+  return sinkUnlessBuilding(options.id ?? "splunk", () => createSink(options));
+}
+
+function createSink(options: SplunkSinkOptions): OpentrailPlugin {
+  refuseUnset(options, ["token", "url"], "splunkSink()");
   if (typeof options.token !== "string" || options.token.length === 0) {
     throw new OpentrailError("CONFIG", "splunkSink() needs a token, from an HTTP Event Collector input.");
   }
