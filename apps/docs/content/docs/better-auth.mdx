@@ -127,7 +127,7 @@ export const auth = betterAuth({
 
 - `"own"`, the default: each person their own activity, with what an agent or an admin impersonating them did for them.
 - `"organization"`: everything in the person's active organization. Without one, the request gets 403.
-- `{ roles }`: by the person's role in their active organization, with Better Auth's `organization()` plugin. See [Access by role](#access-by-role).
+- `{ roles }`: by the person's role in their active organization. See [Access by role](#access-by-role).
 - A function of the session and the request's query, returning what `authorize` returns:
 
 ```ts
@@ -136,6 +136,8 @@ opentrailAudit({
   feed: { access: (session) => (session.user.role === "admin" ? { all: true } : { actorId: session.user.id }) },
 });
 ```
+
+The two organization levels need Better Auth's `organization()` plugin, and Better Auth fails to start without it. They look the person up in its `member` table on each request, so someone you remove from the organization gets 403 at once, even while they are still signed in.
 
 ### Access by role
 
@@ -151,7 +153,7 @@ Each role reads one of two things, always inside the person's active organizatio
 - `"organization"`: everything in it;
 - `"own"`: their own activity in it, and what an agent or an admin impersonating them did for them.
 
-The role is read from Better Auth's `member` table on each request, so a change of role applies at once. A person with several roles, which Better Auth keeps as `"member,admin"`, reads what the widest one allows. A role you don't list reads nothing: set `otherRoles: "own"` or `"organization"` to change that. Without an active organization, or outside it, the request gets 403. `opentrailAudit` throws when a level is misspelled, and Better Auth fails to start when `organization()` isn't in its plugins.
+A change of role applies at once too. A person with several roles, which Better Auth keeps as `"member,admin"`, reads what the widest one allows. A role you don't list reads nothing: set `otherRoles: "own"` or `"organization"` to change that. Without an active organization, or outside it, the request gets 403. `opentrailAudit` throws when a level is misspelled.
 
 A request without a session gets Better Auth's 401, and Better Auth's rate limit and hooks apply as for its own endpoints. The reader is the `viewer`, so each download is logged with them as the actor; an admin impersonating someone is logged as the admin, on their behalf. Answers carry `cache-control: no-store`. Your `opentrail({ authorize })` isn't asked here: `audit.handler` and `audit.api` still use it.
 
@@ -177,7 +179,7 @@ const one = await authClient.audit.event(id);
 
 ## Who can read the feed, from your own route
 
-When the feed is served by `audit.handler` on a route of your own, `ownActivity(auth)` is a ready-made `authorize` for the [feed](/docs/feed). Each person sees what they did themselves, and what an agent or an admin impersonating them did for them. Pass `{ organization: true }` to also keep them inside their active organization.
+When the feed is served by `audit.handler` on a route of your own, `ownActivity(auth)` is a ready-made `authorize` for the [feed](/docs/feed). Each person sees what they did themselves, and what an agent or an admin impersonating them did for them. Pass `{ organization: true }` to also keep them inside their active organization, for as long as they are a member of it.
 
 ```ts
 import { ownActivity } from "opentrail/better-auth";

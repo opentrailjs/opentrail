@@ -58,12 +58,13 @@ The handler answers 403 to every request until you pass `authorize`. Your functi
 opentrail({
   // ...
   authorize: async (request) => {
-    const session = await auth.api.getSession({ headers: request.headers });
-    const organizationId = session?.session.activeOrganizationId;
-    return organizationId ? { organizationId } : false;
+    const member = await auth.api.getActiveMember({ headers: request.headers }).catch(() => null);
+    return member ? { organizationId: member.organizationId } : false;
   },
 });
 ```
+
+`getActiveMember` is Better Auth's: the person's row among the members of their active organization. With other auth, look the membership up yourself. The organization in a session isn't enough, because a session outlives a membership, and someone you removed could go on reading.
 
 | `authorize` returns                         | What happens                                                              |
 | ------------------------------------------- | ------------------------------------------------------------------------- |
@@ -94,11 +95,11 @@ Not every reader needs every detail. `hide` leaves parts of each event out of wh
 
 ```ts
 authorize: async (request) => {
-  const session = await auth.api.getSession({ headers: request.headers });
-  if (!session?.session.activeOrganizationId) return false;
-  const hr = session.user.role === "hr";
+  const member = await auth.api.getActiveMember({ headers: request.headers }).catch(() => null);
+  if (!member) return false;
+  const hr = member.role === "hr";
   return {
-    organizationId: session.session.activeOrganizationId,
+    organizationId: member.organizationId,
     hide: hr ? ["ip", "userAgent"] : ["ip", "userAgent", "changes.salary"],
   };
 },
