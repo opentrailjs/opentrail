@@ -10,7 +10,7 @@ import { createRelativeLink } from "fumadocs-ui/mdx";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { getMDXComponents } from "@/components/mdx";
-import { basePath, gitConfig, repoUrl } from "@/lib/shared";
+import { appName, basePath, gitConfig, repoUrl, sharedPage } from "@/lib/shared";
 import { source } from "@/lib/source";
 
 export default async function Page(props: PageProps<"/docs/[[...slug]]">) {
@@ -47,5 +47,6 @@ export async function generateMetadata(props: PageProps<"/docs/[[...slug]]">): P
   const params = await props.params;
   const page = source.getPage(params.slug);
   if (!page) notFound();
-  return { title: page.data.title, description: page.data.description };
+  const { title, description } = page.data;
+  return { title, description, ...sharedPage({ title: `${title} | ${appName}`, description, path: `${page.url}/` }) };
 }
