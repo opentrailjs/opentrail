@@ -19,11 +19,19 @@ describe("generateId", () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
-  it("never goes back in time when the clock does", () => {
-    const a = generateId(Date.now() + 60_000);
-    const b = generateId(Date.now());
+  it("doesn't go back in time when the clock is set back a little, as NTP does", () => {
+    const now = Date.now() + 100_000;
+    const a = generateId(now);
+    const b = generateId(now - 5_000);
     expect(b.id > a.id).toBe(true);
     expect(b.ms).toBeGreaterThanOrEqual(a.ms);
+  });
+
+  it("follows a clock that was an hour ahead and is put right", () => {
+    const now = Date.now() + 200_000;
+    generateId(now + 3_600_000);
+    expect(generateId(now).ms).toBe(now);
+    expect(generateId(now + 1).ms).toBe(now + 1);
   });
 
   it("rejects ids that are not UUIDv7", () => {

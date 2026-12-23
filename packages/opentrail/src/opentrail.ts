@@ -758,7 +758,8 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     for (const p of plugins) {
       if (!p.hooks?.before || event === null) continue;
       try {
-        event = await p.hooks.before(event, pluginCtx);
+        const changed = await p.hooks.before(event, pluginCtx);
+        if (changed !== undefined) event = changed;
       } catch (cause) {
         throw new OpentrailError("PLUGIN", `Plugin "${p.id}" failed in its before hook.`, { cause });
       }
