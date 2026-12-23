@@ -61,6 +61,32 @@ describe("the feed as Better Auth endpoints", () => {
     expectTypeOf(page.events[0]?.action).toEqualTypeOf<string | undefined>();
   });
 
+  it("gives the auth client an export as text, in both formats", async () => {
+    const t = await setup(true);
+    const abebe = await t.person("abebe@example.com", "Abebe");
+    const fetchOptions = { headers: abebe.headers };
+    const csv = await t.authClient.audit.export({ fetchOptions });
+    expectTypeOf(csv.data).toEqualTypeOf<string | null>();
+    expect(csv.data?.split("\n")[0]).toContain("action");
+    expect(csv.data).toContain("user.signed_in");
+    const lines = await t.authClient.audit.export({
+      query: { format: "ndjson", action: "user.signed_in", limit: 1 },
+      fetchOptions,
+    });
+    expect(lines.error).toBeNull();
+    expect(JSON.parse(lines.data as string)).toMatchObject({ action: "user.signed_in", actor: { id: abebe.id } });
+    // Signed out, it answers with an error as the other calls do.
+    const refused = await t.authClient.audit.export();
+    expect(refused.data).toBeNull();
+    expect(refused.error?.status).toBe(401);
+    // With throw, the auth client gives the answer itself.
+    const thrown: unknown = await t.authClient.audit.export({
+      query: { format: "ndjson", limit: 1 },
+      fetchOptions: { ...fetchOptions, throw: true },
+    });
+    expect(thrown).toBeTypeOf("string");
+  });
+
   it("tells shared caches not to keep what it sends", async () => {
     const t = await setup(true);
     const abebe = await t.person("abebe@example.com", "Abebe");
