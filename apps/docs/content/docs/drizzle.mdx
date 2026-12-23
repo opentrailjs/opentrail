@@ -129,7 +129,7 @@ export default defineConfig({
 
 <Run command="drizzle-kit migrate" />
 
-Run `opentrail generate` again after you turn on a feature or add a plugin that needs a table or column of its own. The [CLI](/docs/cli) page lists its options.
+Run it again as `opentrail generate --force` after you turn on a feature or add a plugin that needs a table or column of its own. `--force` replaces the file from last time. The [CLI](/docs/cli) page lists its options.
 
 Or skip the CLI, and add the table to your own schema file:
 
@@ -181,6 +181,15 @@ await auditedDb.update(invoices).set({ amount: 120 }).where(eq(invoices.id, "inv
   "target": { "type": "invoice", "id": "inv_1", "name": "INV-001" },
   "changes": { "amount": { "before": 100, "after": 120 } }
 }
+```
+
+To log something of your own in the same transaction, use `auditedDb.transaction` as you would `db.transaction`. The changes in it are recorded too:
+
+```ts
+await auditedDb.transaction(async (tx) => {
+  await tx.update(invoices).set({ status: "sent" }).where(eq(invoices.id, id)); // records invoice.updated
+  await audit.log({ action: "invoice.sent", target: { type: "invoice", id } }, { tx });
+});
 ```
 
 The actor and the organization come from the [context](/docs/concepts#context). [Redaction](/docs/concepts#redaction) runs on the values, so a column like `apiToken` is stored as `"[REDACTED]"`.

@@ -29,9 +29,9 @@ export const audit = opentrail({
 
 Retention adds a table for legal holds, and with checkpoints on, one that records each removal:
 
-<Run command="opentrail generate" />
+<Run command="opentrail generate --force" />
 
-Then run your migration. With Kysely, `opentrail migrate` does both.
+`--force` replaces the file from last time. Then make your migration and run it. With Kysely, `opentrail migrate` does it all.
 
 </Step>
 

@@ -114,7 +114,7 @@ Copy the model into your `schema.prisma`, or keep the file beside it if your sch
 
 On MySQL, add one more statement to that migration first. See [MySQL: compare keys with case](#mysql-compare-keys-with-case).
 
-Run `opentrail generate` again after you turn on a feature or add a plugin that needs a table or column of its own. The [CLI](/docs/cli) page lists its options.
+Run it again as `opentrail generate --force` after you turn on a feature or add a plugin that needs a table or column of its own. `--force` replaces the file from last time. The [CLI](/docs/cli) page lists its options.
 
 ## Log in the same transaction
 

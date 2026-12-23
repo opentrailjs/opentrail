@@ -123,7 +123,7 @@ export const audit = opentrail({
 });
 ```
 
-If you run more than one server, each counts on its own. To count together, keep the counts in your database, and run `opentrail generate` for the table:
+If you run more than one server, each counts on its own. To count together, keep the counts in your database, and run `opentrail generate --force` for the table:
 
 ```ts
 rateLimit: { storage: "database" },

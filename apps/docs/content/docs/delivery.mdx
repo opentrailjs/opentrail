@@ -55,7 +55,7 @@ Opentrail remembers how far each sink has sent in a table named `audit_delivery`
 
 <Tab value="Drizzle">
 
-<Run command="opentrail generate" />
+<Run command="opentrail generate --force" />
 
 <Run command="drizzle-kit generate" />
 
@@ -65,7 +65,7 @@ Opentrail remembers how far each sink has sent in a table named `audit_delivery`
 
 <Tab value="Prisma">
 
-<Run command="opentrail generate" />
+<Run command="opentrail generate --force" />
 
 <Run command="prisma migrate dev --name audit-delivery" />
 
