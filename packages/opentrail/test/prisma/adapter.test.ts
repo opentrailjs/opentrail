@@ -105,10 +105,10 @@ for (const target of testDatabases) {
       const logged = await audit.log({
         action: "invoice.updated",
         actor: { type: "user", id: "user_1", name: "Abebe" },
-        target: { type: "invoice", id: "inv_1" },
+        target: { type: "invoice", id: "inv_e2e" },
         changes: { price: { before: 100, after: 120 }, password: { before: "a", after: "b" } },
       });
-      const { events } = await audit.query({ target: { type: "invoice", id: "inv_1" } });
+      const { events } = await audit.query({ target: { type: "invoice", id: "inv_e2e" } });
       expect(events[0]?.id).toBe(logged?.id);
       expect(events[0]?.changes).toEqual({
         price: { before: 100, after: 120 },
