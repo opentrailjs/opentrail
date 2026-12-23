@@ -7,7 +7,7 @@ import { isEventId } from "../../src/id";
 import { opentrail } from "../../src/opentrail";
 import type { OpentrailPlugin } from "../../src/plugin";
 import { DEFAULT_REDACT_KEYS, REDACTED } from "../../src/redact";
-import type { OpentrailAdapter } from "../../src/types";
+import type { NormalizedQuery, OpentrailAdapter, StoredEvent } from "../../src/types";
 
 function quietLogger() {
   return { warn: vi.fn() };
@@ -471,6 +471,42 @@ describe("errors", () => {
     await expect(audit.log({ action: "a.b", fields: { constructor: "x" } })).rejects.toThrow(
       /Unknown field "constructor"/,
     );
+  });
+
+  it("keeps an event whose before hook returns nothing, and what the hook changed on it", async () => {
+    const plugins: OpentrailPlugin[] = [
+      { id: "watch", hooks: { before: () => {} } },
+      {
+        id: "tag",
+        hooks: {
+          before: async (e) => {
+            e.metadata = { tagged: true };
+          },
+        },
+      },
+    ];
+    const audit = opentrail({ database: memoryAdapter(), plugins });
+    expect(await audit.log({ action: "a.b" })).toMatchObject({ action: "a.b", metadata: { tagged: true } });
+  });
+
+  it("works with an adapter that is a class with private fields", async () => {
+    class ClassAdapter implements OpentrailAdapter {
+      readonly id = "class";
+      readonly #inner = memoryAdapter();
+      insert(events: StoredEvent[]) {
+        return this.#inner.insert(events);
+      }
+      query(q: NormalizedQuery) {
+        return this.#inner.query(q);
+      }
+      get(id: string) {
+        return this.#inner.get(id);
+      }
+    }
+    const audit = opentrail({ database: new ClassAdapter(), onError: "throw" });
+    const event = await audit.log({ action: "a.b" });
+    expect(await audit.get(event?.id ?? "")).toEqual(event);
+    expect((await audit.query()).events).toEqual([event]);
   });
 
   it("refuses a before hook that moves occurredAt away from the time in the id", async () => {

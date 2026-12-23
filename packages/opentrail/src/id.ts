@@ -15,13 +15,18 @@ function seed(): number {
   return (((b[0] ?? 0) << 8) | (b[1] ?? 0)) & 0x7ff;
 }
 
+/** How far a clock may be set back before new ids follow it. */
+const MAX_ROLLBACK = 10_000;
+
 /**
- * Generates a UUIDv7 (RFC 9562). Ids made in the same process always sort in
- * the order they were made, even within one millisecond.
+ * Generates a UUIDv7 (RFC 9562). Ids made in the same process sort in the
+ * order they were made, even within one millisecond or when the clock is set
+ * back a little. A clock that was far ahead and is put right is followed:
+ * keeping the order would stamp events with a time that is wrong for as long.
  */
 export function generateId(now: number = Date.now()): { id: string; ms: number } {
   let ms = now;
-  if (ms <= lastMs) {
+  if (ms <= lastMs && lastMs - ms <= MAX_ROLLBACK) {
     ms = lastMs;
     seq += 1;
     if (seq > 0xfff) {
