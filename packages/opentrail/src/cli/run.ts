@@ -117,7 +117,8 @@ export async function run(argv: string[], io: Io): Promise<number> {
     io.out(HELP);
     return values.help ? 0 : 1;
   }
-  const [command] = positionals;
+  const [command = "", ...rest] = positionals;
+  if (Object.hasOwn(OPTIONS, command) && unknownInput(command, rest, values, io)) return 1;
   switch (command) {
     case "generate":
       return generate(values, io);
@@ -130,7 +131,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
     case "verify":
       return verify(values, io);
     case "accept-late":
-      return acceptLate(positionals.slice(1), values, io);
+      return acceptLate(rest, values, io);
     case "prune":
       return prune(values, io);
     case "export":
@@ -142,7 +143,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
     case "keygen":
       return keygen(io);
     case "erase":
-      return erase(positionals.slice(1), values, io);
+      return erase(rest, values, io);
     case "rewrap-keys":
       return rewrapKeys(values, io);
     default:
@@ -152,6 +153,44 @@ export async function run(argv: string[], io: Io): Promise<number> {
 }
 
 type Values = ReturnType<typeof parse>["values"];
+
+/**
+ * The options each command takes. Any other is refused, so that
+ * `erase --dry-run --yes` doesn't erase. The ones `migrate` and `guard`
+ * refuse with a reason of their own are here too.
+ */
+const OPTIONS: Record<string, readonly (keyof Values)[]> = {
+  generate: ["config", "adapter", "provider", "table", "model", "output", "force"],
+  guard: ["config", "adapter", "provider", "table", "model", "output", "force"],
+  migrate: ["config", "adapter", "provider", "model", "output", "force", "yes"],
+  checkpoint: ["config"],
+  verify: ["config", "expect"],
+  "accept-late": ["config", "reason"],
+  prune: ["config", "yes", "dry-run"],
+  export: ["config", "format", "organization", "from", "to", "output", "force"],
+  health: ["config", "json", "behind-after"],
+  secret: [],
+  keygen: [],
+  erase: ["config", "yes", "reason", "ignore-holds"],
+  "rewrap-keys": ["config"],
+};
+
+/** Commands that take ids after their name. */
+const TAKES_IDS = new Set(["erase", "accept-late"]);
+
+/** Says so and returns true when a command was given something it doesn't take. */
+function unknownInput(command: string, rest: string[], values: Values, io: Io): boolean {
+  const takes = OPTIONS[command] ?? [];
+  const extra = Object.keys(values).find((name) => !takes.includes(name as keyof Values));
+  if (extra) {
+    const known = takes.length > 0 ? `It takes ${takes.map((name) => `--${name}`).join(", ")}.` : "It takes none.";
+    io.err(`opentrail ${command} has no --${extra} option. ${known}\n`);
+    return true;
+  }
+  if (rest.length === 0 || TAKES_IDS.has(command)) return false;
+  io.err(`opentrail ${command} doesn't take "${rest[0]}".\n`);
+  return true;
+}
 
 type Provider = "pg" | "mysql" | "sqlite" | "mssql";
 
