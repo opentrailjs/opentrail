@@ -33,9 +33,9 @@ People's keys are encrypted with [the secret](/docs/security#the-secret), so `OP
 
 The keys are stored in `audit_subject_key`:
 
-<Run command="opentrail generate" />
+<Run command="opentrail generate --force" />
 
-Then run your migration. With Kysely, `opentrail migrate` does both.
+`--force` replaces the file from last time. Then make your migration and run it. With Kysely, `opentrail migrate` does it all.
 
 </Step>
 

@@ -37,16 +37,18 @@ Return `{ organizationId }` from `authorize`, as [the feed](/docs/feed#set-it-up
 
 ## For your own team
 
-Your support team may need to see every organization. Give them an endpoint of their own, with its own check:
+Your support team may need to see every organization. Give them an endpoint of their own, with its own check. This one uses the `role` from Better Auth's [`admin()` plugin](https://www.better-auth.com/docs/plugins/admin), so add that first and make yourself an admin. With other auth, check it your way:
 
 ```ts title="lib/admin-audit.ts"
 import { opentrail } from "opentrail";
 import { drizzleAdapter } from "opentrail/drizzle";
-import { auth } from "./auth";
-import { db } from "./db";
+import { db } from "@/db";
+import { audit } from "@/lib/audit";
+import { auth } from "@/lib/auth";
 
 export const adminAudit = opentrail({
   database: drizzleAdapter(db),
+  actions: audit.options.actions, // the same names and messages
   basePath: "/api/admin/audit",
   authorize: async (request) => {
     const session = await auth.api.getSession({ headers: request.headers });
@@ -59,6 +61,10 @@ export const adminAudit = opentrail({
 Mount it at `/api/admin/audit`, [the same way](/docs/feed#set-it-up). Then show the organization too:
 
 ```tsx title="components/admin-audit-log.tsx"
+"use client";
+import { createOpentrailClient } from "opentrail/client";
+import { LogExplorer } from "opentrail/explorer";
+
 const adminClient = createOpentrailClient({ baseURL: "/api/admin/audit" });
 
 export function AdminAuditLog() {

@@ -38,9 +38,9 @@ Checkpoints are signed with [the secret](/docs/security#the-secret), so `OPENTRA
 
 They are stored in `audit_checkpoint`. Create it as you created the event table:
 
-<Run command="opentrail generate" />
+<Run command="opentrail generate --force" />
 
-Then run your migration. With Kysely, `opentrail migrate` does both.
+`--force` replaces the file from last time. Then make your migration and run it. With Kysely, `opentrail migrate` does it all.
 
 </Step>
 
@@ -67,6 +67,8 @@ export async function GET(request: Request) {
 Or from a cron job on a server:
 
 <Run command="opentrail checkpoint" />
+
+An event is signed once it is 5 minutes old, so a slow transaction isn't missed. Right after you set this up, a run makes nothing. Try it again a few minutes later.
 
 </Step>
 
@@ -106,7 +108,7 @@ It writes `audit-guard.sql`. Add it to your migrations: make an empty one with `
 
 After that, every `UPDATE` and `DELETE` on the audit tables fails with an error. New events still go through, and so do old ones that [retention](/docs/retention) removes.
 
-Write the guard again after you add a plugin with a column, or change how long you [keep events](/docs/retention).
+Write the guard again, with `opentrail guard --force`, after you add a plugin with a column or change how long you [keep events](/docs/retention).
 
 <Callout>
 A user who owns the table can drop a trigger. So let your app connect as a role that doesn't own it: see [Limit the database role](/docs/security#limit-the-database-role).

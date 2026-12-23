@@ -16,14 +16,25 @@ export const source = loader({
   plugins: [lucideIconsPlugin()],
 });
 
-/** The install tabs are components in the page; plain text readers get the npm command. */
+/**
+ * Commands and the secret's `.env` line are components in the page. Someone who reads the plain text, often
+ * an assistant, gets the npm command and the line itself. A component this doesn't know fails the build.
+ */
 function plainCommands(text: string): string {
-  return text
-    .replace(/<Install packages="([^"]+)"( dev)? \/>/g, (_, packages: string, dev?: string) =>
-      ["```sh", `npm i ${dev ? "-D " : ""}${packages}`, "```"].join("\n"),
+  const plain = text
+    .replace(/<(Install|Run) ((?:[^"/>]|"(?:\\.|[^"\\])*")*)\/>/g, (_, name: string, attributes: string) => {
+      const value = attributes.match(/(?:packages|command)=("(?:\\.|[^"\\])*")/)?.[1] ?? '""';
+      const run = name === "Run" ? "npx " : /\bdev\b(?!=)/.test(attributes.replace(value, "")) ? "npm i -D " : "npm i ";
+      return ["```sh", run + JSON.parse(value), "```"].join("\n");
+    })
+    .replace(
+      "<GenerateSecret />",
+      ['```sh title=".env"', "OPENTRAIL_SECRET= # what npx opentrail secret prints", "```"].join("\n"),
     )
-    .replace(/<Run command="([^"]+)" \/>/g, (_, command: string) => ["```sh", `npx ${command}`, "```"].join("\n"))
     .replace(/<\/?Steps?>\n?/g, "");
+  const left = plain.replace(/```[\s\S]*?```|`[^`\n]*`/g, "").match(/<(?!Tabs?\b|Callout\b)[A-Z]\w*[^>]*>/);
+  if (left) throw new Error(`llms.txt would show ${left[0]} as it is. Turn it into text in lib/source.ts.`);
+  return plain;
 }
 
 export const docsLlms = llms(source, {
