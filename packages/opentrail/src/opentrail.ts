@@ -1049,6 +1049,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         config: checkpointConfig,
         ensureInit,
         log: (event) => audit.log(event as unknown as LogInput<O, ActionName<O>>),
+        columns: Object.keys(schema.fields),
         ...(retentionConfig ? { retentionTable: retentionConfig.tableName } : {}),
       }),
     );
@@ -1075,9 +1076,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         config: personalDataConfig,
         ensureInit,
         logger,
-        ...(retentionConfig
-          ? { holds: async () => (await requireRetention("erase()")).holds.list({ active: true }) }
-          : {}),
+        ...(retentionConfig ? { holds: async () => (await requireRetention("erase()")).activeHolds() } : {}),
         log: (event) => audit.log(event as unknown as LogInput<O, ActionName<O>>),
       }),
     );

@@ -1,5 +1,6 @@
 import { eq, inArray, sql } from "drizzle-orm";
 import { withReplicas as mysqlReplicas } from "drizzle-orm/mysql-core";
+import { DrizzleQueryError, eq, inArray, sql } from "drizzle-orm";
 import * as pg from "drizzle-orm/pg-core";
 import { withReplicas as sqliteReplicas } from "drizzle-orm/sqlite-core";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -556,6 +557,39 @@ for (const target of testDatabases) {
           ]);
           await tdb.truncate([events]);
         }
+      it("throws when a transaction can't start, instead of going on without one", async ({ skip }) => {
+        if (tdb.syncTransactions) skip();
+        await raw.insert(schema.invoices).values({ id: "inv_a", ...newInvoice() });
+        const failing = (error: Error) =>
+          new Proxy(raw, {
+            get(t, prop) {
+              if (prop === "transaction") return async () => Promise.reject(error);
+              const value = Reflect.get(t, prop, t);
+              return typeof value === "function" ? value.bind(t) : value;
+            },
+          });
+        const byId = eq(schema.invoices.id, "inv_a");
+        const set = { amount: 110 };
+        // A busy pool. Drizzle's own message holds the query, which says "transaction" on MySQL.
+        const busy = new DrizzleQueryError(
+          "start transaction",
+          [],
+          new Error("timeout exceeded when trying to connect"),
+        );
+        const cdb = withAudit(failing(busy), audit, { tables: { invoices: true } });
+        await expect(cdb.update(schema.invoices).set(set).where(byId)).rejects.toBe(busy);
+        expect((await raw.select().from(schema.invoices))[0]).toMatchObject({ amount: 100 });
+        expect(await all()).toHaveLength(0);
+        expect(warn).not.toHaveBeenCalled();
+        // As Cloudflare D1 refuses it.
+        const d1 = new DrizzleQueryError(
+          "begin",
+          [],
+          new Error("D1_ERROR: To execute a transaction, please use the API"),
+        );
+        const ddb = withAudit(failing(d1), audit, { tables: { invoices: true } });
+        await ddb.update(schema.invoices).set(set).where(byId);
+        expect((await all()).map((e) => e.changes?.amount)).toEqual([{ before: 100, after: 110 }]);
       });
 
       it("captures writes in nested transactions", async ({ skip }) => {

@@ -1494,9 +1494,21 @@ async function runInSyncTransaction<T>(
 }
 
 /**
+ * Whether an error says the driver has no transactions, as Drizzle's HTTP and
+ * proxy drivers and D1 do: "No transactions support in neon-http driver". A
+ * busy pool or a lost connection says something else. The message of a
+ * failed query holds its SQL, so its cause is read instead.
+ */
+function hasNoTransactions(error: unknown): boolean {
+  const { query, cause } = (error ?? {}) as { query?: unknown; cause?: unknown };
+  const reason = query !== undefined && cause !== undefined ? cause : error;
+  return /transaction/i.test(String((reason as { message?: unknown } | null)?.message ?? ""));
+}
+
+/**
  * Runs `fn` in a transaction of its own. A driver without interactive
- * transactions throws before `fn` starts: then `fallback` runs, as before,
- * with one warning.
+ * transactions says so before `fn` starts: then `fallback` runs, with one
+ * warning. Any other error is thrown, and nothing was changed.
  */
 async function inOwnTransaction<T>(
   shared: Shared,
@@ -1515,7 +1527,7 @@ async function inOwnTransaction<T>(
       shared.provider === "mysql" ? { isolationLevel: "read committed" } : undefined,
     );
   } catch (error) {
-    if (started) throw error;
+    if (started || !hasNoTransactions(error)) throw error;
     if (!shared.warnedNoTransaction) {
       shared.warnedNoTransaction = true;
       (shared.audit.options.logger ?? console).warn(

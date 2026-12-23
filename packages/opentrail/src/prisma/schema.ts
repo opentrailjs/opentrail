@@ -44,16 +44,22 @@ function modelBody(source: string, name: string, block = "model"): string | unde
   return undefined;
 }
 
-/** The field list of a block attribute: `@@id([a, b])` or `@@id(fields: [a, b], name: "x")`. */
-function blockFields(body: string, attribute: string): string[] | undefined {
-  const re = new RegExp(`@@${attribute}\\s*\\(\\s*(?:fields\\s*:\\s*)?\\[([^\\]]*)\\]`);
-  const match = re.exec(body);
-  if (!match?.[1]) return undefined;
-  const fields = match[1]
-    .split(",")
-    .map((f) => f.trim().replace(/\(.*$/, "").trim())
-    .filter(Boolean);
-  return fields.length > 0 ? fields : undefined;
+/**
+ * The field list of each block attribute of a kind: `@@id([a, b])`, or
+ * `@@id(name: "x", fields: [a, b])` with the arguments in any order. A
+ * field's own arguments, `a(length: 100, sort: Desc)`, are left out.
+ */
+function blockFields(body: string, attribute: string): string[][] {
+  const re = new RegExp(`@@${attribute}\\s*\\((?:[^"[)]|"(?:[^"\\\\]|\\\\.)*")*\\[([^\\]]*)\\]`, "g");
+  return [...body.matchAll(re)]
+    .map((match) =>
+      (match[1] as string)
+        .replace(/\([^)]*\)/g, "")
+        .split(",")
+        .map((f) => f.trim())
+        .filter(Boolean),
+    )
+    .filter((fields) => fields.length > 0);
 }
 
 /** Fields with a field attribute such as `@id` or `@unique`. */
@@ -84,10 +90,10 @@ export function readModelKeys(schema: string, model: string): ModelKeys | undefi
   const single = fieldsWith(body, "id");
   let id: string[] = [];
   if (single.length === 1) id = single;
-  else id = blockFields(body, "id") ?? [];
+  else id = blockFields(body, "id")[0] ?? [];
   if (id.length === 0) {
     const unique = fieldsWith(body, "unique");
-    id = unique.length > 0 ? [unique[0] as string] : (blockFields(body, "unique") ?? []);
+    id = unique.length > 0 ? [unique[0] as string] : (blockFields(body, "unique")[0] ?? []);
   }
   return { id, table };
 }
@@ -95,11 +101,12 @@ export function readModelKeys(schema: string, model: string): ModelKeys | undefi
 /** Every field in a key of the model: its `@id`, `@unique`, `@@id` and `@@unique` fields. */
 export function readKeyFields(schema: string, model: string): Set<string> {
   const body = modelBody(stripComments(schema), model) ?? "";
-  const out = new Set([...fieldsWith(body, "id"), ...fieldsWith(body, "unique")]);
-  for (const block of body.matchAll(/@@(?:id|unique)\s*\(\s*(?:[^[)]*)\[([^\]]*)\]/g)) {
-    for (const field of (block[1] as string).split(",")) out.add(field.trim().replace(/\(.*$/, "").trim());
-  }
-  return out;
+  return new Set([
+    ...fieldsWith(body, "id"),
+    ...fieldsWith(body, "unique"),
+    ...blockFields(body, "id").flat(),
+    ...blockFields(body, "unique").flat(),
+  ]);
 }
 
 /** The name the database stores for each value of every enum, by enum and value: its `@map`, or the value itself. */

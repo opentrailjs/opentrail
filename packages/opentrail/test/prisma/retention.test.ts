@@ -48,6 +48,7 @@ for (const target of testDatabases) {
       schema: KEPT_SCHEMA,
       checkpointTable: "kept_checkpoint",
       retentionTable: "kept_retention",
+      holdTable: "kept_hold",
       keep: "365d",
     });
     for (const statement of guardSql.split("--> statement-breakpoint")) await tdb.migrate(statement);
