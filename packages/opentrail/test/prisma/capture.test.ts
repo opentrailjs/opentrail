@@ -140,6 +140,45 @@ for (const target of testDatabases) {
       }
     });
 
+    it("gives a relation read from a write what Prisma gives, and names the row written", async () => {
+      await raw.team.createMany({
+        data: [
+          { id: "t1", code: "red", name: "Red" },
+          { id: "t2", code: "blue", name: "Blue" },
+        ],
+      });
+      const cdb = extend(audit, { models: { Member: true, Badge: true } });
+      const red = { id: "t1", code: "red", name: "Red" };
+      const write = (c: Any, id: string) => [
+        () => c.member.create({ data: { id, teamId: "t1", name: "Sara" } }).team(),
+        () => c.member.update({ where: { id }, data: { name: "Almaz" } }).team({ select: { code: true } }),
+        () => c.member.update({ where: { id }, data: { name: "Abebe" } }).badges(),
+        () => c.member.upsert({ where: { id }, create: { id, teamId: "t2", name: "x" }, update: { name: "y" } }).team(),
+        () =>
+          c.member.update({ where: { id }, data: { badges: { create: { id: `b_${id}`, label: "Lead" } } } }).badges(),
+        () => c.badge.create({ data: { id: `c_${id}`, label: "New" } }).member(),
+        () => c.member.delete({ where: { id } }).team().members(),
+      ];
+      const plain = [];
+      for (const run of write(raw, "m1")) plain.push(await run());
+      await raw.badge.deleteMany();
+      expect(plain[0]).toEqual(red);
+      const audited = [];
+      for (const run of write(cdb, "m1")) audited.push(await run());
+      expect(audited).toEqual(plain);
+      expect((await all()).map((e) => `${e.action} ${e.target?.id}`)).toEqual([
+        "member.created m1",
+        "member.updated m1",
+        "member.updated m1",
+        "member.updated m1",
+        "badge.created b_m1",
+        "badge.created c_m1",
+        "member.deleted m1",
+        // Its key to the member is set to null.
+        "badge.updated b_m1",
+      ]);
+    });
+
     describe("fields the client leaves out of every result", () => {
       let hiding: Any;
       let cdb: Any;
