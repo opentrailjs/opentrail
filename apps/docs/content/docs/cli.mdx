@@ -51,7 +51,7 @@ Run the command again after adding a plugin, then create a migration.
 | `opentrail migrate`    | Kysely only: creates the audit tables, or adds the tables, columns and indexes that are missing. Shows the SQL and asks first. Takes `-y, --yes` to skip the question and `-o, --output` to write the SQL instead |
 | `opentrail guard`      | Writes `./audit-guard.sql`, triggers that make the audit tables append-only, on Postgres, MySQL, SQLite or SQL Server (`--provider mssql`). Takes `--provider` (or the database of the adapter in `--config`), `--table`, `--config`, `-o, --output` and `--force` |
 | `opentrail checkpoint` | Makes checkpoints over the events written since the last one |
-| `opentrail verify`     | Checks every checkpoint and the events they cover. Exits with 1 when something doesn't match |
+| `opentrail verify`     | Checks every checkpoint and the events they cover. Exits with 1 when something doesn't match or there are no checkpoints. `--expect <hash>` also checks that [a hash you kept](/docs/tamper-evident#keep-a-copy-of-the-newest-hash) is in the chain |
 | `opentrail accept-late <id...>` | Covers events `verify` reports as late, with a signed revision of their checkpoint. Needs `--reason` |
 | `opentrail prune`      | Removes events older than `retention.keep`, except those on legal hold or not yet sent to a sink, until none are left. It asks first; `-y, --yes` skips the question, and is needed without a terminal, as in a cron job. `--dry-run` shows what would be removed and removes nothing |
 | `opentrail export`     | Writes events to `./audit-export.csv`. Takes `--format csv` or `ndjson`, `--organization`, `--from`, `--to`, `-o, --output` and `--force` |
