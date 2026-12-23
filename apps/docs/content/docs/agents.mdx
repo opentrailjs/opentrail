@@ -33,7 +33,7 @@ server.registerTool("send_invoice", { inputSchema: { id: z.string() } }, async (
 });
 ```
 
-It works with version 1 of the SDK (`@modelcontextprotocol/sdk`) and version 2 (`@modelcontextprotocol/server`). A result with `isError: true` and a tool that throws are both logged as failures. See [Failed calls](#failed-calls) for what is stored.
+It works with version 1 of the SDK (`@modelcontextprotocol/sdk`) and version 2 (`@modelcontextprotocol/server`). A result with `isError: true` and a tool that throws are both logged as failures. See [Failed calls](#failed-calls) for what is stored. A call the SDK turns away before it reaches your tool, because the arguments don't fit `inputSchema`, did nothing and isn't logged.
 
 Without `agent`, the agent is the access token's client id when the server checks tokens, then the name the client gave when it connected. Any client can give any name, so a client without a token is recorded as `unverified:<name>`, such as `unverified:claude-desktop`, and can't pass for a real agent id. The user is the token's `extra.sub`, as OAuth names it, or `extra.userId`. When your server keeps it somewhere else:
 
