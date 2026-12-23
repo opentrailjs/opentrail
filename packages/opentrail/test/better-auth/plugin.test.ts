@@ -579,6 +579,26 @@ describe("betterAuthContext", () => {
   });
 });
 
+describe("a session that can't be read", () => {
+  it("is a failure, not a signed-out person", async () => {
+    const down = async () => {
+      throw new Error("connect ECONNREFUSED");
+    };
+    const auth = { api: { getSession: down, getActiveMember: down } };
+    const request = new Request("https://app.example/api/audit/feed");
+    for (const authorize of [ownActivity(auth), accessByRole(auth, { roles: { owner: "organization" } })]) {
+      const logger = { warn: vi.fn() };
+      const audit = opentrail({ database: memoryAdapter(), authorize, logger });
+      expect((await audit.handler(request)).status).toBe(500);
+      expect(logger.warn).toHaveBeenCalled();
+    }
+    // Better Auth's own refusal of a request is a signed-out person.
+    const refuses = async () => Promise.reject(Object.assign(new Error("Unauthorized"), { statusCode: 401 }));
+    const authorize = ownActivity({ api: { getSession: refuses } });
+    expect((await opentrail({ database: memoryAdapter(), authorize }).handler(request)).status).toBe(403);
+  });
+});
+
 describe("accessByRole", () => {
   it("reads by the person's role in the active organization, from a route of the app's own", async () => {
     const t = await setup();
