@@ -60,6 +60,19 @@ await opentrailClient.$fetch("/stats/notes/:id", { method: "POST", params: { id:
 
 The result is typed as it comes over the wire, as JSON: a `Date` the handler returned is a string. `params` fill the path's `:params`, encoded. `query`, `body` (sent as JSON), `headers` and `signal` work for every path, and a path no plugin has still works, untyped: `$fetch<Stats>("/elsewhere")`.
 
+## Events as sentences
+
+`formatEvent` turns an event into the sentence the feed shows, in any framework:
+
+```ts
+import { formatEvent } from "opentrail/client";
+
+const { events, actions } = await opentrailClient.feed();
+const lines = events.map((event) => formatEvent(event, { actions })); // "Abebe paid INV-1"
+```
+
+`describeEvent` gives the sentence in pieces to style, `relativeTime(event.occurredAt)` gives "5 minutes ago", and `groupByTrace(events)` puts the steps of one action together. On the server, `formatEvent` and `describeEvent` are in `opentrail` too.
+
 ## Client plugins
 
 A plugin's package can ship a client plugin next to its server plugin, as Better Auth's plugins do. It types `$fetch` from the server plugin, adds methods to the client and brings the plugin's error codes:

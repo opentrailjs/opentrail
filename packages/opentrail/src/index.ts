@@ -110,6 +110,7 @@ export type {
   RateLimitRule,
   RateLimitStorage,
 } from "./rate-limit-config";
+export { type DescribeOptions, describeEvent, formatEvent, type Segment } from "./react/format";
 export { createRedactor, DEFAULT_REDACT_KEYS, REDACTED, type RedactKey, type RedactOptions } from "./redact";
 export { type ClientIp, headersContext, type RequestContextOptions, requestContext, truncateIp } from "./request";
 export type { HoldProblem, Holds, LegalHold, LegalHoldInput, PruneOptions, PruneReport } from "./retention";

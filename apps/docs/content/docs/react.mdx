@@ -73,6 +73,29 @@ events.map((event) => <Row key={event.id} text={formatEvent(event, { actions, sh
 
 `describeEvent` returns the same sentence in pieces (actor, target, field, value) for styling each one.
 
+### In a Server Component
+
+`opentrail/react` is for the browser. In a Server Component, or in an email your server sends, take the sentences from `opentrail`:
+
+```tsx title="app/activity/page.tsx"
+import { headers } from "next/headers";
+import { formatEvent } from "opentrail";
+import { audit } from "@/lib/audit";
+
+export default async function ActivityPage() {
+  const { events, actions } = await audit.api.feed({ headers: await headers() });
+  return (
+    <ul>
+      {events.map((event) => (
+        <li key={event.id}>{formatEvent(event, { actions })}</li>
+      ))}
+    </ul>
+  );
+}
+```
+
+Vue, Svelte and other frameworks have the same functions in [`opentrail/client`](/docs/client), which has no React in it.
+
 ## shadcn/ui
 
 The styled feed is in the Opentrail registry. It copies into `components/activity-feed.tsx`, where you can change anything:
