@@ -249,8 +249,8 @@ export type LogInput<O, A extends string> = {
    * is delivered twice. A second `log()` with the same key stores nothing and
    * returns the event already stored. Keys are unique across the whole table,
    * so build one from what names the work: `\`${message.id}:invoice.charged\``.
-   * A key already used for another event (another organization, action, actor
-   * or target) throws.
+   * A key already used for another event (another organization, action, actor,
+   * target or outcome) throws.
    */
   idempotencyKey?: string;
 } & TargetFor<O, A>;
@@ -617,7 +617,7 @@ function asId<T>(value: T): T {
 const keyReused = () =>
   new OpentrailError(
     "VALIDATION",
-    "idempotencyKey already used for a different event (another organization, action, actor or target).",
+    "idempotencyKey already used for a different event (another organization, action, actor, target or outcome).",
   );
 
 const keyNotStored = (key: string) =>
@@ -634,7 +634,10 @@ function sameWork(a: StoredEvent, b: StoredEvent): boolean {
   return (
     a.organizationId === b.organizationId &&
     a.action === b.action &&
+    a.outcome === b.outcome &&
+    a.actorType === b.actorType &&
     a.actorId === b.actorId &&
+    a.targetType === b.targetType &&
     a.targetId === b.targetId
   );
 }
@@ -864,6 +867,20 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       );
     }
     const txOpts = opts?.tx !== undefined ? { tx: opts.tx } : undefined;
+    // One bad key must not store the rest of its batch. Only a write at the same moment can still get
+    // past this, and the check after the insert finds that one.
+    if (firstByKey.size > 0 && fresh.length > 1 && adapter.getByIdempotencyKeys) {
+      let stored: StoredEvent[];
+      try {
+        stored = await adapter.getByIdempotencyKeys([...firstByKey.keys()], txOpts);
+      } catch (cause) {
+        throw new OpentrailError("WRITE_FAILED", "Failed to write audit event.", { cause });
+      }
+      for (const e of stored) {
+        const mine = firstByKey.get(e.idempotencyKey ?? "");
+        if (mine && !sameWork(e, mine)) throw keyReused();
+      }
+    }
     let inserted = fresh;
     let reused = false;
     let unmatched: string | undefined;
