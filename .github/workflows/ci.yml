@@ -64,6 +64,8 @@ jobs:
         run: pnpm --filter @opentrail/example-queue-memory example
       - name: Run the delivery example (webhook sink on SQLite)
         run: pnpm --filter @opentrail/example-delivery-webhook example
+      - name: Run the raise example (a deleted event is caught, on SQLite)
+        run: pnpm --filter @opentrail/example-give-yourself-a-raise example
       - name: Run the Express and Kysely example on SQLite
         run: pnpm --filter @opentrail/example-express-kysely example
 

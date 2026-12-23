@@ -13,6 +13,16 @@ Someone who gets into your database can't change a signed event without `verify`
 
 Neither one runs inside `log()`, so writing an event costs the same as before.
 
+To see both at work, run the [raise example](https://github.com/opentrailjs/opentrail/tree/main/examples/give-yourself-a-raise). It changes a salary, deletes the event from the database, and gets caught. It uses SQLite in memory, so you need no database:
+
+```sh title="Terminal"
+git clone https://github.com/opentrailjs/opentrail
+cd opentrail
+pnpm install
+pnpm build --filter opentrail
+pnpm --filter @opentrail/example-give-yourself-a-raise start
+```
+
 ## Turn on checkpoints
 
 <Steps>
