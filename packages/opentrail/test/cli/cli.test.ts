@@ -639,7 +639,8 @@ export const audit = opentrail({ database, retention: { keep: "365d", maxEvents:
 
   it("ends quietly when the reader of its pipe leaves, as head does", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
-    const events = 'Array.from({ length: 3000 }, () => ({ action: "note.added", metadata: { note: "x".repeat(500) } }))';
+    const events =
+      'Array.from({ length: 3000 }, () => ({ action: "note.added", metadata: { note: "x".repeat(500) } }))';
     writeFileSync(join(cwd, "audit.mjs"), `${config}\nawait audit.logMany(${events});\n`);
     const jiti = join(__dirname, "../../node_modules/jiti/lib/jiti-cli.mjs");
     const argv = [jiti, join(src, "cli/index.ts"), "export", "--config", "audit.mjs", "-o", "-"];
