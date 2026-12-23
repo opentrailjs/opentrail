@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { generatePrismaModel, modelNameFor } from "../../src/prisma/generate";
-import { backField, readKeyFields, readModelKeys, readRelationFields, readRelations } from "../../src/prisma/schema";
+import {
+  backField,
+  readEnumValues,
+  readKeyFields,
+  readModelKeys,
+  readRelationFields,
+  readRelations,
+} from "../../src/prisma/schema";
 
 // The generated model is also the one the adapter tests run against: test/setup/prepare.ts
 // puts it in each test schema and creates the tables from it with `prisma migrate diff`.
@@ -72,6 +79,19 @@ model Loose {
     expect(readModelKeys(schema, "Customer")).toEqual({ id: ["email"], table: "Customer" });
     expect(readModelKeys(schema, "Pair")).toEqual({ id: ["a", "b"], table: "Pair" });
     expect(readModelKeys(schema, "Loose")).toEqual({ id: [], table: "Loose" });
+  });
+
+  it("finds the database's names for enum values", () => {
+    const enums = readEnumValues(`
+enum Plan {
+  FREE // the default
+  PRO  @map("pro-2024") /// was "pro"
+  @@map("plans")
+}
+enum Side { LEFT }
+model Account { id String @id }`);
+    expect(Object.fromEntries(enums.get("Plan") ?? [])).toEqual({ FREE: "FREE", PRO: "pro-2024" });
+    expect([...enums.keys()]).toEqual(["Plan", "Side"]);
   });
 
   it("finds every field that is in a key", () => {

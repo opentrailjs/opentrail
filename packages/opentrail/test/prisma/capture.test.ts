@@ -111,6 +111,35 @@ for (const target of testDatabases) {
       expect(await raw.invoice.findMany()).toEqual([]);
     });
 
+    it("finds a row by an enum whose values have other names in the database", async () => {
+      const cdb = extend(audit, { models: { Ticket: true } });
+      const bug = { board_kind: { board: "web", kind: "BUG" } };
+      const inTransaction = (fn: (c: Any) => Promise<unknown>) => cdb.$transaction(fn);
+      const alone = (fn: (c: Any) => Promise<unknown>) => fn(cdb);
+      for (const run of [inTransaction, alone]) {
+        await run((c) => c.ticket.create({ data: { board: "web", kind: "BUG", title: "a" } }));
+        await run((c) => c.ticket.update({ where: { ...bug, state: "BUG" }, data: { title: "b" } }));
+        await run((c) => c.ticket.updateMany({ where: { state: "BUG" }, data: { title: "c" } }));
+        await run((c) =>
+          c.ticket.upsert({
+            where: bug,
+            create: { board: "web", kind: "BUG", title: "x" },
+            update: { state: "FEATURE" },
+          }),
+        );
+        await run((c) => c.ticket.delete({ where: { ...bug, state: "FEATURE" } }));
+        const events = (await all()).slice(-5);
+        expect(events.map((e) => `${e.action} ${e.target?.id}`)).toEqual([
+          "ticket.created web:BUG",
+          "ticket.updated web:BUG",
+          "ticket.updated web:BUG",
+          "ticket.updated web:BUG",
+          "ticket.deleted web:BUG",
+        ]);
+        expect(events[3]?.changes).toEqual({ state: { before: "BUG", after: "FEATURE" } });
+      }
+    });
+
     it("records one event per row for a bulk update and delete", async () => {
       await raw.invoice.createMany({
         data: [

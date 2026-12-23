@@ -32,6 +32,7 @@ export const MODELS = [
   "customer",
   "note",
   "token",
+  "ticket",
   "auditEvent",
   "teamAudit",
   "outboxEvent",
@@ -73,6 +74,7 @@ const TABLES = [
   "customers",
   "notes",
   "tokens",
+  "tickets",
   "audit_event",
   "team_audit",
   "outbox_event",
@@ -230,6 +232,7 @@ export async function openDatabase(target: Target): Promise<TestDatabase> {
   const prisma = new PrismaClient({ adapter: await target.adapter() });
   const q = target.provider === "mysql" ? "`" : '"';
   for (const table of TABLES) await prisma.$executeRawUnsafe(`DROP TABLE IF EXISTS ${q}${table}${q}`);
+  if (target.provider === "pg") await prisma.$executeRawUnsafe('DROP TYPE IF EXISTS "TicketKind"');
   for (const statement of statements(target.provider)) await prisma.$executeRawUnsafe(statement);
   return {
     name: target.name,

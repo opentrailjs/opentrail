@@ -10,6 +10,7 @@ import {
   type KeyAction,
   modelNames,
   type RelationField,
+  readEnumValues,
   readKeyFields,
   readModelKeys,
   readRelationFields,
@@ -90,7 +91,7 @@ interface Scope {
 interface RuntimeModel {
   dbName?: string | null;
   schema?: string | null;
-  fields?: { name: string; kind: string; dbName?: string | null }[];
+  fields?: { name: string; kind: string; type?: string; dbName?: string | null }[];
 }
 
 interface Shared {
@@ -111,6 +112,8 @@ interface Shared {
   keys: Map<string, string[]>;
   /** Every field in a key of a model, read from the schema when first needed. */
   keyFields: Map<string, Set<string>>;
+  /** The name the database stores for each enum value, by enum. The client has only the values' own names. */
+  enums: Map<string, Map<string, string>>;
   /** Foreign keys that change rows, by the model they point at. Undefined when the schema can't be read. */
   references: Map<string, Reference[]> | undefined;
   /** Whether a write to a model can change rows in captured models through foreign keys, by kind and model. */
@@ -406,7 +409,9 @@ async function lockRows(shared: Shared, scope: Scope, model: string, matches: Ro
   const usable = matches.filter((m) => Object.keys(m).length > 0 && Object.values(m).every(isPlainValue));
   for (let i = 0; i < usable.length; i += LOCK_CHUNK) {
     const params: unknown[] = [];
-    const value = (v: unknown) => {
+    const value = (field: string, given: unknown) => {
+      const type = runtime?.fields?.find((f) => f.name === field && f.kind === "enum")?.type;
+      const v = (type && shared.enums.get(type)?.get(String(given))) || given;
       if (provider === "pg") return pgLiteral(v);
       params.push(v);
       return "?";
@@ -416,7 +421,7 @@ async function lockRows(shared: Shared, scope: Scope, model: string, matches: Ro
       .map(
         (m) =>
           `(${Object.entries(m)
-            .map(([f, v]) => `${column(f)} = ${value(v)}`)
+            .map(([f, v]) => `${column(f)} = ${value(f, v)}`)
             .join(" AND ")})`,
       )
       .join(" OR ");
@@ -1510,6 +1515,7 @@ export function opentrailExtension(audit: Opentrail<AnyPrisma>, options: Opentra
       fields: schema ? readRelationFields(schema) : undefined,
       keys: new Map(),
       keyFields: new Map(),
+      enums: schema ? readEnumValues(schema) : new Map(),
       references: readReferences(schema),
       reaches: new Map(),
       warnedNoSchema: false,
