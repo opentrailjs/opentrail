@@ -1,6 +1,6 @@
 {
   "name": "opentrail",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Audit logs and activity feeds for TypeScript apps, stored in your own database.",
   "license": "MIT",
   "author": "RootMonk",
