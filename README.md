@@ -109,6 +109,7 @@ Not sure it fits? The [comparison](https://opentrail.dev/docs/comparison) says w
 
 | Example                                                       | What it shows                                                          |
 | ------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| [give-yourself-a-raise](examples/give-yourself-a-raise)       | Change a salary, delete the evidence, and get caught                   |
 | [next-drizzle-better-auth](examples/next-drizzle-better-auth) | A Next.js app with Drizzle, Better Auth, the feed and the log explorer |
 | [drizzle-invoices](examples/drizzle-invoices)                 | Changes recorded with Drizzle on SQLite, Postgres and MySQL            |
 | [hono-prisma](examples/hono-prisma)                           | A Hono API with Prisma                                                 |
