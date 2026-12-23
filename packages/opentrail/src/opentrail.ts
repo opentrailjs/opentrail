@@ -532,6 +532,11 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
 const SYSTEM_ACTOR: Actor = { type: "system", id: "system" };
 const ACTOR_TYPES: readonly ActorType[] = ["user", "system", "api_key", "agent"];
 const MAX_LIMIT = 100;
+/**
+ * The last date a query asks a database for. They refuse a year past 9999, in the time zone the driver
+ * writes, and a year before 1. Events are never outside: the time in an event's id starts in 1970.
+ */
+const LAST_DATE = Date.UTC(9999, 11, 30);
 /** The event `audit.handler` logs for each download from `/export`. */
 export const EXPORT_ACTION = "audit_log.exported";
 /** Ids, actions, trace ids and idempotency keys are stored in columns of this many characters. */
@@ -1011,7 +1016,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       const d = q[key];
       if (d === undefined) continue;
       if (!(d instanceof Date) || Number.isNaN(d.getTime())) bad(`${key} must be a valid Date.`);
-      out[key] = d;
+      out[key] = new Date(Math.min(Math.max(d.getTime(), 0), LAST_DATE));
     }
     if (q.cursor !== undefined) out.cursor = decodeCursor(q.cursor);
     // The same text as it was stored, so the filter finds it and the database takes it.
