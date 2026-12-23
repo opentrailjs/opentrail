@@ -18,6 +18,93 @@ const actions = defineActions({
   "user.signed_in": {},
 });
 
+describe("the values of changes and metadata", () => {
+  /** Writes itself with toJSON, as Decimal.js, Prisma's Decimal and Luxon's DateTime do. */
+  class Money {
+    readonly digits: number[];
+    constructor(private readonly text: string) {
+      this.digits = [...text].map(Number);
+    }
+    toJSON() {
+      return this.text;
+    }
+  }
+  const stored = async (metadata: Record<string, unknown>) =>
+    (await opentrail({ database: memoryAdapter() }).log({ action: "x.y", metadata }))?.metadata;
+
+  it("stores value objects as they write themselves", async () => {
+    const audit = opentrail({ database: memoryAdapter() });
+    const event = await audit.log({
+      action: "invoice.updated",
+      changes: { amount: { before: new Money("100.50"), after: new Money("120.00") } },
+    });
+    expect(event?.changes).toEqual({ amount: { before: "100.50", after: "120.00" } });
+    expect(
+      await stored({
+        url: new URL("https://example.com/a?b=1"),
+        at: new Date("2026-01-02T03:04:05Z"),
+        big: 9007199254740993n,
+        bytes: new Uint8Array([1, 2, 3]),
+        map: new Map([["plan", "pro"]]),
+        set: new Set(["a", "b"]),
+        error: new TypeError("Card declined"),
+        list: [new Money("1.50"), undefined, () => 1],
+        none: undefined,
+      }),
+    ).toEqual({
+      url: "https://example.com/a?b=1",
+      at: "2026-01-02T03:04:05.000Z",
+      big: "9007199254740993",
+      bytes: "base64:AQID",
+      map: { plan: "pro" },
+      set: ["a", "b"],
+      error: { name: "TypeError", message: "Card declined" },
+      list: ["1.50", null, null],
+    });
+  });
+
+  it("redacts what a value object writes, too", async () => {
+    const user = { id: "u1", toJSON: () => ({ id: "u1", password: "hunter2", nested: new Map([["apiKey", "k"]]) }) };
+    expect(await stored({ user })).toEqual({
+      user: { id: "u1", password: REDACTED, nested: { apiKey: REDACTED } },
+    });
+  });
+
+  it("marks a value that holds itself, also through toJSON", async () => {
+    const loop: Record<string, unknown> = { name: "a" };
+    loop.self = loop;
+    const own = { toJSON: (): unknown => ({ own }) };
+    expect(await stored({ loop, own })).toEqual({
+      loop: { name: "a", self: "[Circular]" },
+      own: { own: "[Circular]" },
+    });
+  });
+
+  it("stores what was there when log() was called", async () => {
+    const audit = opentrail({ database: memoryAdapter() });
+    const metadata = { plan: { name: "pro" } };
+    const changes = { seats: { before: 1, after: 2 } };
+    const target = { type: "team", id: "t1" };
+    const writing = audit.log({ action: "team.updated", target, metadata, changes });
+    metadata.plan.name = "free";
+    changes.seats.after = 9;
+    target.id = "t2";
+    expect(await writing).toMatchObject({
+      target: { id: "t1" },
+      metadata: { plan: { name: "pro" } },
+      changes: { seats: { before: 1, after: 2 } },
+    });
+  });
+
+  it("refuses changes that aren't before and after", async () => {
+    const audit = opentrail({ database: memoryAdapter(), logger: quietLogger() });
+    const changes = { status: "paid" } as never;
+    await expect(audit.log({ action: "invoice.paid", changes })).rejects.toThrow(
+      "changes.status must be an object with before and after.",
+    );
+  });
+});
+
 describe("log", () => {
   it("records an event with server-set id and time", async () => {
     const db = memoryAdapter();

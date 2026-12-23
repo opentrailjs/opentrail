@@ -93,6 +93,7 @@ import type {
   StoredEvent,
   Target,
 } from "./types";
+import { plainCopy } from "./values";
 
 export interface OpentrailOptions {
   /** Where events are stored, e.g. `drizzleAdapter(db)` or `memoryAdapter()`. */
@@ -593,6 +594,21 @@ function validate(event: AuditEvent, options: OpentrailOptions): void {
   }
 }
 
+/**
+ * The event as it is now. The write starts after this, so without a copy an
+ * app that doesn't wait for it could still change what is stored.
+ */
+function snapshot<T extends LogInput<OpentrailOptions, string>>(input: T): T {
+  const copy = { ...input };
+  if (input.actor) copy.actor = { ...input.actor };
+  if (input.target) copy.target = { ...input.target };
+  if (input.context) copy.context = { ...input.context };
+  if (input.fields) copy.fields = { ...input.fields };
+  if (input.metadata) copy.metadata = plainCopy(input.metadata) as Record<string, unknown>;
+  if (input.changes) copy.changes = plainCopy(input.changes) as Changes;
+  return copy;
+}
+
 /** Numeric ids, such as a serial or bigint primary key, are stored as text. */
 function asId<T>(value: T): T {
   return (typeof value === "number" || typeof value === "bigint" ? String(value) : value) as T;
@@ -629,6 +645,14 @@ function withoutUndefined<T extends object>(obj: T): T | undefined {
   return Object.keys(out).length > 0 ? (out as T) : undefined;
 }
 
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
 /**
  * Creates the audit instance. Make one, export it, and import it wherever
  * events happen.
@@ -638,14 +662,6 @@ function withoutUndefined<T extends object>(obj: T): T | undefined {
  * await audit.log({ action: "invoice.updated", target: { type: "invoice", id: "inv_1" } });
  * ```
  */
-function isThenable(value: unknown): value is PromiseLike<unknown> {
-  return (
-    value !== null &&
-    (typeof value === "object" || typeof value === "function") &&
-    typeof (value as { then?: unknown }).then === "function"
-  );
-}
-
 export function opentrail<const O extends OpentrailOptions>(options: O): Opentrail<O> {
   // Reads match text exactly, even on a database that ignores case (see exact.ts).
   const adapter = withExactQuery(options.database);
@@ -757,6 +773,11 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     }
     if (event === null) return null;
     const table = event.target?.type;
+    for (const [field, change] of Object.entries(event.changes ?? {})) {
+      if (typeof change !== "object" || change === null || !("before" in change || "after" in change)) {
+        throw new OpentrailError("VALIDATION", `changes.${field} must be an object with before and after.`);
+      }
+    }
     if (event.changes) event.changes = await redactor.redactChanges(event.changes, table);
     if (event.metadata) event.metadata = await redactor.redactValue(event.metadata, table);
     if (event.fields) {
@@ -807,9 +828,11 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
    * encrypted and come back decrypted.
    */
   async function write(inputs: LogInput<O, string>[], opts: WriteOptions | undefined): Promise<AuditEvent[]> {
+    // Before the first wait.
+    const events = inputs.map(snapshot);
     await ensureInit();
     const prepared: AuditEvent[] = [];
-    for (const input of inputs) {
+    for (const input of events) {
       const event = await prepare(input);
       if (event) prepared.push(event);
     }
@@ -872,9 +895,9 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     await runAfter(inserted);
     if (unmatched !== undefined) throw keyNotStored(unmatched);
     if (reused) throw keyReused();
-    const events = results.map((e) => fromStoredEvent(e));
+    const written = results.map((e) => fromStoredEvent(e));
     // Read back as stored: a part of someone already erased comes back erased.
-    return pd ? pd.decrypt(events, opts?.tx) : events;
+    return pd ? pd.decrypt(written, opts?.tx) : written;
   }
 
   /**

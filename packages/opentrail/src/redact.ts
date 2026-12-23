@@ -1,5 +1,6 @@
 import { hmacKey } from "./secret";
 import type { Changes } from "./types";
+import { plainCopy, put } from "./values";
 
 export const REDACTED = "[REDACTED]";
 
@@ -112,11 +113,6 @@ export interface Redactor {
   redactValue<T>(value: T, table?: string): Promise<T>;
 }
 
-/** Sets a key, `__proto__` included, as a plain property. */
-function put(out: Record<string, unknown>, key: string, value: unknown): void {
-  Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
-}
-
 function toHex(buffer: ArrayBuffer): string {
   let hex = "";
   for (const b of new Uint8Array(buffer)) hex += b.toString(16).padStart(2, "0");
@@ -162,47 +158,35 @@ export function createRedactor(options: RedactOptions = {}, secret?: string): Re
     return hash(value);
   }
 
-  async function walk(value: unknown, table: string | undefined, seen: WeakSet<object>): Promise<unknown> {
+  /** Reads what `plainCopy` made: plain values, with nothing holding itself. */
+  async function walk(value: unknown, table: string | undefined): Promise<unknown> {
     if (value === null || typeof value !== "object") return value;
-    if (value instanceof Date) return value;
-    if (seen.has(value)) return "[Circular]";
-    seen.add(value);
-    try {
-      if (Array.isArray(value)) {
-        const out: unknown[] = [];
-        for (const item of value) out.push(await walk(item, table, seen));
-        return out;
-      }
-      const out: Record<string, unknown> = {};
-      for (const [key, inner] of Object.entries(value)) {
-        const mode = modeFor(key, table);
-        put(out, key, mode ? await apply(mode, inner) : await walk(inner, table, seen));
-      }
+    if (Array.isArray(value)) {
+      const out: unknown[] = [];
+      for (const item of value) out.push(await walk(item, table));
       return out;
-    } finally {
-      seen.delete(value);
     }
+    const out: Record<string, unknown> = {};
+    for (const [key, inner] of Object.entries(value)) {
+      const mode = modeFor(key, table);
+      put(out, key, mode ? await apply(mode, inner) : await walk(inner, table));
+    }
+    return out;
   }
 
   return {
     async redactChanges(changes, table) {
       const out: Changes = {};
-      for (const [field, change] of Object.entries(changes)) {
+      // Copied first, so a value object is redacted by what it writes and not by its insides.
+      for (const [field, change] of Object.entries(plainCopy(changes) as Changes)) {
         const mode = modeFor(field, table);
-        if (mode) {
-          put(out, field, { before: await apply(mode, change?.before), after: await apply(mode, change?.after) });
-        } else {
-          const seen = new WeakSet<object>();
-          put(out, field, {
-            before: await walk(change?.before, table, seen),
-            after: await walk(change?.after, table, seen),
-          });
-        }
+        const read = (value: unknown) => (mode ? apply(mode, value) : walk(value, table));
+        put(out, field, { before: await read(change?.before), after: await read(change?.after) });
       }
       return out;
     },
     async redactValue(value, table) {
-      return (await walk(value, table, new WeakSet())) as typeof value;
+      return (await walk(plainCopy(value), table)) as typeof value;
     },
   };
 }
