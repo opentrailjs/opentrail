@@ -243,7 +243,7 @@ describe("opentrail guard", () => {
     const mysql = io(cwd);
     expect(await run(["guard", "--provider", "mysql", "--config", "audit.mjs", "-o", "-"], mysql)).toBe(0);
     const sql = mysql.stdout.join("");
-    expect(sql).toContain("OLD.`region` <=> NEW.`region`");
+    expect(sql).toContain("CAST(OLD.`region` AS BINARY) <=> CAST(NEW.`region` AS BINARY)");
     expect(sql).toContain("CREATE TRIGGER `proof_no_delete` BEFORE DELETE ON `proof`");
     expect(sql).toContain("log_bin_trust_function_creators");
 
@@ -292,7 +292,7 @@ describe("opentrail guard", () => {
     expect(sqlite.stdout.join("")).toContain(`WHERE "proof_id" = NEW."proof_id"`);
     const mysql = io(cwd);
     expect(await run(["guard", "--config", "mysql.mjs", "-o", "-"], mysql)).toBe(0);
-    expect(mysql.stdout.join("")).toContain("OLD.`area` <=> NEW.`area`");
+    expect(mysql.stdout.join("")).toContain("CAST(OLD.`area` AS BINARY) <=> CAST(NEW.`area` AS BINARY)");
     expect(mysql.stdout.join("")).toContain("IF NOT (OLD.`created_at` < UTC_TIMESTAMP(3)");
     const mssql = io(cwd);
     expect(await run(["guard", "--config", "mssql.mjs", "-o", "-"], mssql)).toBe(0);
@@ -477,6 +477,10 @@ export const audit = opentrail({
     const gone = io(cwd);
     expect(await run(["verify", "--config", "audit.mjs", "--expect", hash, "--expect", "another"], gone)).toBe(1);
     expect(gone.stderr.join("")).toContain("No checkpoint has the hash another you kept.");
+    // A hash is base64url, so one in 64 starts with a dash.
+    const dash = io(cwd);
+    expect(await run(["verify", "--config", "audit.mjs", "--expect", "-kept"], dash)).toBe(1);
+    expect(dash.stderr.join("")).toContain("No checkpoint has the hash -kept you kept.");
 
     database.events[1].action = "invoice.deleted";
     const bad = io(cwd);
