@@ -78,7 +78,8 @@ function words(key: string): string[] {
     key.normalize("NFC").match(/\p{Lu}+(?!\p{Ll})|\p{Lu}?\p{Ll}+|\p{N}+|[\p{Lt}\p{Lo}\p{Lm}\p{M}]+/gu) ?? [];
   return parts.map((p) => {
     const w = p.toLowerCase();
-    return w.length > 3 && w.endsWith("s") ? w.slice(0, -1) : w;
+    // Passwords as password. A word such as pass or address isn't a plural.
+    return w.length > 3 && /[^s]s$/.test(w) ? w.slice(0, -1) : w;
   });
 }
 
