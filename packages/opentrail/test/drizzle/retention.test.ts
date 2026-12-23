@@ -6,7 +6,7 @@ import { auditTable } from "../../src/drizzle/schema";
 import { appendOnlyGuard } from "../../src/guard";
 import { opentrail, opentrailSchema } from "../../src/index";
 import { oldEvents } from "../core/old-events";
-import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
+import { openDatabase, sql, type TestDatabase, testDatabases } from "./setup/databases";
 
 const open: TestDatabase[] = [];
 afterAll(async () => {
@@ -94,6 +94,27 @@ for (const target of testDatabases) {
       expect(await audit.prune()).toMatchObject({ ok: true, removed: 1 });
       expect(await audit.verify()).toMatchObject({ ok: true, removed: 6 });
       expect((await audit.holds.list())[0]).toMatchObject({ id: hold.id, active: false, reason: "Case 7" });
+    });
+
+    it("keeps a new event from a Postgres role that puts its own clock first", async ({ skip }) => {
+      if (target.provider !== "pg") return skip();
+      const { db, audit, fresh } = await setup({ guard: true, checkpoints: true });
+      const run = (text: string) => db.execute(sql.raw(text));
+      await run("DROP SCHEMA IF EXISTS dr_clock CASCADE");
+      await run("CREATE SCHEMA dr_clock");
+      await run(
+        "CREATE FUNCTION dr_clock.clock_timestamp() RETURNS timestamptz LANGUAGE sql AS $$ SELECT '2999-01-01'::timestamptz $$",
+      );
+      const outcome = await db
+        .transaction(async (tx: { execute(q: unknown): Promise<unknown> }) => {
+          await tx.execute(sql.raw("SET LOCAL search_path = dr_clock, pg_catalog, public"));
+          await tx.execute(sql.raw(`DELETE FROM "${TABLE}" WHERE "id" = '${fresh?.id}'`));
+          return "deleted";
+        })
+        .catch((e: Error) => String((e.cause as Error | undefined)?.message ?? e.message));
+      await run("DROP SCHEMA dr_clock CASCADE");
+      expect(outcome).toMatch(/append-only/);
+      expect(await audit.get(fresh?.id as string)).not.toBeNull();
     });
 
     it("catches a held event deleted behind its back", async () => {

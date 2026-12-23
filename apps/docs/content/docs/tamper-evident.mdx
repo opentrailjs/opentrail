@@ -189,9 +189,9 @@ After that, every `UPDATE`, `DELETE` and, on Postgres and SQL Server, `TRUNCATE`
 
 | Database | How it is blocked                                                                 |
 | -------- | --------------------------------------------------------------------------------- |
-| Postgres | Row triggers on `UPDATE` and `DELETE`, and a statement trigger on `TRUNCATE`. They are `ENABLE ALWAYS`, so `session_replication_role = replica` doesn't turn them off |
-| MySQL    | Triggers on `UPDATE` and `DELETE`. An update that changes nothing is let through, because that is how MySQL skips a repeated `idempotencyKey`. While a table has other columns than the guard was made for, every update is refused, so generate the guard again after you add a plugin field |
-| SQLite   | Triggers on `UPDATE` and `DELETE`, and one that skips an `INSERT` whose key is stored, so `INSERT OR REPLACE` can't swap an event for another |
+| Postgres | Row triggers on `UPDATE` and `DELETE`, and a statement trigger on `TRUNCATE`. They are `ENABLE ALWAYS`, so `session_replication_role = replica` doesn't turn them off, and their functions use only Postgres's own names, so a role can't put a clock of its own in front |
+| MySQL    | Triggers on `UPDATE` and `DELETE`. An update that changes nothing, byte for byte, is let through, because that is how MySQL skips a repeated `idempotencyKey`. While a table has other columns than the guard was made for, every update is refused, so generate the guard again after you add a plugin field |
+| SQLite   | Triggers on `UPDATE` and `DELETE`, and one that skips an `INSERT` whose key or rowid is stored, so `INSERT OR REPLACE` can't swap an event for another. It needs tables with a rowid, as the ones Opentrail makes are |
 | SQL Server | A trigger on `UPDATE` and `DELETE`. SQL Server fires no trigger on `TRUNCATE`, so each table also gets an empty `<table>_no_truncate` table with a foreign key to it, and SQL Server refuses to truncate a table a foreign key points at |
 
 On MySQL, run the migration as a user with the `TRIGGER` privilege. With binary logging on, which is the default, creating a trigger also needs `SUPER` or `log_bin_trust_function_creators = 1`. Prisma can't create a MySQL trigger through `$executeRaw`, so add the guard as a migration file.
