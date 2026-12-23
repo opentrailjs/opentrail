@@ -1,3 +1,4 @@
+import { CamelCasePlugin } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { appendOnlyGuard } from "../../src/guard";
 import { idTimestamp, minIdAt } from "../../src/id";
@@ -127,6 +128,51 @@ for (const target of kyselyDatabases) {
   };
   const q = (name: string) =>
     target.provider === "mysql" ? `\`${name}\`` : target.provider === "mssql" ? `[${name}]` : `"${name}"`;
+
+  describe(`migrate with Kysely on ${target.name}`, () => {
+    it("works on a db with CamelCasePlugin", async () => {
+      const { db, drop } = await connect();
+      await drop(["k_event"]);
+      const database = kyselyAdapter(db.withPlugin(new CamelCasePlugin()), { tableName: "k_event" });
+      const audit = opentrail({ database, onError: "throw" });
+      await (await database.schema?.migrate?.())?.run();
+      expect((await database.schema?.migrate?.())?.statements).toEqual([]);
+      const metadata = { snake_key: 1, camelKey: { a_b: 2 } };
+      await audit.log({ action: "invoice.sent", target: { type: "invoice", id: "i1" }, metadata, idempotencyKey: "k" });
+      const [event] = (await audit.query({})).events;
+      expect(event).toMatchObject({ target: { type: "invoice", id: "i1" }, metadata, idempotencyKey: "k" });
+      expect(event?.occurredAt).toBeInstanceOf(Date);
+    });
+
+    it.skipIf(target.provider !== "pg" && target.provider !== "mssql")(
+      "looks at the table the app's queries reach, not one of the same name in another schema",
+      async () => {
+        const { db, drop, exec } = await connect();
+        await drop(["k_event"]);
+        await exec(`DROP TABLE IF EXISTS other_app.k_event`).catch(() => {});
+        await exec("CREATE SCHEMA other_app").catch(() => {});
+        await exec("CREATE TABLE other_app.k_event (id varchar(64) PRIMARY KEY)");
+        await exec(`CREATE INDEX k_event_occurred_at_idx ON other_app.k_event (id)`);
+        try {
+          const database = kyselyAdapter(db, { tableName: "k_event" });
+          const plan = await database.schema?.migrate?.();
+          expect(plan?.statements[0]).toMatch(/^CREATE TABLE/);
+          await plan?.run();
+          await opentrail({ database, onError: "throw" }).log({ action: "invoice.sent" });
+          expect((await database.schema?.migrate?.())?.statements).toEqual([]);
+        } finally {
+          await exec("DROP TABLE other_app.k_event");
+          await exec("DROP SCHEMA other_app");
+        }
+      },
+    );
+
+    it("says so when the db writes to a schema of its own", async () => {
+      const { db } = await connect();
+      const database = kyselyAdapter(db.withSchema("audit"), { tableName: "k_event" });
+      await expect(database.schema?.migrate?.()).rejects.toThrow(/withSchema\("audit"\)/);
+    });
+  });
 
   describe(`renamed columns with Kysely on ${target.name}`, () => {
     // SQL Server's guard adds a table with a foreign key to each guarded one: those go first.
