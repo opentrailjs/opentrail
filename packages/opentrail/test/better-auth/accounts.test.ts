@@ -4,7 +4,7 @@ import { passkey } from "@better-auth/passkey";
 import type { BetterAuthPlugin } from "better-auth";
 import { createAuthEndpoint } from "better-auth/api";
 import { setSessionCookie } from "better-auth/cookies";
-import { deviceAuthorization, emailOTP, phoneNumber } from "better-auth/plugins";
+import { deviceAuthorization, emailOTP, phoneNumber, username } from "better-auth/plugins";
 import { getTestInstance } from "better-auth/test";
 import { describe, expect, it, vi } from "vitest";
 import { type AuthAction, authActions, opentrailAudit } from "../../src/better-auth";
@@ -294,6 +294,25 @@ describe("codes by email and phone", () => {
     expect(await t.all("user.password_reset")).toMatchObject([{ actor: { id, name: "Abebe" }, target: { id } }]);
   });
 
+  it("records a wrong code to sign in by phone against the number's account", async () => {
+    const t = await withCodes();
+    const { id, headers } = await t.person("abebe@example.com", "Abebe");
+    await t.post("/phone-number/send-otp", { phoneNumber: PHONE });
+    // Someone signed in who mistypes the code for their new number isn't signing in.
+    const wrong = { phoneNumber: PHONE, code: "wrong!" };
+    expect((await t.post("/phone-number/verify", { ...wrong, updatePhoneNumber: true }, headers)).status).toBe(400);
+    const add = { phoneNumber: PHONE, code: t.lastCode(), updatePhoneNumber: true };
+    expect((await t.post("/phone-number/verify", add, headers)).status).toBe(200);
+    const failed = async () => (await t.all("user.signed_in")).filter((e) => e.outcome === "failure");
+    expect(await failed()).toEqual([]);
+
+    await t.post("/phone-number/send-otp", { phoneNumber: PHONE });
+    expect((await t.post("/phone-number/verify", wrong)).status).toBe(400);
+    expect(await failed()).toMatchObject([
+      { actor: { id }, target: { id }, metadata: { method: "phone-number", reason: "INVALID_OTP" } },
+    ]);
+  });
+
   it("records an email changed with a code", async () => {
     const t = await withCodes();
     const { id, headers } = await t.person("abebe@example.com", "Abebe");
@@ -307,6 +326,43 @@ describe("codes by email and phone", () => {
         changes: { email: { before: "abebe@example.com", after: "abebe@new.example.com" } },
       },
     ]);
+  });
+});
+
+describe("failed sign-ins by username and phone", () => {
+  it("records them against the account, when there is one", async () => {
+    const t = await setup([username(), phoneNumber()]);
+    const person = { email: "abebe@example.com", password: PASSWORD, name: "Abebe" };
+    const { user } = await t.auth.api.signUpEmail({ body: { ...person, username: "Abebe_1" } as typeof person });
+    await (await t.auth.$context).internalAdapter.updateUser(user.id, { phoneNumber: "+251911000000" });
+    const signIn = async (path: string, body: object) => {
+      const headers = { "content-type": "application/json", origin: ORIGIN };
+      const init = { method: "POST", headers, body: JSON.stringify({ ...body, password: "not the password" }) };
+      expect((await t.auth.handler(new Request(`${ORIGIN}/api/auth${path}`, init))).status).toBe(401);
+      return (await t.all("user.signed_in"))[0];
+    };
+    const known = { outcome: "failure", actor: { id: user.id, name: "Abebe" }, target: { id: user.id } };
+    // Better Auth reads a username in lower case.
+    expect(await signIn("/sign-in/username", { username: "ABEBE_1" })).toMatchObject({
+      ...known,
+      metadata: { method: "username" },
+    });
+    expect(await signIn("/sign-in/phone-number", { phoneNumber: "+251911000000" })).toMatchObject({
+      ...known,
+      metadata: { method: "phone-number" },
+    });
+    const unknown = await signIn("/sign-in/username", { username: "nobody_here" });
+    expect(unknown).toMatchObject({ outcome: "failure", actor: { id: "unknown" } });
+    expect(JSON.stringify(unknown)).not.toContain("nobody_here");
+  });
+
+  it("reads a username as the username() plugin is told to", async () => {
+    const t = await setup([username({ usernameNormalization: false })]);
+    const person = { email: "abebe@example.com", password: PASSWORD, name: "Abebe" };
+    const { user } = await t.auth.api.signUpEmail({ body: { ...person, username: "Abebe_1" } as typeof person });
+    const api = t.auth.api as unknown as { signInUsername(input: { body: object }): Promise<unknown> };
+    await expect(api.signInUsername({ body: { username: "Abebe_1", password: "not the password" } })).rejects.toThrow();
+    expect((await t.all("user.signed_in"))[0]).toMatchObject({ outcome: "failure", actor: { id: user.id } });
   });
 });
 
