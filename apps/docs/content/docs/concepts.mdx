@@ -174,7 +174,7 @@ Opentrail throws its errors as an `OpentrailError`, exported from `opentrail`, w
 
 Check `error instanceof OpentrailError` and `error.code`, not the message, which may change.
 
-If you need a complete log for compliance, write in the transaction. `withAudit` and `opentrailExtension` do this for you inside a transaction.
+If you need a complete log for compliance, write in the transaction. `withAudit` and `opentrailExtension` do this for you: each change they record commits together with its event, or not at all.
 
 ## IP addresses
 

@@ -44,11 +44,10 @@ export interface OpentrailExtensionOptions {
    */
   maxRows?: number;
   /**
-   * Outside an interactive `$transaction`, Opentrail runs each update, upsert
-   * and delete it records (and each write whose nested data or foreign keys
-   * reach a captured model) in a transaction of its own. It locks the rows
-   * before reading them, so the event shows that write and nothing else, and
-   * the event commits or rolls back with it. These are its limits, as in
+   * Outside an interactive `$transaction`, Opentrail runs each write it
+   * records in a transaction of its own, so the event commits or rolls back
+   * with it. It locks the rows before reading them, so the event shows that
+   * write and nothing else. These are its limits, as in
    * `$transaction(fn, { timeout, maxWait })`, in milliseconds. Default
    * `{ timeout: 60_000, maxWait: 10_000 }`. `false` turns it off: the rows
    * aren't locked, and the event is written after the change.
@@ -1490,9 +1489,6 @@ async function captureMany(
 
 // ---------- the extension ----------
 
-/** The writes Opentrail reads rows for before it runs them. */
-const READS_FIRST = new Set(["update", "upsert", "delete", "updateMany", "updateManyAndReturn", "deleteMany"]);
-
 function transactionOptions(given: OpentrailExtensionOptions["transaction"]): Shared["transaction"] {
   if (given === false) return false;
   const out = { timeout: given?.timeout ?? 60_000, maxWait: given?.maxWait ?? 10_000 };
@@ -1629,7 +1625,7 @@ export function opentrailExtension(audit: Opentrail<AnyPrisma>, options: Opentra
             const path = (__internalParams?.dataPath ?? []).filter((step) => step !== "select" && step !== "include");
             const pick = (result: unknown) =>
               path.reduce<unknown>((at, step) => (at as Row | null | undefined)?.[step] ?? null, result);
-            if (transaction || !shared.transaction || !(READS_FIRST.has(operation) || nested)) {
+            if (transaction || !shared.transaction) {
               const run: Run = path.length > 0 ? (x) => query(x, { ...__internalParams, dataPath: [] }) : query;
               return capture(scopeFor(shared, transaction), run).then(pick);
             }

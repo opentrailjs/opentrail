@@ -618,7 +618,7 @@ for (const target of testDatabases) {
       expect(await db.with(cheap).select().from(cheap)).toHaveLength(1);
     });
 
-    it("warns instead of throwing when the event write fails outside a transaction", async () => {
+    it("keeps no insert whose event can't be written, unless transaction is off", async () => {
       const down = makeAudit({
         database: {
           ...drizzleAdapter(raw),
@@ -627,8 +627,17 @@ for (const target of testDatabases) {
           },
         },
       });
-      const downDb = withAudit(raw, down, { tables: { invoices: true } });
-      await downDb.insert(schema.invoices).values(newInvoice());
+      if (raw.resultKind !== "sync") {
+        const downDb = withAudit(raw, down, { tables: { invoices: true } });
+        const insert = () => downDb.insert(schema.invoices).values(newInvoice());
+        await expect(insert()).rejects.toThrow(/Failed to write audit event/);
+        await expect(insert().execute()).rejects.toThrow(/Failed to write audit event/);
+        await expect(insert().prepare("down_insert").execute()).rejects.toThrow(/Failed to write audit event/);
+        expect(await raw.select().from(schema.invoices)).toEqual([]);
+      }
+      // Without a transaction, and on a driver whose transactions can't wait for the event, the row stays.
+      const looseDb = withAudit(raw, down, { tables: { invoices: true }, transaction: false });
+      await looseDb.insert(schema.invoices).values(newInvoice());
       expect(await raw.select().from(schema.invoices)).toHaveLength(1);
       expect(warn).toHaveBeenCalledWith(
         '[opentrail] Failed to write audit event. Not stored: "invoice.created". Reason: database down',
