@@ -1,5 +1,6 @@
 import { sql } from "kysely";
 import { checkMaxParameters } from "../adapter";
+import { readById } from "../feed-order";
 import {
   type AdapterOptions,
   type AdapterRow,
@@ -308,7 +309,11 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
         // The id holds the event time, so this lets the database use the time indexes.
         qb = qb.where(col("occurredAt"), "<=", at(new Date(idTimestamp(q.cursor)))).where(col("id"), "<", q.cursor);
       }
-      return readEvents(limited(qb.orderBy(col("occurredAt"), "desc").orderBy(col("id"), "desc"), q.limit));
+      const ids = readById(q);
+      if (ids?.from !== undefined) qb = qb.where(col("id"), ">=", ids.from);
+      if (ids?.before !== undefined) qb = qb.where(col("id"), "<", ids.before);
+      if (!ids) qb = qb.orderBy(col("occurredAt"), "desc");
+      return readEvents(limited(qb.orderBy(col("id"), "desc"), q.limit));
     },
     async get(id) {
       const rows = await readEvents(limited(selectEvents(db).where(col("id"), "=", id), 1));
