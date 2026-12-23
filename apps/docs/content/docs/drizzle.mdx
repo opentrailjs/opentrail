@@ -57,7 +57,7 @@ export const auditedDb = withAudit(db, audit, {
     invoices: { ignore: ["updatedAt"], name: (row) => String(row.number) },
     customers: true,
   },
-  // Its foreign keys tell Opentrail which rows a delete removes in other tables.
+  // Checks the names above, and says which rows a delete removes in other tables.
   schema,
 });
 
@@ -66,7 +66,7 @@ await auditedDb.update(invoices).set({ amount: 120, status: "sent" }).where(eq(i
 //   changes { amount: { before: 100, after: 120 }, status: { before: "draft", after: "sent" } }
 ```
 
-- Only the tables you list are recorded, by database table name. A table in a database schema is `"crm.users"`, or just `users` when no other table has that name. The target type is the singular table name (`invoices` becomes `invoice`), or set `target`.
+- Only the tables you list are recorded, by their name in the database: `line_items`, not `lineItems`. With `schema`, or a `db` made with `drizzle(client, { schema })`, a wrong table or `ignore` name is an error when your app starts. A table in a database schema is `"crm.users"`, or just `users` when no other table has that name. The target type is the singular table name (`invoices` becomes `invoice`), or set `target`.
 - Actions are `<target>.created`, `<target>.updated` and `<target>.deleted`, one event per row. An update records only fields that changed, and an update that changes nothing records nothing.
 - Values are written as JSON: dates as ISO strings, `BigInt` as text, bytes as `base64:...`, and a value object, such as a Decimal.js amount or a Luxon date from a `customType` column, as its `toJSON` writes it.
 - Old values come from reading the rows first with the same `where`. That read locks the rows on Postgres and MySQL, so no other transaction changes them until the change commits, and the event shows that statement and nothing else. It is the lock your statement takes anyway, a moment earlier: on Postgres, other transactions can still add rows that point at a row whose keys you leave alone. The event is written in the same transaction as the change, so a failed event write rolls the change back: your `db.transaction()`, or outside one, a transaction Opentrail opens for each update, delete and upsert it records (on MySQL at READ COMMITTED, so the read after the lock isn't an older snapshot). When that transaction can't start, as when no connection is free, your statement throws and nothing is changed. Pass `transaction: false` to `withAudit` to turn that off. Synchronous SQLite drivers (better-sqlite3, bun:sqlite, Durable Objects, Expo SQLite, sql.js) can't wait for the event inside a transaction. There Opentrail reads the rows, makes the change and reads them again in one immediate transaction, so the old and new values are exact and no other write comes between them, and writes the event right after it commits. If that write fails, the change stays and `onError` decides what happens. `withAudit` warns once when it wraps such a db. Drivers without interactive transactions (neon-http, D1) record outside one, as with `transaction: false`: the rows aren't locked, the event is written after the change, and a failed event write follows `onError`. A transaction you open on the plain `db` and wrap afterwards, with `withAudit(tx, audit, options)`, works the same way: its events go in it and roll back with it.
