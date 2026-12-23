@@ -1,22 +1,14 @@
 ---
 title: AI agents
-description: Record what an AI agent did through its tools, and who it did it for, in one line.
+description: Record what an AI agent did through its tools, and who it did it for.
 icon: Bot
 ---
 
-When an AI agent sends an invoice or changes a setting, the log should say that an agent did it, which user it acted for, which tool it used and whether the call worked. `opentrail/agent` records every tool call in one line, for MCP servers, the Vercel AI SDK and any other agent framework.
-
-Each tool call:
-
-- runs as the agent: events the tool logs, including the row changes that `withAudit` or `opentrailExtension` records, have the actor `{ type: "agent", id, onBehalfOf }`;
-- is logged as `tool.called` when it ends, with the outcome, the tool's name, how long it took, and the arguments you choose to keep;
-- shares one trace id with the events it caused, so the feed shows the call and its changes as one item.
-
-`onBehalfOf` is the user already in the context, for example the signed-in user that `opentrailHono` or `withOpentrail` set, or else, on an MCP server that checks tokens, the token's user. Arguments are left out unless you keep them with `arguments`: `true` for all of them, or a list of names such as `["invoiceId"]`. Kept arguments go through [redaction](/docs/security#secrets-in-events) like any metadata, so a `token` or `password` argument is stored as `[REDACTED]`. Redaction works on names, though: a password inside a free-text argument, such as a prompt or a note, is stored as written. Keep only the arguments you need, and use `target` to record which record the call was about.
+When an AI agent sends an invoice, the log should say that an agent did it, for which person, with which tool, and whether it worked. `opentrail/agent` records that for MCP servers, the Vercel AI SDK and any other framework.
 
 ## MCP servers
 
-Call `opentrailMcp` once, before you register the tools:
+Call `opentrailMcp` once, before you register your tools:
 
 ```ts title="server.ts"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -33,19 +25,11 @@ server.registerTool("send_invoice", { inputSchema: { id: z.string() } }, async (
 });
 ```
 
-It works with version 1 of the SDK (`@modelcontextprotocol/sdk`) and version 2 (`@modelcontextprotocol/server`). A result with `isError: true` and a tool that throws are both logged as failures. See [Failed calls](#failed-calls) for what is stored. A call the SDK turns away before it reaches your tool, because the arguments don't fit `inputSchema`, did nothing and isn't logged.
-
-Without `agent`, the agent is the access token's client id when the server checks tokens, then the name the client gave when it connected. Any client can give any name, so a client without a token is recorded as `unverified:<name>`, such as `unverified:claude-desktop`, and can't pass for a real agent id. The user is the token's `extra.sub`, as OAuth names it, or `extra.userId`. When your server keeps it somewhere else:
-
-```ts
-opentrailMcp(audit, server, {
-  onBehalfOf: (call) => call.auth?.extra?.userId as string | undefined,
-});
-```
+It works with version 1 of the SDK (`@modelcontextprotocol/sdk`) and version 2 (`@modelcontextprotocol/server`).
 
 ## Vercel AI SDK
 
-`opentrailTools` wraps the `execute` of every tool in a record:
+Wrap your tools with `opentrailTools`:
 
 ```ts
 import { generateText } from "ai";
@@ -53,16 +37,16 @@ import { opentrailTools } from "opentrail/agent";
 
 const result = await generateText({
   model,
-  tools: opentrailTools(audit, { sendInvoice, refund }, { agent: { id: "support-bot", name: "Support bot" } }),
   prompt,
+  tools: opentrailTools(audit, { sendInvoice, refund }, {
+    agent: { id: "support-bot", name: "Support bot" },
+  }),
 });
 ```
 
-The AI SDK's `toolCallId` is stored as `metadata.callId`. A tool written as `async function*` keeps streaming, and is logged when its stream ends. A plain function that returns a stream, such as `(input) => report(input)`, gives the model the stream's last value, without the steps before it: write it as `async function*` to show those too. Any other record of tools with an `execute(input, options)` function works the same way.
-
 ## Any other framework
 
-`auditTool` wraps one function:
+Wrap one function with `auditTool`:
 
 ```ts
 import { auditTool } from "opentrail/agent";
@@ -72,42 +56,24 @@ const sendInvoice = auditTool(audit, "send_invoice", (args: { id: string }) => s
 });
 ```
 
-## What an agent did for someone
+## What it records
 
-`onBehalfOf` is a filter of its own, and a person's history can include what agents did for them:
+Each call is one `tool.called` event:
 
-```ts
-await audit.query({ onBehalfOf: userId }); // every event an agent did for them
-await audit.query({ actor: { id: userId, includeOnBehalfOf: true } }); // what they did, and what agents did for them
+```json
+{
+  "action": "tool.called",
+  "outcome": "success",
+  "actor": { "type": "agent", "id": "billing-mcp", "name": "Billing assistant", "onBehalfOf": "user_1" },
+  "metadata": { "tool": "send_invoice", "durationMs": 212 }
+}
 ```
 
-The feed takes `?onBehalfOf=` too, and `authorize` returns `{ actorId, includeOnBehalfOf: true }` for a page of a person's own activity. See [A personal activity page](/docs/feed#a-personal-activity-page).
+- **Everything the tool does has the same actor.** That includes the events it logs, and the row changes `withAudit` or `opentrailExtension` records. They share one trace id with the call, so the feed shows them as one item.
+- **`onBehalfOf` is the person the agent works for:** the signed-in user your [framework helper](/docs/frameworks) set, or on an MCP server that checks tokens, the token's user.
+- **A call that fails** is recorded with `outcome: "failure"`.
 
-## Options
-
-| Option | Default | |
-| --- | --- | --- |
-| `agent` | the token's client id, then `unverified:<client name>` (MCP) | `{ id, name? }`, or a function of the call. Required for `opentrailTools` and `auditTool`. |
-| `onBehalfOf` | the user in the context, then the access token's `extra.sub` or `extra.userId` (MCP) | The user the agent acts for. |
-| `organizationId` | the organization in the context | The tenant. |
-| `action` | `"tool.called"` | One action, a map such as `{ send_invoice: "invoice.sent" }`, or a function of the call. |
-| `target` | none | The record the call was about: `(call) => ({ type: "invoice", id: call.arguments.id })`. |
-| `arguments` | `false` | Arguments to keep in `metadata.arguments`: `true` for all, or a list of names such as `["invoiceId"]`. Arguments over 8 kB as JSON are left out and their size is kept. |
-| `errorMessages` | `false` | Store a failed call's error message in `metadata.error` instead of the error's name. See [Failed calls](#failed-calls). |
-| `metadata` | none | Extra metadata from the finished call, such as a short summary of `call.result`. |
-| `source` | `"mcp"` or `"agent"` | `context.source` for the call and everything it logs. |
-
-The functions get the call: `tool`, `arguments`, `callId`, `auth` (MCP) and `extra`, what the framework passed next to the arguments. `target` and `metadata` also get `outcome`, `result`, `error` and `durationMs`.
-
-## Failed calls
-
-A call that throws, or an MCP result with `isError: true`, is logged with `outcome: "failure"`. `metadata.error` is the error's name, such as `TypeError`, or `isError` for an MCP result, and `metadata.errorCode` is the error's `code`, such as `ECONNREFUSED`, when it has one. A name or code that isn't a plain word is left out.
-
-The message isn't stored by default, because it can hold anything: a database URL with its password, or the user's own input. Redaction can't help there, since it works on names. Set `errorMessages: true` to store it, up to 500 characters, when you control what your tools throw.
-
-## Feed wording and strict actions
-
-`agentActions` declares `tool.called` with the wording `{actor} used a tool`. Spread it into your actions, which `strictActions` needs:
+Declare the action with `agentActions`, so the feed says "Billing assistant used a tool":
 
 ```ts
 import { agentActions } from "opentrail/agent";
@@ -115,18 +81,60 @@ import { agentActions } from "opentrail/agent";
 const actions = defineActions({ ...agentActions, "invoice.sent": { target: "invoice" } });
 ```
 
-## When the agent can't be named
+## Keep more about a call
 
-Opentrail works out who is calling before the tool runs. If it can't, because no `agent` is given or found, or because your `agent`, `onBehalfOf` or `organizationId` function throws, the tool doesn't run: the call fails with that error, and nothing is logged. So no tool runs without a record of the agent that ran it.
-
-If a lookup can fail, such as one that reads the agent from a directory, catch its error and fall back, so the tool still runs and the log says so:
+Arguments aren't stored unless you ask, since they can hold anything a person typed. Name the ones to keep, and the record the call is about:
 
 ```ts
-auditTool(audit, "send_invoice", sendInvoice, {
-  agent: async (call) => (await findAgent(call).catch(() => undefined)) ?? { id: "unknown-agent" },
+opentrailMcp(audit, server, {
+  agent: { id: "billing-mcp" },
+  arguments: ["id"],
+  target: (call) => ({ type: "invoice", id: String(call.arguments.id) }),
 });
 ```
 
-## When a log write fails
+Kept arguments go through [redaction](/docs/security#secrets-in-events), so one named `token` is stored as `"[REDACTED]"`. A password inside a prompt or a note is not found, because redaction goes by names.
 
-The call is logged after the tool ends. A failed write logs a warning to the `logger`, and the tool's result, or its error, goes back to the agent as usual. That holds with `onError: "throw"` too: the tool already ran, and an agent told the call failed would run it again.
+## What an agent did for someone
+
+```ts
+// Everything agents did for this person
+await audit.query({ onBehalfOf: userId });
+
+// What they did themselves, and what agents did for them
+await audit.query({ actor: { id: userId, includeOnBehalfOf: true } });
+```
+
+To show people this in your app, see [A personal activity page](/docs/feed#a-personal-activity-page).
+
+## Options
+
+| Option           | Default                                   | What it does                                                             |
+| ---------------- | ----------------------------------------- | ------------------------------------------------------------------------ |
+| `agent`          | On MCP, the token's client id             | `{ id, name? }`, or a function of the call. Required for `opentrailTools` and `auditTool` |
+| `onBehalfOf`     | The user in the context, or the token's   | The user the agent acts for, or a function of the call                   |
+| `organizationId` | The organization in the context           | The organization the event belongs to                                    |
+| `action`         | `"tool.called"`                           | One action, a map such as `{ send_invoice: "invoice.sent" }`, or a function |
+| `target`         | None                                      | The record the call is about                                             |
+| `arguments`      | `false`                                   | `true` for all, or a list of names. Above 8 kB only their size is kept   |
+| `errorMessages`  | `false`                                   | Stores the message of a failed call. See [Failed calls](#failed-calls)   |
+| `metadata`       | None                                      | More to keep, from the finished call, such as a summary of `call.result` |
+| `source`         | `"mcp"` or `"agent"`                      | `context.source` for the call and everything it logs                     |
+
+The functions get the call: `tool`, `arguments`, `callId`, `auth` (on MCP) and `extra`, what the framework passed next to the arguments. `target` and `metadata` also get `outcome`, `result`, `error` and `durationMs`.
+
+## Failed calls
+
+A tool that throws, or an MCP result with `isError: true`, is recorded with the name of the error in `metadata.error`, such as `TypeError`, and its code in `metadata.errorCode`, such as `ECONNREFUSED`.
+
+The message is left out, because it can hold anything: a database URL with its password, or what the person typed. If you control what your tools throw, set `errorMessages: true` to store it, up to 500 characters.
+
+## Details
+
+- **An agent that can't be named can't run a tool.** If no `agent` is given or found, or your function throws, the call fails with that error and the tool doesn't run. If a lookup can fail, catch its error and return a name such as `{ id: "unknown-agent" }`.
+- **A failed audit write doesn't fail the call,** even with `onError: "throw"`: the tool already ran, and an agent told that it failed would run it again. A warning is logged.
+- **Which agent, on MCP without `agent`:** the client id of the access token. A client without a token is recorded as `unverified:<name>`, such as `unverified:claude-desktop`, since any client can give any name.
+- **Which user, on MCP:** the token's `extra.sub` or `extra.userId`. If yours is elsewhere, pass `onBehalfOf: (call) => call.auth?.extra?.accountId as string`.
+- **Arguments that don't fit `inputSchema`** are turned away by the MCP SDK before your tool runs, so nothing is recorded.
+- **Streaming tools of the AI SDK:** write them as `async function*`. They keep streaming, and are recorded when the stream ends. A plain function that returns a stream gives the model only its last value.
+- **`metadata.callId`** is the AI SDK's `toolCallId`.
