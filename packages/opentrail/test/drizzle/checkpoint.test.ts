@@ -1,3 +1,4 @@
+import { getTableColumns } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { pluginTable } from "../../src/drizzle/fields";
 import { drizzleAdapter } from "../../src/drizzle/index";
@@ -146,6 +147,40 @@ for (const target of testDatabases) {
       expect(await audit.verify()).toMatchObject({ ok: true, events: 2 });
     });
 
+    it("keeps stored rows from INSERT OR REPLACE with the same rowid on SQLite", async ({ skip }) => {
+      if (target.provider !== "sqlite") return skip();
+      const { audit, db, exec } = await setup(true);
+      await logSome(audit, 2);
+      await audit.checkpoint();
+      // A new key, but the rowid of a stored row: REPLACE would swap that row for this one.
+      for (const table of [TABLE, CHECKPOINTS]) {
+        await exec(`CREATE TABLE "replace_copy" AS SELECT * FROM "${table}" LIMIT 1`);
+        await exec(`UPDATE "replace_copy" SET "id" = '00000000-0000-7000-8000-000000000000'`);
+        const columns = Object.values(getTableColumns(table === TABLE ? events : checkpoints))
+          .map((c) => `"${(c as { name: string }).name}"`)
+          .join(", ");
+        await exec(
+          `INSERT OR REPLACE INTO "${table}" (rowid, ${columns}) SELECT (SELECT max(rowid) FROM "${table}"), ${columns} FROM "replace_copy"`,
+        );
+        await exec(`DROP TABLE "replace_copy"`);
+      }
+      expect(await audit.verify()).toMatchObject({ ok: true, events: 2 });
+      // Rows without a rowid of their own still go in.
+      await logSome(audit, 1);
+      expect(await db.select().from(events)).toHaveLength(3);
+    });
+
+    it("refuses an update that changes only the case of a letter on MySQL", async ({ skip }) => {
+      if (target.provider !== "mysql") return skip();
+      const { audit, exec } = await setup(true);
+      await audit.log({ action: "invoice.updated", actor: { type: "user", id: "u1", name: "Abebe Kebede" } });
+      // MySQL's default collation says these are equal.
+      for (const name of ["ABEBE KEBEDE", "Abébé Kebede"]) {
+        await expect(exec(`UPDATE \`${TABLE}\` SET \`actor_name\` = '${name}'`)).rejects.toThrow(/append-only/);
+      }
+      expect((await audit.query({})).events[0]?.actor.name).toBe("Abebe Kebede");
+    });
+
     it("blocks changes on Postgres with session_replication_role = replica", async ({ skip }) => {
       if (target.provider !== "pg") return skip();
       const { audit, db } = await setup(true);
@@ -199,7 +234,7 @@ for (const target of testDatabases) {
       // The revision of the newest checkpoint sorts after it; the next checkpoint follows the checkpoint.
       await logSome(audit, 1);
       expect((await audit.checkpoint()).created.map((c) => c.seq)).toEqual([2]);
-      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 5, accepted: 1 });
+      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 6, accepted: 1 });
     });
   });
 }

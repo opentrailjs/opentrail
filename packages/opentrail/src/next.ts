@@ -14,11 +14,12 @@ export type WithOpentrailOptions = HelperOptions<Request>;
  *
  * In server actions, which have no `Request`, call `audit.withContext()` directly.
  */
-export function withOpentrail<Args extends unknown[], R>(
+export function withOpentrail<Args extends unknown[], R, Req extends Request = Request>(
   audit: ContextRunner,
-  handler: (request: Request, ...args: Args) => R | Promise<R>,
+  // Next's own NextRequest is a Request with more on it.
+  handler: (request: Req, ...args: Args) => R | Promise<R>,
   options: WithOpentrailOptions = {},
-): (request: Request, ...args: Args) => Promise<R> {
+): (request: Req, ...args: Args) => Promise<R> {
   return async (request, ...args) => {
     const actor = (await options.getActor?.(request)) ?? undefined;
     const organizationId = (await options.getOrganizationId?.(request)) ?? undefined;

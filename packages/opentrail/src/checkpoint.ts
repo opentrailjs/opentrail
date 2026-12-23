@@ -1,4 +1,4 @@
-import type { CheckpointConfig } from "./checkpoint-config";
+import { type CheckpointConfig, LATE_ACTION } from "./checkpoint-config";
 import { OpentrailError } from "./errors";
 import { idTimestamp, minIdAt } from "./id";
 import { fromBase64Url, toBase64Url } from "./propagation";
@@ -57,6 +57,15 @@ export interface Checkpoint {
 export interface CheckpointRunOptions {
   /** Most checkpoints to make in this call. Default 100. */
   maxCheckpoints?: number;
+}
+
+export interface VerifyOptions {
+  /**
+   * Checkpoint hashes you kept outside the database, or one of them. Each must
+   * still be in the chain. This finds checkpoints deleted from the end, and
+   * a log that was signed again from the start.
+   */
+  expect?: string | readonly string[];
 }
 
 export interface CheckpointReport {
@@ -675,8 +684,21 @@ interface Deps {
   adapter: OpentrailAdapter;
   config: CheckpointConfig;
   ensureInit(): Promise<void>;
+  /** Logs that `acceptLate()` took events in, with the actor of the current context. */
+  log(event: {
+    action: typeof LATE_ACTION;
+    target: { type: "checkpoint"; id: string };
+    metadata: { events: string[]; reason: string };
+  }): Promise<unknown>;
   /** The retention record table, when retention is on. */
   retentionTable?: string;
+}
+
+/** The ids an `audit_log.late_accepted` event says were accepted. */
+function acceptedIn(e: StoredEvent): string[] {
+  if (e.action !== LATE_ACTION) return [];
+  const ids = (e.metadata as { events?: unknown } | null)?.events;
+  return Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : [];
 }
 
 type CheckpointAdapter = OpentrailAdapter &
@@ -708,7 +730,10 @@ async function importEd(format: "pkcs8" | "spki", bytes: Uint8Array<ArrayBuffer>
  * or checkpoint that doesn't match. Nothing here runs inside `log()`.
  */
 export function createCheckpoints(deps: Deps) {
-  const { secrets, privateKey, publicKeys, tableName, maxEvents, delay } = deps.config;
+  const { secrets, privateKey, publicKeys, secretUntil, tableName, maxEvents, delay } = deps.config;
+  /** With a key pair, a signature made with the secret counts only up to `secretUntil`. */
+  const keyPair = privateKey !== undefined || publicKeys.length > 0;
+  const bySecret = (signature: string) => !signature.startsWith(ED25519_PREFIX);
 
   let edKeys: Promise<{ sign?: CryptoKey; verify: CryptoKey[] }> | undefined;
   /** The Ed25519 keys: the private key, and every public key, the private key's own included. */
@@ -737,18 +762,20 @@ export function createCheckpoints(deps: Deps) {
       const signature = await crypto.subtle.sign(ED25519, key as CryptoKey, encoder.encode(hash));
       return ED25519_PREFIX + toBase64Url(new Uint8Array(signature));
     }
-    const [key] = await getKeys();
+    // With only a public key, a checkpoint signed with the secret would fail its own verify().
+    const [key] = keyPair ? [] : await getKeys();
     if (!key) {
       throw new OpentrailError(
         "CONFIG",
-        "This instance can only verify checkpoints: it has checkpoints.publicKey, but no privateKey or secret to sign with.",
+        "This instance can only verify checkpoints: it has checkpoints.publicKey, but no privateKey to sign with.",
       );
     }
     return toBase64Url(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(hash))));
   }
 
-  async function signedByUs(hash: string, signature: string): Promise<boolean> {
-    if (signature.startsWith(ED25519_PREFIX)) {
+  /** `secretToo`: whether a signature made with the secret counts, next to a key pair. */
+  async function signedByUs(hash: string, signature: string, secretToo: boolean): Promise<boolean> {
+    if (!bySecret(signature)) {
       const bytes = fromBase64Url(signature.slice(ED25519_PREFIX.length));
       if (bytes?.length !== 64) return false;
       for (const key of (await getEdKeys()).verify) {
@@ -756,6 +783,7 @@ export function createCheckpoints(deps: Deps) {
       }
       return false;
     }
+    if (keyPair && !secretToo) return false;
     const mac = fromBase64Url(signature);
     if (!mac) return false;
     for (const key of await getKeys()) {
@@ -907,11 +935,32 @@ export function createCheckpoints(deps: Deps) {
     digests: string[];
     /** The newest revision's number, 0 when there is none. */
     run: number;
-    /** Events its revisions took in. */
-    accepted: number;
+    /** The ids of the events its revisions took in. */
+    accepted: string[];
   }
 
   type CheckedRow = { covered: Covered } | { problem: VerifyProblem };
+
+  /**
+   * Next to a key pair, what is wrong with who signed `cp`. The secret may have
+   * signed the checkpoints up to `secretUntil`, whose hash ties down every one
+   * before it, and none after. `cp` is `null` for the end of the chain.
+   */
+  function secretProblem(cp: Checkpoint | null, prev: Checkpoint | null): string | undefined {
+    const how =
+      "If the secret signed it before you set the key pair, set checkpoints.secretUntil to the hash of the last checkpoint it signed. Otherwise it was forged.";
+    if (cp && bySecret(cp.signature)) {
+      if (secretUntil !== undefined && (!prev || (bySecret(prev.signature) && prev.hash !== secretUntil))) return;
+      return `Checkpoint ${cp.seq} is signed with the secret, not with the key pair. ${how}`;
+    }
+    if (!prev && secretUntil !== undefined) {
+      return "The checkpoints the secret signed, up to checkpoints.secretUntil, are gone.";
+    }
+    if (prev && bySecret(prev.signature) && prev.hash !== secretUntil) {
+      return `Checkpoint ${prev.seq} is the last one signed with the secret, but its hash isn't checkpoints.secretUntil. The log was signed again, or the setting is wrong.`;
+    }
+    return undefined;
+  }
 
   /** Checks one checkpoint row: its place, its link to `prev`, its hash and its signature. */
   async function checkRow(row: Record<string, unknown>, prev: Checkpoint | null): Promise<CheckedRow> {
@@ -933,14 +982,16 @@ export function createCheckpoints(deps: Deps) {
     if ((await checkpointHash(cp, parsed.digestData)) !== cp.hash) {
       return bad(`Checkpoint ${cp.seq} was changed after it was made.`);
     }
-    if (!(await signedByUs(cp.hash, cp.signature))) {
+    const wrongKind = keyPair ? secretProblem(cp, prev) : undefined;
+    if (wrongKind) return bad(wrongKind);
+    if (!(await signedByUs(cp.hash, cp.signature, true))) {
       return bad(
         `Checkpoint ${cp.seq} wasn't signed with any of the checkpoint keys. Check the secret and checkpoints.publicKey; otherwise it was forged.`,
       );
     }
     const digests = splitDigests(parsed.digestData);
     if (!digests || digests.length !== cp.count) return bad(`Checkpoint ${cp.seq} has damaged digests.`);
-    return { covered: { cp, hash: cp.hash, count: cp.count, root: cp.root, digests, run: 0, accepted: 0 } };
+    return { covered: { cp, hash: cp.hash, count: cp.count, root: cp.root, digests, run: 0, accepted: [] } };
   }
 
   /** Checks one revision of `prev.cp`: its place, its link to `prev`, its hash, its signature, and that it only adds. */
@@ -961,7 +1012,7 @@ export function createCheckpoints(deps: Deps) {
     if ((await revisionHash(r)) !== r.hash) {
       return bad(`Revision ${r.run} of checkpoint ${cp.seq} was changed after it was made.`);
     }
-    if (!(await signedByUs(r.hash, r.signature))) {
+    if (!(await signedByUs(r.hash, r.signature, bySecret(cp.signature)))) {
       return bad(`Revision ${r.run} of checkpoint ${cp.seq} wasn't signed with any of the checkpoint keys.`);
     }
     const digests = splitDigests(r.digestData);
@@ -982,7 +1033,7 @@ export function createCheckpoints(deps: Deps) {
         root: r.root,
         digests,
         run: r.run,
-        accepted: prev.accepted + r.accepted.length,
+        accepted: [...prev.accepted, ...r.accepted],
       },
     };
   }
@@ -1018,7 +1069,7 @@ export function createCheckpoints(deps: Deps) {
     if (r.checkpointHash !== covered.hash || (await recordHash(r)) !== r.hash) {
       return recordProblem(seq, `The retention record for checkpoint ${seq} was changed after it was made.`);
     }
-    if (!(await signedByUs(r.hash, r.signature))) {
+    if (!(await signedByUs(r.hash, r.signature, bySecret(covered.cp.signature)))) {
       return recordProblem(
         seq,
         `The retention record for checkpoint ${seq} wasn't signed with any of the checkpoint keys.`,
@@ -1227,7 +1278,8 @@ export function createCheckpoints(deps: Deps) {
     return { matched };
   }
 
-  async function verify(): Promise<VerifyReport> {
+  async function verify(opts: VerifyOptions = {}): Promise<VerifyReport> {
+    const kept = new Set(typeof opts.expect === "string" ? [opts.expect] : (opts.expect ?? []));
     await deps.ensureInit();
     const adapter = requireAdapter();
     let prev: Checkpoint | null = null;
@@ -1235,6 +1287,9 @@ export function createCheckpoints(deps: Deps) {
     let events = 0;
     let removed = 0;
     let accepted = 0;
+    // The log says which late events were accepted, the revisions say it again: one can't go without the other.
+    const inRevisions = new Set<string>();
+    const logged = new Map<string, StoredEvent>();
     const report = (problem?: VerifyProblem): VerifyReport => ({
       ok: !problem,
       checkpoints,
@@ -1260,9 +1315,36 @@ export function createCheckpoints(deps: Deps) {
       if ("problem" in result) return report(result.problem);
       checkpoints++;
       events += result.range.length;
-      accepted += covered.accepted;
+      accepted += covered.accepted.length;
+      for (const id of covered.accepted) inRevisions.add(id);
+      for (const e of result.range) for (const id of acceptedIn(e)) logged.set(id, e);
       if (result.record) removed += covered.count - result.range.length;
       prev = cp;
+      kept.delete(cp.hash);
+    }
+    const last = prev as Checkpoint | null;
+    const unsigned = keyPair ? secretProblem(null, last) : undefined;
+    if (unsigned) return report({ kind: "checkpoint", checkpoint: last?.seq ?? 1, message: unsigned });
+    for (const [id, e] of logged) {
+      if (inRevisions.has(id)) continue;
+      const seq = Number(e.targetId);
+      return report({
+        kind: "checkpoint",
+        checkpoint: seq,
+        message:
+          `Event ${id} was accepted into checkpoint ${seq}, as event ${e.id} says, ` +
+          "but the revision that covered it is gone. Someone deleted it, most likely with the event.",
+      });
+    }
+    const [missing] = kept;
+    if (missing !== undefined) {
+      return report({
+        kind: "checkpoint",
+        checkpoint: (last?.seq ?? 0) + 1,
+        message:
+          `No checkpoint has the hash ${missing} you kept. ` +
+          "Checkpoints were deleted from the end, or the log was changed and signed again.",
+      });
     }
     return report();
   }
@@ -1497,6 +1579,12 @@ export function createCheckpoints(deps: Deps) {
         );
       }
       revisions.push({ checkpoint: cp.seq, events: accepted, hash });
+      // The next checkpoint covers this event, so nobody can delete the revision and the late event unseen.
+      await deps.log({
+        action: LATE_ACTION,
+        target: { type: "checkpoint", id: String(cp.seq) },
+        metadata: { events: accepted, reason },
+      });
     }
     return { revisions };
   }

@@ -36,7 +36,7 @@ interface AuditEvent {
 
 Names (`actor.name`, `target.name`) are kept as they were when the event happened, so the log still reads right after someone renames an invoice or a user changes their name.
 
-- `action`, `actor.id`, `actor.onBehalfOf`, `target.type`, `target.id` and `organizationId` can be up to 255 characters. Numeric ids are stored as text.
+- `action`, `actor.id`, `actor.onBehalfOf`, `target.type`, `target.id` and `organizationId` can be up to 255 characters. Ids can be numbers, such as a serial primary key: `log`, `query` and `withContext` read them as text.
 - `changes` and `metadata` are stored as JSON. Dates, decimals and URLs are stored as they write themselves with `toJSON`, a `bigint` as text, a `Map` as an object, a `Set` as a list, bytes as base64, and an error as its name and message.
 - `fields` holds the values of extra columns that [plugins](/docs/plugins) add.
 - `erased` is set when [personal data](/docs/personal-data) is on and a person the event names was erased. Ids stay; names, IP and user agent, or the target's details, are gone.
@@ -61,7 +61,7 @@ audit.log({ action: "invoice.sent", target: { type: "customer", id } }); // type
 - `target` fixes the target type for that action.
 - `message` is the sentence the feed shows. It can use `{actor}`, `{target}`, `{targetType}` and `{metadata.key}`.
 - Undeclared actions are still accepted unless you set `strictActions: true`.
-- Opentrail logs some events itself, and `strictActions` always accepts them: `audit_log.exported` for each [download](/docs/retention#let-people-download-their-own-events), `audit_log.pruned`, `legal_hold.placed` and `legal_hold.released` from [retention](/docs/retention), and `personal_data.erased` from [erasure](/docs/personal-data).
+- Opentrail logs some events itself, and `strictActions` always accepts them: `audit_log.exported` for each [download](/docs/retention#let-people-download-their-own-events), `audit_log.pruned`, `legal_hold.placed` and `legal_hold.released` from [retention](/docs/retention), `audit_log.late_accepted` from [accepting a late event](/docs/tamper-evident#accept-a-late-event), and `personal_data.erased` from [erasure](/docs/personal-data).
 
 ## Logging
 
@@ -134,7 +134,9 @@ const one = await audit.get(eventId);
 
 Events come newest first. Filter by target, actor, whom the actor acted for, action, organization, trace, outcome, text and time. `from` is inclusive and `to` is exclusive.
 
-`audit.query()` reads every event: it doesn't run `authorize`. To read as the person making a request, in a Server Component for example, use [`audit.api.feed({ headers })`](/docs/feed#reading-on-the-server), which reads only what they may read.
+`organizationId` keeps the read inside one tenant. If it is `undefined`, for example because a session has no active organization, the call throws instead of reading everyone's events. Leave it out to read every organization.
+
+`audit.query()` can read every event: it doesn't run `authorize`. To read as the person making a request, in a Server Component for example, use [`audit.api.feed({ headers })`](/docs/feed#reading-on-the-server), which reads only what they may read.
 
 ```ts
 const steps = await audit.query({ traceId: event.context?.traceId }); // every event of one piece of work
@@ -150,7 +152,7 @@ const abebe = await audit.query({ actor: { id: "u_abebe", includeOnBehalfOf: tru
 
 ## Errors and transactions
 
-An audit write should not take your app down, so by default a failed write logs a warning and the request goes on. Two ways to make it strict:
+An audit write should not take your app down, so by default a failed write logs a warning and the request goes on. The warning names the action and says why the write failed, and leaves out what was in the event. Two ways to make it strict:
 
 - `onError: "throw"` on `opentrail()` makes every failed write throw.
 - `audit.log(event, { tx })` writes in your transaction. The event commits or rolls back with the change, and a failed write throws.

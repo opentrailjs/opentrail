@@ -1,19 +1,19 @@
 import type { ContextResult } from "./opentrail";
 import type { ClientIp } from "./request";
-import type { Actor, RequestContext } from "./types";
+import type { ActorInput, Id, RequestContextInput } from "./types";
 
 /** The part of an audit instance the framework helpers need. */
 export interface ContextRunner {
-  withContext<T>(ctx: RequestContext, fn: () => T): ContextResult<T>;
+  withContext<T>(ctx: RequestContextInput, fn: () => T): ContextResult<T>;
 }
 
 export type MaybePromise<T> = T | Promise<T>;
 
 export interface HelperOptions<In> {
   /** Returns the signed-in actor for this request, if any. */
-  getActor?: (input: In) => MaybePromise<Actor | undefined | null>;
+  getActor?: (input: In) => MaybePromise<ActorInput | undefined | null>;
   /** Returns the tenant for this request, if any. */
-  getOrganizationId?: (input: In) => MaybePromise<string | undefined | null>;
+  getOrganizationId?: (input: In) => MaybePromise<Id | undefined | null>;
   /** Tag for where events came from, e.g. `"api"` or `"web"`. */
   source?: string;
   /**

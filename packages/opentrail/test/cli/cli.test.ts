@@ -243,7 +243,7 @@ describe("opentrail guard", () => {
     const mysql = io(cwd);
     expect(await run(["guard", "--provider", "mysql", "--config", "audit.mjs", "-o", "-"], mysql)).toBe(0);
     const sql = mysql.stdout.join("");
-    expect(sql).toContain("OLD.`region` <=> NEW.`region`");
+    expect(sql).toContain("CAST(OLD.`region` AS BINARY) <=> CAST(NEW.`region` AS BINARY)");
     expect(sql).toContain("CREATE TRIGGER `proof_no_delete` BEFORE DELETE ON `proof`");
     expect(sql).toContain("log_bin_trust_function_creators");
 
@@ -292,7 +292,7 @@ describe("opentrail guard", () => {
     expect(sqlite.stdout.join("")).toContain(`WHERE "proof_id" = NEW."proof_id"`);
     const mysql = io(cwd);
     expect(await run(["guard", "--config", "mysql.mjs", "-o", "-"], mysql)).toBe(0);
-    expect(mysql.stdout.join("")).toContain("OLD.`area` <=> NEW.`area`");
+    expect(mysql.stdout.join("")).toContain("CAST(OLD.`area` AS BINARY) <=> CAST(NEW.`area` AS BINARY)");
     expect(mysql.stdout.join("")).toContain("IF NOT (OLD.`created_at` < UTC_TIMESTAMP(3)");
     const mssql = io(cwd);
     expect(await run(["guard", "--config", "mssql.mjs", "-o", "-"], mssql)).toBe(0);
@@ -363,8 +363,8 @@ export const audit = opentrail({ database, checkpoints: { delay: 0 } });
   ])("finds %s by itself, with path aliases and the secret from .env", async (path) => {
     const cwd = project(app(path));
     const t = io(cwd);
-    expect(await run(["verify"], t)).toBe(0);
-    expect(t.stdout.join("")).toContain("no checkpoints yet");
+    expect(await run(["checkpoint"], t)).toBe(0);
+    expect(t.stdout.join("")).toContain("No events to cover yet");
   });
 
   it("reads .env.local before .env, and the shell's environment before both", async () => {
@@ -405,7 +405,7 @@ export const audit = opentrail({ database, checkpoints: { delay: 0 } });
     const config = join(cwd, "lib/audit.ts");
     writeFileSync(config, `import "server-only";\n${readFileSync(config, "utf8")}`);
     const t = io(cwd);
-    expect(await run(["verify"], t)).toBe(0);
+    expect(await run(["checkpoint"], t)).toBe(0);
   });
 
   it("says where it looked when there is no config, and why one didn't load", async () => {
@@ -455,8 +455,8 @@ export const audit = opentrail({
     const { audit, database } = await import(file);
 
     const empty = io(cwd);
-    expect(await run(["verify", "--config", "audit.mjs"], empty)).toBe(0);
-    expect(empty.stdout.join("")).toContain("no checkpoints yet");
+    expect(await run(["verify", "--config", "audit.mjs"], empty)).toBe(1);
+    expect(empty.stderr.join("")).toContain("There are no checkpoints.");
 
     for (let i = 0; i < 3; i++) await audit.log({ action: "invoice.updated" });
     await new Promise((r) => setTimeout(r, 5));
@@ -470,6 +470,17 @@ export const audit = opentrail({
     const ok = io(cwd);
     expect(await run(["verify", "--config", "audit.mjs"], ok)).toBe(0);
     expect(ok.stdout.join("")).toContain("Verified 1 checkpoint and 3 events.");
+    const hash = /hash (\S+)/.exec(ok.stdout.join(""))?.[1] as string;
+    const kept = io(cwd);
+    expect(await run(["verify", "--config", "audit.mjs", "--expect", hash], kept)).toBe(0);
+    expect(kept.stdout.join("")).toContain("Every hash you expected is in the chain.");
+    const gone = io(cwd);
+    expect(await run(["verify", "--config", "audit.mjs", "--expect", hash, "--expect", "another"], gone)).toBe(1);
+    expect(gone.stderr.join("")).toContain("No checkpoint has the hash another you kept.");
+    // A hash is base64url, so one in 64 starts with a dash.
+    const dash = io(cwd);
+    expect(await run(["verify", "--config", "audit.mjs", "--expect", "-kept"], dash)).toBe(1);
+    expect(dash.stderr.join("")).toContain("No checkpoint has the hash -kept you kept.");
 
     database.events[1].action = "invoice.deleted";
     const bad = io(cwd);

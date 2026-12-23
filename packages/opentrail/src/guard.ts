@@ -65,10 +65,11 @@ function message(op: string, table: string, keep = false): string {
 }
 
 /**
- * Lets DELETE through for events older than `keep` milliseconds. The keep is
- * passed as the trigger's argument; `clock_timestamp()` is the time of the
- * DELETE itself, not the start of its transaction.
+ * Without it, a function looks names up in the caller's search_path, and a role
+ * with a schema of its own could put its own `clock_timestamp()` or `<` first.
  */
+const PG_FUNCTION = "LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$";
+
 /** The keep function, for the event table's time column. One named for its column when that is renamed. */
 function pgKeepName(occurred: string): string {
   return occurred === "occurred_at"
@@ -76,8 +77,13 @@ function pgKeepName(occurred: string): string {
     : identifier(`opentrail_append_only_keep_${occurred}`);
 }
 
+/**
+ * Lets DELETE through for events older than `keep` milliseconds. The keep is
+ * passed as the trigger's argument; `clock_timestamp()` is the time of the
+ * DELETE itself, not the start of its transaction.
+ */
 const pgKeepFunction = (occurred: string) => `CREATE OR REPLACE FUNCTION ${pgKeepName(occurred)}() RETURNS trigger
-LANGUAGE plpgsql AS $$
+${PG_FUNCTION}
 BEGIN
   IF TG_OP = 'DELETE' AND OLD."${occurred}" < clock_timestamp() - (TG_ARGV[0] || ' milliseconds')::interval THEN
     RETURN OLD;
@@ -90,7 +96,7 @@ $$;`;
 function pg(tables: string[], keep: number | undefined, occurred: string): string {
   const parts = [
     `CREATE OR REPLACE FUNCTION opentrail_append_only() RETURNS trigger
-LANGUAGE plpgsql AS $$
+${PG_FUNCTION}
 BEGIN
   RAISE EXCEPTION 'Opentrail: % on % is blocked. The audit log is append-only.', TG_OP, TG_TABLE_NAME
     USING ERRCODE = 'insufficient_privilege';
@@ -128,8 +134,11 @@ function mysql(tables: { name: string; columns: string[] }[], keep: number | und
   for (const [i, { name: t, columns }] of tables.entries()) {
     // INSERT ... ON DUPLICATE KEY UPDATE fires the update trigger even when it
     // changes nothing; that is how a repeated idempotency key is skipped, so
-    // an update that leaves every column as it was is let through.
-    const same = columns.map((c) => `OLD.\`${c}\` <=> NEW.\`${c}\``).join("\n      AND ");
+    // an update that leaves every column as it was is let through. Compared as
+    // bytes: most collations say "Abebe" and "ABEBE" are equal.
+    const same = columns
+      .map((c) => `CAST(OLD.\`${c}\` AS BINARY) <=> CAST(NEW.\`${c}\` AS BINARY)`)
+      .join("\n      AND ");
     // A column added later isn't in that list, so it could change freely: while the table has
     // other columns than the guard was made for, every update is refused. Inside a trigger,
     // DATABASE() is the trigger's own database.
@@ -180,7 +189,9 @@ BEGIN SELECT RAISE(ABORT, '${message("DELETE", t)}'); END;`;
     // INSERT OR REPLACE deletes a stored row with the same key and writes the new one, and
     // fires no DELETE trigger doing it. So a row whose key is stored is skipped, which is
     // also what ON CONFLICT DO NOTHING does for a repeated idempotency key.
-    const clash = keys.map((k) => `"${k}" = NEW."${k}"`).join(" OR ");
+    // REPLACE does the same for a row with the same rowid, when the statement gives one.
+    // When it doesn't, NEW.rowid is -1 here.
+    const clash = [...keys.map((k) => `"${k}" = NEW."${k}"`), "(NEW.rowid > 0 AND rowid = NEW.rowid)"].join(" OR ");
     parts.push(
       `DROP TRIGGER IF EXISTS "${identifier(`${t}_no_update`)}";`,
       `CREATE TRIGGER "${identifier(`${t}_no_update`)}" BEFORE UPDATE ON "${t}"

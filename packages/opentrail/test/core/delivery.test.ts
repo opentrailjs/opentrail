@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
 import type { DeliveryReport } from "../../src/delivery";
 import { isRejected, rejected } from "../../src/delivery-errors";
@@ -368,6 +368,11 @@ describe("more events than the mark remembers", () => {
   });
 
   it("never loses a late commit hidden among more than 2000 recent events", async () => {
+    // A clock that stands still: on a slow machine, the late event would be older than the window by now.
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     const r = recorder("busy", { batchSize: 100 });
     const { audit, database } = setupWindow("2s", r.plugin);
     const first = (await audit.log({ action: "invoice.updated" })) as AuditEvent;
@@ -385,7 +390,7 @@ describe("more events than the mark remembers", () => {
     const late = idAt(now - 1_490);
     await database.insert([{ ...template, id: late, occurredAt: new Date(now - 1_490) }]);
     await audit.deliver({ maxBatches: 100 });
-    await sleep(2_100);
+    vi.setSystemTime(now + 2_100);
     await audit.deliver({ maxBatches: 100 });
     expect(r.ids().filter((id) => id === late)).toHaveLength(1);
     expect(new Set(r.ids()).size).toBe(2502);

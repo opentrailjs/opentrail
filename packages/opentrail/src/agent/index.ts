@@ -1,4 +1,4 @@
-import { OpentrailError } from "../errors";
+import { failureReason, OpentrailError } from "../errors";
 import type { MaybePromise } from "../integrations";
 import type { ContextResult, LogInput, OpentrailOptions } from "../opentrail";
 import type { Actor, RequestContext, Target } from "../types";
@@ -275,7 +275,10 @@ async function begin<Extra>(
         }),
       );
     } catch (error) {
-      (audit.options?.logger ?? console).warn(`[opentrail] Could not record the "${call.tool}" tool call.`, error);
+      // A database's error quotes the event, so only its reason is logged.
+      const lost = error instanceof OpentrailError && error.code === "WRITE_FAILED";
+      const why = lost ? failureReason(error.cause) : error;
+      (audit.options?.logger ?? console).warn(`[opentrail] Could not record the "${call.tool}" tool call.`, why);
     }
   };
   return { ctx, finish };

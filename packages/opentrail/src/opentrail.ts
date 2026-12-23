@@ -5,14 +5,15 @@ import type {
   AcceptLateRequest,
   CheckpointReport,
   CheckpointRunOptions,
+  VerifyOptions,
   VerifyReport,
 } from "./checkpoint";
 import { BASE_ERROR_CODES } from "./error-codes";
 
 type CheckpointPrune = Pick<ReturnType<typeof import("./checkpoint").createCheckpoints>, "prune">;
 
-import { type CheckpointOptions, resolveCheckpointOptions } from "./checkpoint-config";
-import { createContextStore } from "./context";
+import { type CheckpointOptions, LATE_ACTION, resolveCheckpointOptions } from "./checkpoint-config";
+import { asId, createContextStore, toActor } from "./context";
 import { decodeCursor, encodeCursor } from "./cursor";
 import {
   createDelivery,
@@ -28,7 +29,7 @@ import {
 } from "./delivery";
 import type { DeliveryHealth, DeliveryHealthOptions } from "./delivery-health";
 import { parseDuration } from "./duration";
-import { OpentrailError } from "./errors";
+import { failureReason, OpentrailError } from "./errors";
 import { withExactQuery } from "./exact";
 import type { ExportFormat } from "./export";
 import type { ApiCall, Authorize, Handler } from "./handler";
@@ -79,6 +80,7 @@ import { fromStoredEvent, toStoredEvent } from "./stored";
 import { storableValue } from "./text";
 import type {
   Actor,
+  ActorInput,
   ActorType,
   AdapterQueryResult,
   AuditEvent,
@@ -86,12 +88,14 @@ import type {
   ContextHeaderStatus,
   EventContext,
   FieldValue,
+  Id,
   NormalizedQuery,
   OpentrailAdapter,
   Outcome,
   RequestContext,
+  RequestContextInput,
   StoredEvent,
-  Target,
+  TargetInput,
 } from "./types";
 import { plainCopy } from "./values";
 
@@ -228,19 +232,19 @@ export type ActionName<O> = (keyof ActionsOf<O> & string) | (StrictOf<O> extends
 
 type TargetFor<O, A extends string> = A extends keyof ActionsOf<O>
   ? ActionsOf<O>[A] extends { target: infer T extends string }
-    ? { target: Target<T> }
-    : { target?: Target }
-  : { target?: Target };
+    ? { target: TargetInput<T> }
+    : { target?: TargetInput }
+  : { target?: TargetInput };
 
 /** What `audit.log()` takes. Fields left out come from the current context. */
 export type LogInput<O, A extends string> = {
   action: A;
   outcome?: Outcome;
   /** Defaults to the context actor, then to `{ type: "system", id: "system" }`. */
-  actor?: Actor;
+  actor?: ActorInput;
   changes?: Changes;
   context?: EventContext;
-  organizationId?: string;
+  organizationId?: Id;
   metadata?: Record<string, unknown>;
   /** Values for the extra columns that plugins add with `schema`. */
   fields?: Record<string, FieldValue>;
@@ -267,17 +271,18 @@ type AnyLogInput<O> =
 export type ContextResult<T> = T extends Promise<unknown> ? T : T extends PromiseLike<infer U> ? Promise<U> : T;
 
 export interface QueryInput<A extends string = string> {
-  target?: { type: string; id: string };
+  target?: { type: string; id: Id };
   /**
    * What one actor did. With `includeOnBehalfOf`, also what others did for
    * them, with this id as `actor.onBehalfOf`: an agent, or an admin
    * impersonating them. `type` applies to what they did themselves.
    */
-  actor?: { id: string; type?: ActorType; includeOnBehalfOf?: boolean };
+  actor?: { id: Id; type?: ActorType; includeOnBehalfOf?: boolean };
   /** What actors did for this person: events with it as `actor.onBehalfOf`. */
-  onBehalfOf?: string;
+  onBehalfOf?: Id;
   action?: A | A[];
-  organizationId?: string;
+  /** One tenant's events. Leave it out to read every tenant's: `undefined` throws, so a missing id never does. */
+  organizationId?: Id;
   /** Every event of one piece of work: an API call and the queue jobs it started. */
   traceId?: string;
   /** Only successes, or only failures. */
@@ -328,7 +333,7 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
    * runs only when awaited, so it is awaited inside the context and you get
    * back a promise of its result.
    */
-  withContext<T>(ctx: RequestContext, fn: () => T): ContextResult<T>;
+  withContext<T>(ctx: RequestContextInput, fn: () => T): ContextResult<T>;
   /** Reads the current context. */
   context(): RequestContext | undefined;
   /**
@@ -433,9 +438,11 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
   checkpoint(opts?: CheckpointRunOptions): Promise<CheckpointReport>;
   /**
    * Checks every checkpoint and every event it covers, and names the first
-   * event that was changed, deleted or added since. Also run by `opentrail verify`.
+   * event that was changed, deleted or added since. Pass `expect`, a hash you
+   * kept outside the database, to also find checkpoints deleted from the end.
+   * Also run by `opentrail verify`.
    */
-  verify(): Promise<VerifyReport>;
+  verify(opts?: VerifyOptions): Promise<VerifyReport>;
   /**
    * Covers events that `verify()` reports as `late` or `added`, once you
    * have checked they are genuine: signs a revision of their checkpoint's
@@ -549,6 +556,7 @@ function validate(event: AuditEvent, options: OpentrailOptions): void {
     !Object.hasOwn(options.actions ?? {}, event.action) &&
     !isRetentionAction(event.action) &&
     event.action !== ERASE_ACTION &&
+    event.action !== LATE_ACTION &&
     event.action !== EXPORT_ACTION
   ) {
     fail(`Action "${event.action}" is not declared, and strictActions is on.`);
@@ -607,11 +615,6 @@ function snapshot<T extends LogInput<OpentrailOptions, string>>(input: T): T {
   if (input.metadata) copy.metadata = plainCopy(input.metadata) as Record<string, unknown>;
   if (input.changes) copy.changes = plainCopy(input.changes) as Changes;
   return copy;
-}
-
-/** Numeric ids, such as a serial or bigint primary key, are stored as text. */
-function asId<T>(value: T): T {
-  return (typeof value === "number" || typeof value === "bigint" ? String(value) : value) as T;
 }
 
 const keyReused = () =>
@@ -740,11 +743,9 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       occurredAt: new Date(ms),
       action: input.action,
       outcome: input.outcome ?? "success",
-      actor: { ...(input.actor ?? ctx?.actor ?? SYSTEM_ACTOR) },
+      actor: toActor(input.actor ?? ctx?.actor ?? SYSTEM_ACTOR),
       schemaVersion: 1,
     };
-    event.actor.id = asId(event.actor.id);
-    if (event.actor.onBehalfOf !== undefined) event.actor.onBehalfOf = asId(event.actor.onBehalfOf);
     if (input.target) event.target = { ...input.target, id: asId(input.target.id) };
     if (input.changes) event.changes = input.changes;
     if (context) event.context = context;
@@ -762,7 +763,8 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     for (const p of plugins) {
       if (!p.hooks?.before || event === null) continue;
       try {
-        event = await p.hooks.before(event, pluginCtx);
+        const changed = await p.hooks.before(event, pluginCtx);
+        if (changed !== undefined) event = changed;
       } catch (cause) {
         throw new OpentrailError("PLUGIN", `Plugin "${p.id}" failed in its before hook.`, { cause });
       }
@@ -812,7 +814,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     }
   }
 
-  function handleError(error: unknown, opts: WriteOptions | undefined): void {
+  function handleError(error: unknown, opts: WriteOptions | undefined, events: { action: string }[]): void {
     const err =
       error instanceof OpentrailError
         ? error
@@ -821,7 +823,13 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     if (opts?.tx !== undefined || options.onError === "throw" || err.code === "VALIDATION" || err.code === "CONFIG") {
       throw err;
     }
-    logger.warn(err.message, err.cause ?? "");
+    if (err.code !== "WRITE_FAILED") {
+      logger.warn(err.message, err.cause ?? "");
+      return;
+    }
+    const actions = [...new Set(events.map((e) => `"${e.action}"`))];
+    const named = actions.length > 3 ? `${actions.slice(0, 3).join(", ")} and others` : actions.join(", ");
+    logger.warn(`${err.message} Not stored: ${named}. Reason: ${failureReason(err.cause)}`);
   }
 
   /**
@@ -951,13 +959,15 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     if (!Number.isInteger(limit) || limit < 1) bad("limit must be a whole number of at least 1.");
     const out: NormalizedQuery = { limit: Math.min(limit, MAX_LIMIT) };
     if (q.target) {
-      if (!isNonEmptyString(q.target.type) || !isNonEmptyString(q.target.id)) bad("target needs a type and an id.");
+      const id = asId(q.target.id);
+      if (!isNonEmptyString(q.target.type) || !isNonEmptyString(id)) bad("target needs a type and an id.");
       out.targetType = q.target.type;
-      out.targetId = q.target.id;
+      out.targetId = id;
     }
     if (q.actor) {
-      if (!isNonEmptyString(q.actor.id)) bad("actor needs an id.");
-      out.actorId = q.actor.id;
+      const id = asId(q.actor.id);
+      if (!isNonEmptyString(id)) bad("actor needs an id.");
+      out.actorId = id;
       if (q.actor.type !== undefined) out.actorType = q.actor.type;
     }
     if (q.action !== undefined) {
@@ -966,13 +976,23 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       out.actions = actions;
     }
     if (q.onBehalfOf !== undefined) {
-      if (!isNonEmptyString(q.onBehalfOf)) bad("onBehalfOf must be a non-empty string.");
-      out.onBehalfOf = q.onBehalfOf;
+      const id = asId(q.onBehalfOf);
+      if (!isNonEmptyString(id)) bad("onBehalfOf must be a non-empty string.");
+      out.onBehalfOf = id;
     }
     if (q.actor?.includeOnBehalfOf !== undefined && typeof q.actor.includeOnBehalfOf !== "boolean") {
       bad("actor.includeOnBehalfOf must be true or false.");
     }
-    if (q.organizationId !== undefined) out.organizationId = q.organizationId;
+    if ("organizationId" in q) {
+      const id = asId(q.organizationId);
+      // Often a session with no active organization. Read as "no filter", it would give one tenant every other's events.
+      if (!isNonEmptyString(id)) {
+        bad(
+          `organizationId is ${id === "" ? "empty" : String(id)}. Pass one, or leave organizationId out to read every organization.`,
+        );
+      }
+      out.organizationId = id;
+    }
     if (q.traceId !== undefined) {
       if (!isNonEmptyString(q.traceId)) bad("traceId must be a non-empty string.");
       out.traceId = q.traceId;
@@ -1028,6 +1048,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         adapter,
         config: checkpointConfig,
         ensureInit,
+        log: (event) => audit.log(event as unknown as LogInput<O, ActionName<O>>),
         ...(retentionConfig ? { retentionTable: retentionConfig.tableName } : {}),
       }),
     );
@@ -1128,11 +1149,19 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         query: async (q) => audit.query(q as QueryInput<ActionName<O>>),
         get: async (id) => audit.get(id),
         recordExport: async (request, scope, { format, count, cut, filters, hidden }) => {
+          // What the app's own middleware found out about the request comes first, as for any event in it.
+          const { ip, userAgent, requestId, traceId } = store.get() ?? {};
+          const seen = requestContext(request, { clientIp: options.rateLimit?.clientIp });
           await audit.log({
             action: EXPORT_ACTION,
             ...(scope.viewer ? { actor: scope.viewer } : {}),
             ...(scope.organizationId !== undefined ? { organizationId: scope.organizationId } : {}),
-            context: requestContext(request),
+            context: {
+              ip: ip ?? seen.ip,
+              userAgent: userAgent ?? seen.userAgent,
+              requestId: requestId ?? seen.requestId,
+              traceId: traceId ?? seen.traceId,
+            },
             // Dates as ISO text, and nothing undefined: metadata is plain JSON.
             metadata: {
               format,
@@ -1143,10 +1172,12 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
             },
           } as unknown as LogInput<O, ActionName<O>>);
         },
-        export: async ({ format, max, hide, ...q }) => {
+        export: async ({ format, max, hide, signal, ...q }) => {
           const filters = q as QueryInput<string>;
           normalizeQuery({ ...filters, limit: MAX_LIMIT });
           return (await import("./export")).exportFile(format, max, MAX_LIMIT, async (cursor, limit) => {
+            // The client has left: reading on would only load the database.
+            signal?.throwIfAborted();
             const page = await audit.query({ ...filters, limit, cursor: cursor ?? filters.cursor } as QueryInput<
               ActionName<O>
             >);
@@ -1162,7 +1193,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         const [stored] = await write([event as LogInput<O, string>], opts);
         return stored ? (stored as AuditEvent<never>) : null;
       } catch (error) {
-        handleError(error, opts);
+        handleError(error, opts, [event]);
         return null;
       }
     },
@@ -1170,7 +1201,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       try {
         return (await write(events as LogInput<O, string>[], opts)) as AuditEvent<ActionName<O>>[];
       } catch (error) {
-        handleError(error, opts);
+        handleError(error, opts, events);
         return [];
       }
     },
@@ -1189,7 +1220,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       const row = await adapter.get(id);
       return row ? ((await readable([fromStoredEvent<ActionName<O>>(row)]))[0] ?? null) : null;
     },
-    withContext: <T>(ctx: RequestContext, fn: () => T) =>
+    withContext: <T>(ctx: RequestContextInput, fn: () => T) =>
       store.run(ctx, () => {
         const result = fn();
         // A Drizzle or Prisma query runs only when awaited. Awaited after run() returns, it
@@ -1238,7 +1269,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     deadLetters: (opts) => delivery.deadLetters(opts),
     redeliver: (req) => delivery.redeliver(req),
     checkpoint: async (opts) => (await requireCheckpoints("checkpoint()")).checkpoint(opts),
-    verify: async () => (await requireCheckpoints("verify()")).verify(),
+    verify: async (opts) => (await requireCheckpoints("verify()")).verify(opts),
     acceptLate: async (req) => (await requireCheckpoints("acceptLate()")).acceptLate(req),
     prune: async (opts) => (await requireRetention("prune()")).prune(opts),
     holds: {

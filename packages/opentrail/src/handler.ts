@@ -133,7 +133,10 @@ export interface EndpointContext {
   params: Record<string, string>;
   query: HandlerQuery;
   scope: AccessScope;
-  /** Reads events with the scope from `authorize` forced in, without what it hides. */
+  /**
+   * Reads events with the scope from `authorize` forced in, without what it
+   * hides. Asking for an organization or actor outside the scope finds none.
+   */
   queryEvents(q: ScopedQuery): Promise<{ events: AuditEvent[]; nextCursor?: string }>;
   opentrail: OpentrailContext;
 }
@@ -182,7 +185,7 @@ interface HandlerDeps {
   recordExport?(request: Request, scope: AccessScope, details: ExportDetails): Promise<void>;
   /** Reads the events for `GET {basePath}/export` into one file. */
   export?(
-    q: ScopedQuery & { format: "csv" | "ndjson"; max: number; hide?: readonly HiddenField[] },
+    q: ScopedQuery & { format: "csv" | "ndjson"; max: number; hide?: readonly HiddenField[]; signal?: AbortSignal },
   ): Promise<ExportFile>;
 }
 
@@ -261,7 +264,7 @@ function parseQuery(url: URL, endpoint: string, params: Record<string, string>):
   if (actorId !== undefined) {
     q.actor = { id: actorId };
     if (actorType !== undefined) q.actor.type = actorType as ActorType;
-    if (includeOnBehalfOf === "true") q.actor.includeOnBehalfOf = true;
+    if (includeOnBehalfOf !== undefined) q.actor.includeOnBehalfOf = includeOnBehalfOf === "true";
   }
   const onBehalfOf = text("onBehalfOf");
   if (onBehalfOf !== undefined) q.onBehalfOf = onBehalfOf;
@@ -284,7 +287,9 @@ function parseQuery(url: URL, endpoint: string, params: Record<string, string>):
     if (v === undefined) continue;
     // A date, or a date and time with `Z` or an offset: one without would be read in the server's time zone.
     const d = ISO_DATE.test(v) ? new Date(v) : new Date(Number.NaN);
-    if (Number.isNaN(d.getTime())) {
+    // JavaScript reads February 30 as March 2.
+    const day = v.slice(0, 10);
+    if (Number.isNaN(d.getTime()) || new Date(day).toISOString().slice(0, 10) !== day) {
       throw new BadRequest(`${key} must be an ISO 8601 date, such as 2026-12-01 or 2026-12-01T09:00:00Z.`);
     }
     q[key] = d;
@@ -451,17 +456,23 @@ function toScope(result: AuthorizeResult): AccessScope | undefined {
   return scope;
 }
 
-function applyScope<
-  Q extends { organizationId?: string; actor?: { id: string; type?: ActorType; includeOnBehalfOf?: boolean } },
->(q: Q, scope: AccessScope): Q {
-  let out = q;
-  if (scope.organizationId !== undefined) out = { ...out, organizationId: scope.organizationId };
-  if (scope.actor !== undefined) out = { ...out, actor: { ...scope.actor } };
+/** The query with the scope forced in. What it asks for within the scope still narrows it. */
+function applyScope(q: ScopedQuery, scope: AccessScope): ScopedQuery {
+  const { organizationId, ...rest } = q;
+  const id = scope.organizationId ?? organizationId;
+  // Left out when there is none: this reader may read every organization.
+  const out: ScopedQuery = id === undefined ? rest : { ...rest, organizationId: id };
+  if (scope.actor !== undefined) {
+    out.actor = { ...scope.actor };
+    const type = scope.actor.type ?? q.actor?.type;
+    if (type !== undefined) out.actor.type = type;
+    if (q.actor?.includeOnBehalfOf === false) out.actor.includeOnBehalfOf = false;
+  }
   return out;
 }
 
-/** Whether the request asks for an organization or actor that the scope rules out. */
-function outsideScope(query: HandlerQuery, scope: AccessScope): boolean {
+/** Whether a query asks for an organization or actor that the scope rules out. */
+function outsideScope(query: Pick<ScopedQuery, "organizationId" | "actor">, scope: AccessScope): boolean {
   if (scope.organizationId !== undefined && query.organizationId !== undefined) {
     if (query.organizationId !== scope.organizationId) return true;
   }
@@ -671,8 +682,11 @@ export function createHandler(deps: HandlerDeps): Handler {
         ...(cursor !== undefined ? { cursor } : {}),
         format,
         max,
+        signal: request.signal,
         ...(scope.hide ? { hide: scope.hide } : {}),
       });
+      // Nothing was downloaded, so nothing is recorded.
+      request.signal?.throwIfAborted();
       const day = new Date().toISOString().slice(0, 10);
       const headers: Record<string, string> = {
         "content-type": format === "csv" ? "text/csv; charset=utf-8" : "application/x-ndjson; charset=utf-8",
@@ -738,6 +752,8 @@ export function createHandler(deps: HandlerDeps): Handler {
           query,
           scope,
           queryEvents: async (q) => {
+            // Nothing the reader may see matches. The scope's own events would be an answer to another question.
+            if (outsideScope(q, scope)) return { events: [] };
             const result = await deps.query(applyScope(q, scope));
             return { ...result, events: result.events.map((e) => hideFields(e, scope.hide)) };
           },
@@ -754,7 +770,9 @@ export function createHandler(deps: HandlerDeps): Handler {
     return errorResponse(404, "NOT_FOUND", "Not found.");
   }
 
-  function failed(error: unknown): Response {
+  function failed(error: unknown, request: Request): Response {
+    // The client has left, so nobody reads this answer and nothing went wrong.
+    if (request.signal?.aborted && error === request.signal.reason) return new Response(null, { status: 499 });
     // A plugin meant it: answer as it says, without a warning.
     if (APIError.is(error)) return errorResponse(error.status, error.code, error.message, error.headers);
     if (error instanceof BadRequest) return errorResponse(400, "INVALID_QUERY", error.message);
@@ -811,7 +829,7 @@ export function createHandler(deps: HandlerDeps): Handler {
     try {
       response = await route(request, undefined);
     } catch (error) {
-      response = failed(error);
+      response = failed(error, request);
     }
     if (input.asResponse) return response;
     // A file, or a Response a plugin made itself, goes back as it is.
@@ -836,12 +854,12 @@ export function createHandler(deps: HandlerDeps): Handler {
         try {
           answer = (await origins.check(before.request)) ?? (await route(before.request, corsOrigin));
         } catch (error) {
-          answer = failed(error);
+          answer = failed(error, request);
         }
         response = await pluginResponse(answer);
       }
     } catch (error) {
-      response = failed(error);
+      response = failed(error, request);
     }
     // Errors too, so the page on the other origin can read why.
     return corsOrigin ? withCors(response, corsOrigin) : response;

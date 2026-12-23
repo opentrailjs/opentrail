@@ -414,7 +414,7 @@ for (const target of kyselyDatabases) {
       await audit.log({ action: "invoice.updated", fields: { score: 9 } });
       await sleep(5);
       expect((await audit.checkpoint()).created.map((c) => c.seq)).toEqual([2]);
-      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 5, accepted: 1 });
+      expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 6, accepted: 1 });
     });
 
     it("locks one person's data, erases it, and verify still passes", async () => {

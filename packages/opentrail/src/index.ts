@@ -8,6 +8,7 @@ export type {
   Checkpoint,
   CheckpointReport,
   CheckpointRunOptions,
+  VerifyOptions,
   VerifyProblem,
   VerifyReport,
 } from "./checkpoint";
@@ -16,6 +17,7 @@ export {
   type CheckpointOptions,
   checkpointTable,
   DEFAULT_CHECKPOINT_TABLE,
+  LATE_ACTION,
 } from "./checkpoint-config";
 export { mergeContext } from "./context";
 export { decodeCursor, encodeCursor } from "./cursor";
@@ -145,6 +147,7 @@ export { fromStoredEvent, toStoredEvent } from "./stored";
 export type { SpanLike, TracerLike } from "./tracing";
 export type {
   Actor,
+  ActorInput,
   ActorType,
   AdapterQueryResult,
   AuditEvent,
@@ -153,6 +156,7 @@ export type {
   EventContext,
   FieldDef,
   FieldValue,
+  Id,
   JsonObject,
   JsonValue,
   NormalizedQuery,
@@ -160,9 +164,11 @@ export type {
   OpentrailSchema,
   Outcome,
   RequestContext,
+  RequestContextInput,
   RowReadOptions,
   RowUpdateOptions,
   StoredEvent,
   TableDef,
   Target,
+  TargetInput,
 } from "./types";

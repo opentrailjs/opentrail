@@ -1,3 +1,4 @@
+import { DrizzleQueryError } from "drizzle-orm/errors";
 import { describe, expect, it, vi } from "vitest";
 import { defineActions } from "../../src/actions";
 import { memoryAdapter } from "../../src/adapters/memory";
@@ -6,7 +7,7 @@ import { isEventId } from "../../src/id";
 import { opentrail } from "../../src/opentrail";
 import type { OpentrailPlugin } from "../../src/plugin";
 import { DEFAULT_REDACT_KEYS, REDACTED } from "../../src/redact";
-import type { OpentrailAdapter } from "../../src/types";
+import type { NormalizedQuery, OpentrailAdapter, StoredEvent } from "../../src/types";
 
 function quietLogger() {
   return { warn: vi.fn() };
@@ -341,6 +342,45 @@ describe("errors", () => {
     expect(logger.warn).toHaveBeenCalledTimes(2);
   });
 
+  it("says why a write failed, and nothing of what was being written", async () => {
+    // As Postgres, Drizzle and Prisma throw them.
+    const row = "Failing row contains (Sara Private, 203.0.113.7)";
+    const driver = Object.assign(new Error('relation "audit_event" does not exist'), { code: "42P01", detail: row });
+    const drizzle = new DrizzleQueryError('insert into "audit_event" values ($1)', ["Sara Private"], driver);
+    const prisma = new Error(
+      '\nInvalid `createMany()` invocation:\n\n{ name: "Sara Private" }\n\nArgument `action` is missing.',
+    );
+    prisma.name = "PrismaClientValidationError";
+    const refused = Object.assign(new AggregateError([]), { code: "ECONNREFUSED" });
+    const failures: [unknown, string][] = [
+      [driver, 'relation "audit_event" does not exist (42P01)'],
+      [drizzle, 'relation "audit_event" does not exist (42P01)'],
+      [prisma, "Argument `action` is missing."],
+      [refused, "ECONNREFUSED"],
+      ["Sara Private", "unknown error"],
+    ];
+    for (const [error, reason] of failures) {
+      const logger = quietLogger();
+      const database = {
+        ...memoryAdapter(),
+        insert: async () => {
+          throw error;
+        },
+      };
+      const event = { action: "user.updated", actor: { type: "user" as const, id: "u1", name: "Sara Private" } };
+      const audit = opentrail({ database, logger });
+      expect(await audit.log(event)).toBeNull();
+      expect(await audit.logMany([event, event, { action: "user.deleted" }])).toEqual([]);
+      const why = `Reason: ${reason}`;
+      expect(logger.warn.mock.calls).toEqual([
+        [`[opentrail] Failed to write audit event. Not stored: "user.updated". ${why}`],
+        [`[opentrail] Failed to write audit event. Not stored: "user.updated", "user.deleted". ${why}`],
+      ]);
+      // An app that asked for the error gets all of it.
+      await expect(opentrail({ database, onError: "throw" }).log(event)).rejects.toMatchObject({ cause: error });
+    }
+  });
+
   it('throws with onError: "throw"', async () => {
     const audit = opentrail({ database: failing(), onError: "throw" });
     const err = await audit.log({ action: "invoice.updated" }).catch((e) => e);
@@ -408,11 +448,11 @@ describe("errors", () => {
 
   it("stores numeric ids as text", async () => {
     const audit = opentrail({ database: memoryAdapter() });
-    const event = await audit.withContext({ organizationId: 7 as never }, () =>
+    const event = await audit.withContext({ organizationId: 7 }, () =>
       audit.log({
         action: "invoice.updated",
-        actor: { type: "user", id: 12 as never, onBehalfOf: 13n as never },
-        target: { type: "invoice", id: 99 as never },
+        actor: { type: "user", id: 12, onBehalfOf: 13n },
+        target: { type: "invoice", id: 99 },
       }),
     );
     expect(event).toMatchObject({ actor: { id: "12", onBehalfOf: "13" }, target: { id: "99" }, organizationId: "7" });
@@ -431,6 +471,42 @@ describe("errors", () => {
     await expect(audit.log({ action: "a.b", fields: { constructor: "x" } })).rejects.toThrow(
       /Unknown field "constructor"/,
     );
+  });
+
+  it("keeps an event whose before hook returns nothing, and what the hook changed on it", async () => {
+    const plugins: OpentrailPlugin[] = [
+      { id: "watch", hooks: { before: () => {} } },
+      {
+        id: "tag",
+        hooks: {
+          before: async (e) => {
+            e.metadata = { tagged: true };
+          },
+        },
+      },
+    ];
+    const audit = opentrail({ database: memoryAdapter(), plugins });
+    expect(await audit.log({ action: "a.b" })).toMatchObject({ action: "a.b", metadata: { tagged: true } });
+  });
+
+  it("works with an adapter that is a class with private fields", async () => {
+    class ClassAdapter implements OpentrailAdapter {
+      readonly id = "class";
+      readonly #inner = memoryAdapter();
+      insert(events: StoredEvent[]) {
+        return this.#inner.insert(events);
+      }
+      query(q: NormalizedQuery) {
+        return this.#inner.query(q);
+      }
+      get(id: string) {
+        return this.#inner.get(id);
+      }
+    }
+    const audit = opentrail({ database: new ClassAdapter(), onError: "throw" });
+    const event = await audit.log({ action: "a.b" });
+    expect(await audit.get(event?.id ?? "")).toEqual(event);
+    expect((await audit.query()).events).toEqual([event]);
   });
 
   it("refuses a before hook that moves occurredAt away from the time in the id", async () => {
@@ -562,6 +638,19 @@ describe("query", () => {
     const audit = await seeded(120);
     expect((await audit.query()).events).toHaveLength(50);
     expect((await audit.query({ limit: 500 })).events).toHaveLength(100);
+  });
+
+  it("refuses an organizationId that is undefined, which would read every organization", async () => {
+    const audit = await seeded(1);
+    const session: { activeOrganizationId?: string } = {};
+    const query = { organizationId: session.activeOrganizationId };
+    await expect(audit.query(query)).rejects.toMatchObject({
+      code: "INVALID_QUERY",
+      message: expect.stringContaining("leave organizationId out to read every organization"),
+    });
+    await expect(audit.query({ organizationId: null as never })).rejects.toMatchObject({ code: "INVALID_QUERY" });
+    await expect(audit.query({ organizationId: "" })).rejects.toMatchObject({ code: "INVALID_QUERY" });
+    expect((await audit.query({})).events).toHaveLength(1);
   });
 
   it("rejects a bad limit or cursor", async () => {
