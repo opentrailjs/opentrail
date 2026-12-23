@@ -255,9 +255,20 @@ export class OpentrailClientError extends Error {
     readonly status: number,
     /** The server's error code, e.g. `"FORBIDDEN"`. */
     readonly code: string,
+    options?: { cause?: unknown },
   ) {
-    super(message);
+    super(message, options);
   }
+}
+
+/** For an answer the audit endpoint doesn't send, such as a login page, or the app's own page for a wrong path. */
+function unexpected(baseURL: string, status: number): OpentrailClientError {
+  return new OpentrailClientError(
+    `${baseURL} didn't answer as the audit endpoint does. Check that baseURL is where audit.handler is mounted, ` +
+      "and that no login page answers in its place.",
+    status,
+    "INVALID_RESPONSE",
+  );
 }
 
 /** Turns a wire event back into an `AuditEvent` with a real `Date`. */
@@ -322,6 +333,8 @@ export function createOpentrailClient<
       signal?: AbortSignal | undefined;
       /** Return the response itself when it succeeded, for a file. */
       raw?: boolean;
+      /** The key every answer of this route has. */
+      has?: string;
       headers?: HeadersInit | undefined;
     },
   ): Promise<T> {
@@ -343,18 +356,24 @@ export function createOpentrailClient<
         ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
         ...(init.signal ? { signal: init.signal } : {}),
       });
-    } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") throw err;
-      throw new OpentrailClientError("Could not reach the audit endpoint.", 0, "NETWORK_ERROR");
+    } catch (cause) {
+      if (cause instanceof Error && cause.name === "AbortError") throw cause;
+      throw new OpentrailClientError("Could not reach the audit endpoint.", 0, "NETWORK_ERROR", { cause });
     }
 
-    if (init.raw && res.ok) return res as T;
+    if (init.raw && res.ok) {
+      if (/^text\/html/i.test(res.headers.get("content-type") ?? "")) throw unexpected(baseURL, res.status);
+      return res as T;
+    }
     const text = await res.text();
     let body: unknown;
     try {
       body = text ? JSON.parse(text) : undefined;
     } catch {
-      body = undefined;
+      if (res.ok) throw unexpected(baseURL, res.status);
+    }
+    if (res.ok && init.has && !(body as Record<string, unknown> | undefined)?.[init.has]) {
+      throw unexpected(baseURL, res.status);
     }
     if (!res.ok) {
       // audit.handler sends { error: { code, message } }; Better Auth's endpoints, { code, message }.
@@ -397,6 +416,7 @@ export function createOpentrailClient<
       const body = await request<FeedResponse>("/feed", {
         search: feedSearchParams(params as FeedParams | undefined),
         signal: opts?.signal,
+        has: "events",
       });
       return {
         events: body.events.map((e) => reviveEvent<A>(e)),
@@ -407,11 +427,12 @@ export function createOpentrailClient<
     async event(id, opts) {
       const body = await request<{ event: WireEvent; actions: ActionMap }>(`/events/${encodeURIComponent(id)}`, {
         signal: opts?.signal,
+        has: "event",
       });
       return { event: reviveEvent<A>(body.event), actions: body.actions ?? {} };
     },
     async actions(opts) {
-      return (await request<ActionsResponse>("/actions", { signal: opts?.signal })).actions ?? {};
+      return (await request<ActionsResponse>("/actions", { signal: opts?.signal, has: "actions" })).actions;
     },
     async download(params, opts) {
       const search = feedSearchParams(params as FeedParams | undefined);

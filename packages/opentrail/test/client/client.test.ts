@@ -113,6 +113,39 @@ describe("opentrail/client", () => {
     expect((error as OpentrailClientError).status).toBe(403);
   });
 
+  it("says so when something else than the audit endpoint answers, such as a login page", async () => {
+    const page = () =>
+      new Response("<!doctype html><title>Sign in</title>", {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    const answers: Record<string, () => Response> = {
+      "a login page": page,
+      "JSON of another API": () => Response.json({ ok: true }),
+      nothing: () => new Response(null, { status: 204 }),
+    };
+    for (const [what, answer] of Object.entries(answers)) {
+      const client = createOpentrailClient({ baseURL: "/api/audit", fetch: async () => answer() });
+      for (const call of [() => client.feed(), () => client.event("e1"), () => client.actions()]) {
+        const error = await call().catch((e: unknown) => e);
+        expect(error, what).toBeInstanceOf(OpentrailClientError);
+        expect(error, what).toMatchObject({ code: "INVALID_RESPONSE" });
+        expect((error as Error).message, what).toMatch(
+          /^\/api\/audit didn't answer as the audit endpoint does.*baseURL/,
+        );
+      }
+    }
+    // It would be saved as audit.csv.
+    const client = createOpentrailClient({ baseURL: "/api/audit", fetch: async () => page() });
+    await expect(client.download()).rejects.toMatchObject({ code: "INVALID_RESPONSE", status: 200 });
+    await expect(client.$fetch("/anything")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+  });
+
+  it("keeps the reason a request got no answer", async () => {
+    const reason = new TypeError("Failed to fetch");
+    const client = createOpentrailClient({ baseURL: "/api/audit", fetch: async () => Promise.reject(reason) });
+    await expect(client.feed()).rejects.toMatchObject({ code: "NETWORK_ERROR", status: 0, cause: reason });
+  });
+
   it("types $ERROR_CODES as it has them: the plugins' only with their client plugins, as Better Auth's", () => {
     const { audit, fetch } = setup();
     // The server's type alone can't bring the codes' values to the browser.
