@@ -34,7 +34,7 @@ With Better Auth's `twoFactor()` plugin, list `opentrailAudit` after it: `plugin
 | Action                             | When                                                             |
 | ---------------------------------- | ---------------------------------------------------------------- |
 | `user.signed_up`                   | An account is created, by any method                             |
-| `user.signed_in`                   | A sign-in by any method. Failed password and two-factor code sign-ins too, as `failure` |
+| `user.signed_in`                   | A sign-in by any method, with the `method`: a password, a provider, SSO, a passkey, another device's code, or a plugin of your own that starts a session. For SSO, with the `provider`. Failed password and two-factor code sign-ins too, as `failure` |
 | `user.signed_out`                  | A signed-in user signs out                                       |
 | `user.password_changed`            | The user changes their password                                  |
 | `user.password_reset`              | A password is reset with a reset link                            |

@@ -273,6 +273,11 @@ const DECIDES_SIGN_IN: Record<string, string> = { "two-factor": "twoFactor()" };
 /** Better Auth's two-factor plugin keeps a pending sign-in in this cookie between the password and the code. */
 const TWO_FACTOR_COOKIE = "two_factor";
 
+/** Routes that start a session and say so another way: `user.signed_up` and `user.password_changed`. */
+function startsSessionOtherwise(path: string): boolean {
+  return path.startsWith("/sign-up/") || path === "/change-password";
+}
+
 function isSignInPath(path: unknown): path is string {
   if (typeof path !== "string") return false;
   return (
@@ -292,7 +297,10 @@ function failedStatus(returned: unknown): { code?: string } | undefined {
   return typeof body?.code === "string" ? { code: body.code } : {};
 }
 
-/** `"/sign-in/email"` is `"email"`, `"/callback/google"` is `"google"`, `"/magic-link/verify"` is `"magic-link"`. */
+/**
+ * `"/sign-in/email"` is `"email"`, `"/callback/google"` is `"google"`,
+ * `"/magic-link/verify"` is `"magic-link"`, `"/sso/callback/acme"` is `"sso"`.
+ */
 function methodOf(ctx: Ctx): string | undefined {
   const path: unknown = ctx?.path;
   if (typeof path !== "string") return undefined;
@@ -395,6 +403,9 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
       sessions?: { userId: string; count: number; actor: Actor };
     }
   >();
+  // Requests that started a session. Better Auth's own paths are known; SSO, device sign-in and any
+  // other plugin's are found by this, whatever their path.
+  const startedSession = new WeakSet<object>();
   // Users created in this request: the account a sign-up makes alongside one isn't a link.
   const createdUsers = new WeakMap<object, Set<string>>();
   const remember = (ctx: Ctx, values: NonNullable<ReturnType<typeof pending.get>>) =>
@@ -619,6 +630,13 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
                     target: userTarget(user),
                     metadata: { provider: account.providerId },
                   });
+                },
+              },
+            },
+            session: {
+              create: {
+                async after(_session: unknown, ctx: Ctx | null) {
+                  if (ctx?.context) startedSession.add(ctx.context);
                 },
               },
             },
@@ -857,6 +875,26 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
                 reason: failure.code,
                 email: !user && options.logUnknownEmails ? email : undefined,
               },
+            });
+          }),
+        },
+        {
+          matcher: (ctx: Ctx) =>
+            typeof ctx?.path === "string" &&
+            startedSession.has(ctx.context) &&
+            !isSignInPath(ctx.path) &&
+            !startsSessionOtherwise(ctx.path),
+          handler: createAuthMiddleware(async (ctx) => {
+            const newSession = ctx.context.newSession as SessionLike | null | undefined;
+            // An admin who starts to impersonate someone isn't that person signing in.
+            if (!newSession?.user || newSession.session.impersonatedBy || failedStatus(ctx.context.returned)) return;
+            // Someone already signed in gets a renewed session, not a sign-in.
+            if ((await resolveSession(ctx))?.user.id === newSession.user.id) return;
+            const provider: unknown = ctx.params?.providerId;
+            await record(ctx, "user.signed_in", {
+              actor: sessionActor(newSession),
+              target: userTarget(newSession.user),
+              metadata: { method: methodOf(ctx), provider: typeof provider === "string" ? provider : undefined },
             });
           }),
         },
