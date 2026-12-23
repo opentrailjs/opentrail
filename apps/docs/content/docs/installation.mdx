@@ -202,27 +202,47 @@ Your editor then completes action names, and TypeScript rejects an action logged
 
 ### Decide who can read the feed
 
-The feed serves your events to your users. Until you say who may read what, it answers 403 to everyone, so nobody reads the log by accident. Add `authorize`, which gets each request and returns what that person may read:
+The feed shows your events to your users. Until you say who may read what, nobody can: every request gets 403.
 
 <Tabs groupId="auth" persist items={["Better Auth", "Other auth"]}>
 
 <Tab value="Better Auth">
 
-```ts title="lib/audit.ts"
-import { ownActivity } from "opentrail/better-auth";
-import { auth } from "@/lib/auth"; // your Better Auth instance
+Add the Opentrail plugin to your auth. Better Auth then serves the feed with the session it already has, and records sign-ins and team changes for you:
 
-export const audit = opentrail({
-  // ...other options
-  authorize: ownActivity(auth, { organization: true }),
+```ts title="lib/auth.ts"
+import { betterAuth } from "better-auth";
+import { opentrailAudit } from "opentrail/better-auth";
+import { audit } from "@/lib/audit";
+
+export const auth = betterAuth({
+  // ...your options
+  plugins: [opentrailAudit({ audit, feed: { access: "own" } })],
 });
 ```
 
-Each signed-in person reads their own activity in their active organization. Does your `lib/auth.ts` add Opentrail's Better Auth plugin? Then let Better Auth serve the feed instead, so the two files don't import each other. See [The feed, served by Better Auth](/docs/better-auth#the-feed-served-by-better-auth).
+With `"own"`, each person reads their own activity. With Better Auth's `organization()` plugin you can write `"organization"` instead, and each member reads everything in their active organization. You can also [decide by role](/docs/better-auth#the-feed-served-by-better-auth).
+
+The plugin has its own actions. Add them to yours:
+
+```ts title="lib/audit.ts"
+import { authActions } from "opentrail/better-auth";
+
+export const audit = opentrail({
+  // ...other options
+  actions: defineActions({
+    ...authActions,
+    "invoice.created": { target: "invoice" },
+    // ...your other actions
+  }),
+});
+```
 
 </Tab>
 
 <Tab value="Other auth">
+
+Add `authorize`. It gets each request, and returns what that person may read:
 
 ```ts title="lib/audit.ts"
 export const audit = opentrail({
@@ -240,10 +260,6 @@ export const audit = opentrail({
 
 `getSessionUser` stands for the way your app reads the signed-in user from a request.
 
-</Tab>
-
-</Tabs>
-
 | Return                | They can read                                           |
 | --------------------- | ------------------------------------------------------- |
 | `false`               | Nothing: the request gets 403                           |
@@ -253,13 +269,19 @@ export const audit = opentrail({
 
 See [Who can read what](/docs/feed#who-can-read-what) for every choice.
 
+</Tab>
+
+</Tabs>
+
 </Step>
 
 <Step>
 
 ### Mount the handler
 
-The handler serves the feed at `/api/audit`. Add a catch-all route for it in your framework:
+**With Better Auth, skip this step.** The plugin serves the feed at `/api/auth/audit`, and you have a route for that already.
+
+With other auth, the handler serves the feed at `/api/audit`. Add a catch-all route for it in your framework:
 
 <Tabs groupId="framework" persist items={["Next.js", "Express", "Fastify", "Hono", "NestJS", "Other"]}>
 
@@ -342,7 +364,7 @@ import { createOpentrailClient } from "opentrail/client";
 import type { audit } from "@/lib/audit";
 
 export const opentrailClient = createOpentrailClient<typeof audit>({
-  baseURL: "/api/audit", // where you mounted the handler
+  baseURL: "/api/audit", // with Better Auth: "/api/auth/audit"
 });
 ```
 
@@ -364,12 +386,15 @@ Copy this prompt into your coding assistant. It points the assistant at these do
 Add Opentrail audit logs to this app. Read https://opentrail.dev/llms-full.txt first.
 1. Install the opentrail package and add OPENTRAIL_SECRET to .env (npx opentrail secret).
 2. Create lib/audit.ts with opentrail(), the adapter for our ORM (opentrail/drizzle, opentrail/prisma
-   or opentrail/kysely), defineActions for our main records, and an authorize function that only
-   lets signed-in users read their own organization.
+   or opentrail/kysely), and defineActions for our main records.
+   If we use Better Auth, add opentrailAudit({ audit, feed: { access: "organization" } }) to its plugins
+   and don't write authorize. If not, write an authorize function that only lets signed-in users read
+   their own organization.
 3. Create the audit table with npx opentrail generate (Drizzle, Prisma) or npx opentrail migrate (Kysely).
 4. Record changes to our main tables with withAudit (Drizzle) or opentrailExtension (Prisma).
 5. Wrap request handlers or server actions in audit.withContext with the signed-in user.
-6. Mount audit.handler at /api/audit, create the client, and add an ActivityFeed to the record pages.
+6. Create the client and add an ActivityFeed to the record pages. With Better Auth its baseURL is
+   /api/auth/audit. If not, mount audit.handler at /api/audit first.
 Don't log passwords or tokens by hand; Opentrail redacts them anyway. Ask before changing auth code.
 ```
 

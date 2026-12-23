@@ -18,6 +18,8 @@ icon: KeyRound
 
 Your app needs [Better Auth](https://www.better-auth.com/docs/installation) and an [audit table](/docs/installation) first. If you have both, go on.
 
+Did you pick Better Auth in [Installation](/docs/installation#decide-who-can-read-the-feed)? Then the plugin is there already. Go to [Use the session as the actor](#use-the-session-as-the-actor).
+
 </Step>
 
 <Step>
@@ -58,6 +60,10 @@ export const auth = betterAuth({
 });
 ```
 
+<Callout type="warn">
+  Does your `lib/audit.ts` have `authorize: ownActivity(auth)` or `accessByRole(auth)`? Remove it, with its import of `@/lib/auth`. The two files would import each other, and every page that signs someone in would fail with "Cannot access 'audit' before initialization". [Better Auth serves the feed](#the-feed-served-by-better-auth) instead.
+</Callout>
+
 If you use Better Auth's `twoFactor()` plugin, put `opentrailAudit` after it.
 
 </Step>
@@ -90,6 +96,40 @@ export const PATCH = withOpentrail(audit, updateInvoice, betterAuthContext(auth)
 ```
 
 It works the same with Express, Fastify, Hono and NestJS: `opentrailExpress(audit, betterAuthContext(auth))`.
+
+### In a server action
+
+A Next.js server action has no request to wrap. Write this once, and run your actions in it:
+
+```ts title="lib/session.ts"
+import { headers } from "next/headers";
+import { headersContext } from "opentrail";
+import { audit } from "@/lib/audit";
+import { auth } from "@/lib/auth";
+
+export async function asUser<T>(work: () => Promise<T>): Promise<T> {
+  const requestHeaders = await headers();
+  const session = await auth.api.getSession({ headers: requestHeaders });
+  if (!session) throw new Error("Sign in first");
+  return audit.withContext(
+    {
+      ...headersContext(requestHeaders), // IP, user agent, request id
+      actor: { type: "user", id: session.user.id, name: session.user.name },
+      organizationId: session.session.activeOrganizationId ?? undefined, // with the organization() plugin
+    },
+    work,
+  );
+}
+```
+
+```ts title="app/invoices/actions.ts"
+"use server";
+import { asUser } from "@/lib/session";
+
+export async function sendInvoice(id: string) {
+  await asUser(() => markSent(id)); // your own code
+}
+```
 
 ## The feed, served by Better Auth
 
@@ -151,6 +191,38 @@ export function MyActivity() {
 }
 ```
 
+### Read it on the server
+
+In a Server Component, call the same endpoint through `auth.api`:
+
+```tsx title="app/activity/page.tsx"
+import { headers } from "next/headers";
+import { formatEvent } from "opentrail";
+import { Suspense } from "react";
+import { auth } from "@/lib/auth";
+
+export default function ActivityPage() {
+  return (
+    <Suspense fallback={<p>Loading…</p>}>
+      <Activity />
+    </Suspense>
+  );
+}
+
+async function Activity() {
+  const { events, actions } = await auth.api.getAuditFeed({ headers: await headers() });
+  return (
+    <ul>
+      {events.map((event) => (
+        <li key={event.id}>{formatEvent(event, { actions })}</li>
+      ))}
+    </ul>
+  );
+}
+```
+
+`audit.api.feed`, from other pages of these docs, asks `opentrail({ authorize })`. You don't have one here, so it answers 403.
+
 ### The endpoints
 
 | Endpoint                         | On the server     | What it answers                                                   |
@@ -160,7 +232,7 @@ export function MyActivity() {
 | `GET /api/auth/audit/actions`    | `getAuditActions` | Your actions, with their messages                                 |
 | `GET /api/auth/audit/export`     | `exportAuditLog`  | A CSV or NDJSON file. The download itself is logged               |
 
-Call them on the server through `auth.api`, such as `auth.api.getAuditFeed({ headers })`. Without a session they answer 401.
+Without a session they answer 401.
 
 ## Without the plugin
 
@@ -182,7 +254,7 @@ export const audit = opentrail({
 
 Both answer 403 without a session, and 500 when the session can't be read, so an outage doesn't look like a refusal.
 
-Don't use them together with the plugin: `lib/audit.ts` and `lib/auth.ts` would import each other, and your app wouldn't start. With the plugin, let [Better Auth serve the feed](#the-feed-served-by-better-auth).
+Use these only without the plugin. With it, let [Better Auth serve the feed](#the-feed-served-by-better-auth).
 
 ## What it records
 
@@ -260,7 +332,31 @@ You don't need these to start. They say exactly what happens in the less common 
 
 ### The organization on an event
 
-What people do with their own account, such as signing in, is in the organization that is active in their session, so it shows in that team's feed. Better Auth starts a session without one. To have sign-ins in the team's feed too, set `activeOrganizationId` in its `databaseHooks.session.create.before`.
+What people do with their own account, such as signing in, is in the organization that is active in their session, so it shows in that team's feed. Better Auth starts a session without one, so a sign-in isn't in any team's feed.
+
+To have sign-ins there too, start each session in the person's organization. With Drizzle:
+
+```ts title="lib/auth.ts"
+export const auth = betterAuth({
+  // ...your options
+  databaseHooks: {
+    session: {
+      create: {
+        before: async (session) => {
+          const [membership] = await db
+            .select({ organizationId: schema.member.organizationId })
+            .from(schema.member)
+            .where(eq(schema.member.userId, session.userId))
+            .limit(1);
+          return { data: { ...session, activeOrganizationId: membership?.organizationId } };
+        },
+      },
+    },
+  },
+});
+```
+
+A failed sign-in has no session, so it has no organization, even when the email belongs to a member. Read those with `audit.query({ action: "user.signed_in", outcome: "failure" })`, or in a [log explorer for your own team](/docs/explorer#for-your-own-team).
 
 ### Who the actor is
 

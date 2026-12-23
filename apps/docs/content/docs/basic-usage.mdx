@@ -99,7 +99,9 @@ export async function sendInvoice(id: string) {
 }
 ```
 
-In a route handler, `withOpentrail` does it for you. With Better Auth, `betterAuthContext(auth)` reads the session:
+With Better Auth, copy the [ready-made version](/docs/better-auth#in-a-server-action), which reads the session for you.
+
+In a route handler, `withOpentrail` does it. With Better Auth, `betterAuthContext(auth)` reads the session:
 
 ```ts title="app/api/invoices/[id]/route.ts"
 import { betterAuthContext } from "opentrail/better-auth";
@@ -296,6 +298,8 @@ export async function History({ id }: { id: string }) {
   );
 }
 ```
+
+Show `<History>` inside `<Suspense>`, as any component that reads `headers()`. If [Better Auth serves your feed](/docs/better-auth#read-it-on-the-server), call `auth.api.getAuditFeed` instead of `audit.api.feed`.
 
 In code that decides access itself, such as a job or an admin script, `audit.query()` reads every event with no `authorize`. See [Reading on the server](/docs/feed#reading-on-the-server).
 
