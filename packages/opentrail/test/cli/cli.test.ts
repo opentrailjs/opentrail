@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -367,6 +368,26 @@ export const audit = opentrail({ database, checkpoints: { delay: 0 } });
     const t = io(cwd);
     expect(await run(["checkpoint"], t)).toBe(0);
     expect(t.stdout.join("")).toContain("No events to cover yet");
+  });
+
+  it("leaves nothing in the cache other tools read, such as Better Auth's CLI", async () => {
+    // jiti names a cached file after the file and its text, whoever wrote it. Better Auth's CLI puts real
+    // paths in it where ours leaves `@/db`, so with one cache it failed on every file we had read first.
+    const cached = (cwd: string, name: string) =>
+      [join(tmpdir(), "jiti"), join(cwd, "node_modules/.cache/jiti")].flatMap((dir) =>
+        existsSync(dir) ? readdirSync(dir).filter((file) => file.includes(name)) : [],
+      );
+    const name = `config-${randomUUID()}`;
+    const cwd = project(app(`lib/${name}.ts`));
+    expect(await run(["checkpoint", "--config", `lib/${name}.ts`], io(cwd))).toBe(0);
+    expect(cached(cwd, name)).toEqual([]);
+
+    // And this is where jiti would have put it.
+    const { createJiti } = await import("jiti");
+    writeFileSync(join(cwd, `lib/${name}.ts`), "export const answer: number = 42;\n");
+    await createJiti(pathToFileURL(cwd).href).import(join(cwd, `lib/${name}.ts`));
+    expect(cached(cwd, name)).toHaveLength(1);
+    for (const file of cached(cwd, name)) rmSync(join(tmpdir(), "jiti", file), { force: true });
   });
 
   it("reads .env.local before .env, and the shell's environment before both", async () => {
