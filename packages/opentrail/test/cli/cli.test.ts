@@ -477,6 +477,10 @@ export const audit = opentrail({
     const gone = io(cwd);
     expect(await run(["verify", "--config", "audit.mjs", "--expect", hash, "--expect", "another"], gone)).toBe(1);
     expect(gone.stderr.join("")).toContain("No checkpoint has the hash another you kept.");
+    // A hash is base64url, so one in 64 starts with a dash.
+    const dash = io(cwd);
+    expect(await run(["verify", "--config", "audit.mjs", "--expect", "-kept"], dash)).toBe(1);
+    expect(dash.stderr.join("")).toContain("No checkpoint has the hash -kept you kept.");
 
     database.events[1].action = "invoice.deleted";
     const bad = io(cwd);
