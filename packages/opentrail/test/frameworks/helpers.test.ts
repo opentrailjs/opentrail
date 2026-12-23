@@ -6,8 +6,8 @@ import { Controller, Get, type INestApplication, Injectable, Module, Post, UseGu
 import { NestFactory } from "@nestjs/core";
 import { initTRPC } from "@trpc/server";
 import express from "express";
-import Fastify from "fastify";
-import { afterAll, describe, expect, it } from "vitest";
+import Fastify, { type FastifyRequest } from "fastify";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
 import { opentrailExpress } from "../../src/express";
 import { opentrailFastify } from "../../src/fastify";
@@ -191,6 +191,42 @@ describe("opentrailFastify", () => {
       remoteAddress: "203.0.113.7",
     });
     expect(res.json()).toMatchObject({ ...expected, context: { ...expected.context, ip: "203.0.113.7" } });
+    await app.close();
+  });
+
+  it("sees the user an auth hook of the route, or of its plugin, sets", async () => {
+    const { audit, options } = make();
+    const getActor = vi.fn(options.getActor);
+    const app = Fastify();
+    await app.register(opentrailFastify(audit, { ...options, getActor }));
+    const signIn = async (req: FastifyRequest) => {
+      req.user = { id: "u1", org: "org_1" };
+    };
+    const log = () => audit.log({ action: "invoice.created" });
+    // An array, as @fastify/auth's docs show, a single function, and a hook of the plugin the route is in.
+    app.post("/array", { preHandler: [signIn] }, log);
+    app.post("/callback", { preHandler: (req, _reply, next) => void signIn(req).then(() => next()) }, log);
+    await app.register(async (api) => {
+      api.addHook("preHandler", signIn);
+      api.post("/plugin", log);
+    });
+    // What a hook of the route logs has the request's context too, without the user it is about to find.
+    const refuse = async () => {
+      await audit.log({ action: "access.denied", outcome: "failure" });
+    };
+    app.post("/refused", { preHandler: [refuse, signIn] }, log);
+    app.post("/early", { onRequest: signIn }, log);
+    for (const url of ["/array", "/callback", "/plugin", "/refused"]) {
+      const res = await app.inject({ method: "POST", url, headers, remoteAddress: "203.0.113.7" });
+      const context = { ...expected.context, ip: "203.0.113.7" };
+      expect(res.json(), url).toMatchObject({ ...expected, context });
+    }
+    const denied = (await audit.query({ action: "access.denied" })).events[0];
+    expect(denied).toMatchObject({ actor: { type: "system" }, context: { ip: "203.0.113.7" } });
+    // A user who is there from the start is looked up once.
+    getActor.mockClear();
+    await app.inject({ method: "POST", url: "/early", headers });
+    expect(getActor).toHaveBeenCalledTimes(1);
     await app.close();
   });
 

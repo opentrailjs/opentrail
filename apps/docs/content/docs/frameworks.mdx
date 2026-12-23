@@ -112,7 +112,7 @@ app.all("/api/audit/*splat", toNodeHandler(audit)); // Express 4: "/api/audit/*"
 
 ## Fastify
 
-Register the plugin after your auth hooks. It applies to every route in the app:
+Register the plugin before your routes. It applies to every route in the app:
 
 ```ts
 import { opentrailFastify } from "opentrail/fastify";
@@ -124,7 +124,7 @@ await app.register(
 );
 ```
 
-The context starts in a `preHandler` hook, so it covers the route handler and the hooks after it. The IP is `request.ip`: set Fastify's `trustProxy` behind a proxy.
+`getActor` can read the user any auth hook sets: one of the app, of the plugin a route is in, or of the route itself, such as `{ preHandler: [authenticate] }`. The IP is `request.ip`: set Fastify's `trustProxy` behind a proxy.
 
 Serve the feed with `toFastifyHandler`. It takes the body Fastify parsed, and the reply goes through Fastify, so hooks such as CORS still apply:
 
