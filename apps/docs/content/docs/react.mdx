@@ -1,34 +1,52 @@
 ---
 title: React
-description: A "recent activity" feed and record history for React.
+description: Show recent activity, or one record's history, with a React component.
 icon: Atom
 ---
 
-`opentrail/react` reads from the [feed endpoint](/docs/feed). Works with React 18 and 19, and in Next.js client components.
+`ActivityFeed` reads [the feed](/docs/feed) and shows each event as a sentence: "Abebe changed amount from 100 to 120". It works with React 18 and 19, and in Next.js.
 
-<Install packages="opentrail react" />
+Set up [the feed endpoint](/docs/feed) first.
 
-Serve the feed first, with `authorize` set, as [The feed endpoint](/docs/feed) shows. `createOpentrailClient` is the [client](/docs/client) from `opentrail/client`, which `opentrail/react` exports too.
+## Show a feed
 
-## Render it
-
-```tsx
+```tsx title="components/activity.tsx"
 "use client";
 import { ActivityFeed, createOpentrailClient } from "opentrail/react";
 import type { audit } from "@/lib/audit";
 
 const opentrailClient = createOpentrailClient<typeof audit>({ baseURL: "/api/audit" });
 
-// One record's history: "Abebe changed price from 100 to 120"
-<ActivityFeed client={opentrailClient} target={{ type: "invoice", id }} />
+export function InvoiceHistory({ id }: { id: string }) {
+  return <ActivityFeed client={opentrailClient} target={{ type: "invoice", id }} />;
+}
 
-// The whole organization: "Abebe changed price on invoice INV-1 from 100 to 120"
-<ActivityFeed client={opentrailClient} organizationId={org.id} limit={20} refreshInterval={30_000} />
+export function TeamActivity({ organizationId }: { organizationId: string }) {
+  return (
+    <ActivityFeed client={opentrailClient} organizationId={organizationId} limit={20} />
+  );
+}
 ```
 
-Pass `organizationId` when people can switch organization. The feed then loads again when they do; without it, the events on screen stay until the next refresh.
+It takes the same filters as [the client](/docs/client#read-events). `refreshInterval={30_000}` loads new events every 30 seconds.
 
-The sentence comes from the `message` in `defineActions` when there is one (`"{actor} sent invoice {target}"`, also `{targetType}` and `{metadata.key}`), then built-in wording for the Better Auth events, then a sentence built from the action name. Hidden values read "hidden". A person with no name reads by their id ("User u_1"), and an actor with `onBehalfOf`, such as an admin impersonating someone, reads "Sara (on behalf of Abebe)": named when that person is the event's target, else by id. To change the wording for one action:
+### With shadcn/ui
+
+This copies a styled feed into `components/activity-feed.tsx`, where you can change anything:
+
+<Run download command="shadcn@latest add https://opentrail.dev/r/activity-feed.json" />
+
+## Change the words
+
+Set `message` where you [define the action](/docs/concepts#actions), so it is the same everywhere:
+
+```ts title="lib/audit.ts"
+defineActions({
+  "invoice.sent": { message: "{actor} sent invoice {target}" },
+});
+```
+
+For a link or other markup, use `messages` on the component:
 
 ```tsx
 <ActivityFeed
@@ -36,46 +54,54 @@ The sentence comes from the `message` in `defineActions` when there is one (`"{a
   messages={{
     "invoice.sent": (event, { actor }) => (
       <>
-        {actor} emailed <a href={`/invoices/${event.target?.id}`}>the invoice</a>
+        {actor} sent <a href={`/invoices/${event.target?.id}`}>the invoice</a>
       </>
     ),
   }}
-/>;
+/>
 ```
 
-The markup is plain HTML with `data-opentrail` attributes (`item`, `message`, `actor`, `target`, `time`, `changes`) and `className` props, so you can style it with CSS or Tailwind. `ActivityItem`, `ChangeList` and `RelativeTime` can be used on their own. `RelativeTime` renders "5 minutes ago" in a `<time>` and keeps it true as time passes. The full date, in the reader's time zone, shows on hover once the page has loaded, so server rendering and hydration agree.
+An action without a message still gets a sentence, made from its name.
 
-## Traces
+## Style it
 
-When several events share a `context.traceId`, like a request and the jobs it sent to a queue, the feed shows them as one item: a label, "3 steps of one action", over the steps from first to last. The item sits where its newest step happened. Change the label with `traceLabel`, or pass `groupTraces={false}` to list every event on its own:
+The markup is plain HTML. Style it with `className`, or with the `data-opentrail` name each part has: `item`, `message`, `actor`, `target`, `time` and `changes`.
+
+```css
+[data-opentrail="item"] { padding: 0.75rem 0; }
+[data-opentrail="time"] { color: gray; }
+```
+
+## Build your own
+
+`useActivity` is the feed without the markup:
 
 ```tsx
-<ActivityFeed client={opentrailClient} organizationId={org.id} traceLabel={(events) => `${events.length} steps`} />
+import { formatEvent, useActivity } from "opentrail/react";
 
-// Only the events of one trace
-<ActivityFeed client={opentrailClient} traceId={traceId} groupTraces={false} />
+export function MyFeed() {
+  const { status, events, actions, error, hasMore, loadMore, refresh } = useActivity({
+    client: opentrailClient,
+    limit: 20,
+  });
+
+  if (status === "error") return <p>{error?.message}</p>;
+  return (
+    <ul>
+      {events.map((event) => (
+        <li key={event.id}>{formatEvent(event, { actions })}</li>
+      ))}
+      {hasMore && <button onClick={loadMore}>More</button>}
+    </ul>
+  );
+}
 ```
 
-A group is an `<li data-opentrail="trace">` with a `trace-label` and a `trace-steps` list. With `useActivity`, `groupByTrace(events)` does the same grouping for your own markup.
+`describeEvent` gives the sentence in pieces (actor, target, field, value), to style each one. `ActivityItem`, `ChangeList` and `RelativeTime` can be used on their own.
 
-## Your own design
+## In a Server Component
 
-`useActivity` is the feed without markup:
-
-```tsx
-const { status, events, actions, error, hasMore, loadMore, refresh } = useActivity({
-  client: opentrailClient,
-  target: { type: "invoice", id },
-});
-
-events.map((event) => <Row key={event.id} text={formatEvent(event, { actions, showTarget: false })} />);
-```
-
-`describeEvent` returns the same sentence in pieces (actor, target, field, value) for styling each one.
-
-### In a Server Component
-
-`opentrail/react` is for the browser. In a Server Component, or in an email your server sends, take the sentences from `opentrail`:
+`opentrail/react` is for the browser. In a Server Component, or in an email your server sends, import `formatEvent` from `opentrail`:
 
 ```tsx title="app/activity/page.tsx"
 import { headers } from "next/headers";
@@ -94,10 +120,22 @@ export default async function ActivityPage() {
 }
 ```
 
-Vue, Svelte and other frameworks have the same functions in [`opentrail/client`](/docs/client), which has no React in it.
+## Traces
 
-## shadcn/ui
+When one request causes several events, for example in the jobs it started, the feed shows them as one item: "3 steps of one action", with the steps under it. Change that with two props:
 
-The styled feed is in the Opentrail registry. It copies into `components/activity-feed.tsx`, where you can change anything:
+```tsx
+<ActivityFeed client={opentrailClient} traceLabel={(events) => `${events.length} steps`} />
 
-<Run download command="shadcn@latest add https://opentrail.dev/r/activity-feed.json" />
+<ActivityFeed client={opentrailClient} groupTraces={false} />
+```
+
+In your own markup, `groupByTrace(events)` does the grouping.
+
+## Details
+
+- **Switching organization:** pass `organizationId` when people can switch. The feed then loads again when they do.
+- **Messages** can have `{actor}`, `{target}`, `{targetType}` and `{metadata.key}`. The [Better Auth](/docs/better-auth) events have wording built in.
+- **Someone without a name** reads as their id ("User u_1"). An admin who acts for someone reads as "Sara (on behalf of Abebe)". A hidden value reads as "hidden".
+- **`RelativeTime`** stays true as time passes, and shows the full date on hover, in the reader's time zone.
+- **A trace** is an `<li data-opentrail="trace">` with a `trace-label` and a `trace-steps` list. It sits where its newest step happened.

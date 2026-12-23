@@ -1,86 +1,118 @@
 ---
 title: Client
-description: A typed client for the feed endpoint, with client plugins, as Better Auth's.
+description: Read events in the browser with a typed client, in any framework.
 icon: Cable
 ---
 
-`opentrail/client` calls the [feed endpoint](/docs/feed) from the browser, or from any JavaScript, with types read from your server instance, as Better Auth's `createAuthClient` does. It has no React in it; [`opentrail/react`](/docs/react) and [`opentrail/explorer`](/docs/explorer) take the same client, with or without plugins: their components and hooks only read with it, so they ask for a `FeedClient`, the reading part every client has.
+`createOpentrailClient` calls [the feed](/docs/feed) from your browser code. It has no React in it, so it works in Vue, Svelte or plain JavaScript too.
+
+## Create the client
 
 ```ts title="lib/audit-client.ts"
 import { createOpentrailClient } from "opentrail/client";
 import type { audit } from "@/lib/audit";
 
-export const opentrailClient = createOpentrailClient<typeof audit>({ baseURL: "/api/audit" });
+export const opentrailClient = createOpentrailClient<typeof audit>({
+  baseURL: "/api/audit",
+});
 ```
 
-`import type` keeps the server code out of the browser: the client only reads its types.
+`typeof audit` gives it the names of your actions. `import type` makes sure no server code gets into the browser.
 
-| Option        | What it does                                                                   |
-| ------------- | ------------------------------------------------------------------------------ |
-| `baseURL`     | Where `audit.handler` is mounted, such as `"/api/audit"`, or `"/api/auth/audit"` when [Better Auth serves the feed](/docs/better-auth#the-feed-served-by-better-auth) |
-| `fetch`       | Defaults to the global `fetch`                                                  |
-| `headers`     | Sent with every request, such as an auth header. A function is called each time |
-| `credentials` | Defaults to `"same-origin"`, so the app's session cookie goes along             |
-| `plugins`     | [Client plugins](#client-plugins)                                               |
-
-## Reading
+## Read events
 
 ```ts
 const { events, nextCursor } = await opentrailClient.feed({
   target: { type: "invoice", id: "inv_1" },
   action: ["invoice.paid", "invoice.refunded"],
-  from: new Date("2026-12-01"),
   limit: 20,
 });
-const { event } = await opentrailClient.event("evt_1");
-const actions = await opentrailClient.actions();
-const { file, count, nextCursor: more } = await opentrailClient.download({ organizationId }, { format: "csv" });
 ```
 
-| Method                       | Route         | Returns                                                         |
-| ---------------------------- | ------------- | --------------------------------------------------------------- |
-| `feed(params?, { signal }?)` | `/feed`       | `{ events, nextCursor?, actions }`, events with `Date`s          |
-| `event(id, { signal }?)`     | `/events/:id` | `{ event, actions }`                                            |
-| `actions({ signal }?)`       | `/actions`    | Every action from `defineActions`, with its wording              |
-| `download(params?, { format, signal }?)` | `/export` | `{ file, count, nextCursor? }`. See [Retention](/docs/retention) |
-| `$fetch(path, options?)`     | A plugin's endpoint | What its handler returned. See below                       |
+| Method                        | Returns                                                              |
+| ----------------------------- | -------------------------------------------------------------------- |
+| `feed(filters)`               | `{ events, nextCursor, actions }`. It takes [the feed's filters](/docs/feed#routes), with `target` and `actor` as objects |
+| `event(id)`                   | `{ event, actions }`                                                 |
+| `actions()`                   | Every action you defined                                             |
+| `download(filters, { format })` | `{ file, count, nextCursor }`. See [Export](/docs/export#let-people-download-their-own-events) |
 
-`action` takes your action names, typed from `defineActions`. The feed's other filters are the [feed endpoint's](/docs/feed#routes).
+Each takes `{ signal }` last, to cancel it.
+
+## Show events as sentences
+
+`formatEvent` turns an event into a sentence, in any framework:
+
+```ts
+import { formatEvent, relativeTime } from "opentrail/client";
+
+const { events, actions } = await opentrailClient.feed();
+
+for (const event of events) {
+  console.log(formatEvent(event, { actions })); // "Abebe paid INV-1"
+  console.log(relativeTime(event.occurredAt)); // "5 minutes ago"
+}
+```
+
+`describeEvent` gives the sentence in pieces, to style each one, and `groupByTrace` puts the steps of one request together. On the server, import `formatEvent` and `describeEvent` from `opentrail`.
+
+In React, [`ActivityFeed`](/docs/react) does all of this.
+
+## Handle errors
+
+A request that fails throws an `OpentrailClientError`, with the `status` and the server's [`code`](/docs/feed#errors):
+
+```ts
+import { OpentrailClientError } from "opentrail/client";
+
+try {
+  await opentrailClient.feed();
+} catch (error) {
+  if (error instanceof OpentrailClientError && error.code === "FORBIDDEN") {
+    showNoAccess();
+  }
+}
+```
+
+| Code               | Means                                                                               |
+| ------------------ | ----------------------------------------------------------------------------------- |
+| `NETWORK_ERROR`    | No answer at all. The `status` is 0, and `cause` has the reason                     |
+| `INVALID_RESPONSE` | Something else answered, such as a login page. Most often `baseURL` is wrong        |
+
+## Options
+
+| Option        | Default         | What it does                                                                |
+| ------------- | --------------- | --------------------------------------------------------------------------- |
+| `baseURL`     | Required        | Where the feed is: `"/api/audit"`, or `"/api/auth/audit"` when [Better Auth serves it](/docs/better-auth#the-feed-served-by-better-auth) |
+| `headers`     |                 | Sent with every request. A function is called each time                     |
+| `credentials` | `"same-origin"` | Sends your app's session cookie                                             |
+| `fetch`       | `fetch`         | Your own `fetch`                                                            |
+| `plugins`     |                 | [Client plugins](#client-plugins)                                           |
 
 ## Plugin endpoints
 
-`$fetch` calls a [plugin's endpoint](/docs/plugins#writing-a-plugin) by its path. With the server's type, the path is checked, and the method, the path's `:params` and the result are typed:
+If your server has a [plugin](/docs/plugins) with endpoints, `$fetch` calls them by path. The path, method, parameters and result are typed:
 
 ```ts
-// The server plugin has GET /stats/counts and POST /stats/notes/:id.
+// The plugin has GET /stats/counts and POST /stats/notes/:id
 const counts = await opentrailClient.$fetch("/stats/counts");
-//    ^? { count: number; newest: string | undefined }
-await opentrailClient.$fetch("/stats/notes/:id", { method: "POST", params: { id: noteId }, body: { text } });
+
+await opentrailClient.$fetch("/stats/notes/:id", {
+  method: "POST",
+  params: { id: noteId },
+  body: { text },
+});
 ```
 
-The result is typed as it comes over the wire, as JSON: a `Date` the handler returned is a string. `params` fill the path's `:params`, encoded. `query`, `body` (sent as JSON), `headers` and `signal` work for every path, and a path no plugin has still works, untyped: `$fetch<Stats>("/elsewhere")`.
+The result is what arrives as JSON, so a `Date` is a string. A path no plugin has works too, with your own type: `$fetch<Stats>("/elsewhere")`.
 
-## Events as sentences
+### Client plugins
 
-`formatEvent` turns an event into the sentence the feed shows, in any framework:
-
-```ts
-import { formatEvent } from "opentrail/client";
-
-const { events, actions } = await opentrailClient.feed();
-const lines = events.map((event) => formatEvent(event, { actions })); // "Abebe paid INV-1"
-```
-
-`describeEvent` gives the sentence in pieces to style, `relativeTime(event.occurredAt)` gives "5 minutes ago", and `groupByTrace(events)` puts the steps of one action together. On the server, `formatEvent` and `describeEvent` are in `opentrail` too.
-
-## Client plugins
-
-A plugin's package can ship a client plugin next to its server plugin, as Better Auth's plugins do. It types `$fetch` from the server plugin, adds methods to the client and brings the plugin's error codes:
+If you write a plugin for others, give it a client plugin too, as Better Auth's plugins have. It adds methods and error codes to the client:
 
 ```ts title="stats/client.ts"
 import type { OpentrailClientPlugin } from "opentrail/client";
+import { STATS_ERRORS } from "./error-codes"; // its own file, to keep server code out
 import type { stats } from "./server";
-import { STATS_ERRORS } from "./error-codes";
 
 export const statsClient = () =>
   ({
@@ -93,41 +125,23 @@ export const statsClient = () =>
   }) satisfies OpentrailClientPlugin<typeof stats>;
 ```
 
-```ts
+People add it to their client. With client plugins, the server's type goes in the list too:
+
+```ts title="lib/audit-client.ts"
 import { createOpentrailClient, inferServer } from "opentrail/client";
 
-const opentrailClient = createOpentrailClient({
+export const opentrailClient = createOpentrailClient({
   baseURL: "/api/audit",
   plugins: [inferServer<typeof audit>(), statsClient()],
 });
-const counts = await opentrailClient.stats.counts();
+
+await opentrailClient.stats.counts();
+opentrailClient.$ERROR_CODES.STATS_DISABLED; // yours, next to Opentrail's own
 ```
 
-TypeScript can't infer the plugins once a type is passed in `<...>`, so with client plugins the server's type comes as one too: `inferServer<typeof audit>()`. It types the feed's actions and every endpoint, as `createOpentrailClient<typeof audit>` does. Keep the error codes in a file of their own, as here, so the browser doesn't load the server plugin to get them.
-
-| Field                | What it does                                                         |
-| -------------------- | -------------------------------------------------------------------- |
-| `id`                 | The server plugin's `id`                                             |
-| `$InferServerPlugin` | Types only: the server plugin, so its endpoints are typed on `$fetch` |
-| `$ERROR_CODES`       | The plugin's codes from `defineErrorCodes`, for `client.$ERROR_CODES` |
-| `getActions($fetch, options)` | Methods to add to the client, with a `$fetch` typed for the plugin's endpoints |
-
-## Errors
-
-A request that doesn't succeed throws an `OpentrailClientError` with the `status` and the server's `code`. `client.$ERROR_CODES` has the handler's codes (see [the feed](/docs/feed#errors)) and the client plugins', to compare with:
-
-```ts
-import { OpentrailClientError } from "opentrail/client";
-
-try {
-  await opentrailClient.stats.counts();
-} catch (error) {
-  if (error instanceof OpentrailClientError && error.code === opentrailClient.$ERROR_CODES.STATS_DISABLED.code) {
-    showStatsOff();
-  }
-}
-```
-
-As in Better Auth, a plugin's codes are there only with its client plugin, which brings their messages to the browser; the server's type alone can't. A request that gets no answer has status `0` and code `NETWORK_ERROR`, with the reason in `cause`. When something else answers, such as a login page or your app's own page because `baseURL` is wrong, the code is `INVALID_RESPONSE`. A `$fetch` missing a `:param` has code `INVALID_PARAMS`.
-
-On the server, read with [`audit.api`](/docs/feed#reading-on-the-server) instead: it calls the same routes without HTTP, as the person in the headers.
+| Field                         | What it does                                                    |
+| ----------------------------- | --------------------------------------------------------------- |
+| `id`                          | The same as the server plugin's                                 |
+| `$InferServerPlugin`          | Types `$fetch` from the server plugin. Only a type              |
+| `$ERROR_CODES`                | The plugin's codes, from `defineErrorCodes`                     |
+| `getActions($fetch, options)` | Methods to add to the client                                    |
