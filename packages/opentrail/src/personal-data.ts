@@ -48,8 +48,9 @@ export interface EraseOptions {
   reason?: string;
   /**
    * Erase even when an active legal hold names this person, or covers an
-   * event with them as the actor or target. Without it, `erase()` throws,
-   * because a hold means the data must be kept for a legal claim.
+   * event they did, that is about them, or done on their behalf. Without it,
+   * `erase()` throws, because a hold means the data must be kept for a legal
+   * claim.
    */
   ignoreHolds?: boolean;
 }
@@ -591,11 +592,12 @@ export function createPersonalData(deps: Deps) {
   }
 
   /**
-   * The first active hold that names the subject, or covers an event with
-   * them as the actor or target. Each hold becomes a query with its own
-   * filters plus the subject's id, so the database does the matching and
-   * only one event per hold and part is read. Events whose subject
-   * `personalData.subjects` takes from elsewhere, such as `onBehalfOf`, aren't found this way.
+   * The first active hold that names the subject, or covers an event they
+   * did, that is about them, or done on their behalf. Each hold becomes a
+   * query with its own filters plus the subject's id, so the database does the
+   * matching and only one event per query is read. Events whose subject
+   * `personalData.subjects` takes from elsewhere, such as `metadata`, aren't
+   * found this way.
    */
   async function holdOn(subjectId: string, holds: LegalHold[]): Promise<LegalHold | undefined> {
     const named = holds.find((h) => h.actor?.id === subjectId || h.target?.id === subjectId);
@@ -614,6 +616,8 @@ export function createPersonalData(deps: Deps) {
       const asTarget = actor ? { ...q, actorId: actor.id } : q;
       if (!target?.id && (await deps.adapter.query({ ...asTarget, targetId: subjectId })).events.length > 0)
         return hold;
+      const forThem = { ...asActor, ...asTarget, onBehalfOf: subjectId };
+      if ((await deps.adapter.query(forThem)).events.length > 0) return hold;
     }
     return undefined;
   }
