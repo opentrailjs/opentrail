@@ -10,7 +10,7 @@ icon: Waypoints
 
 Set the same `OPENTRAIL_SECRET` in the API and the worker first. See [The secret](/docs/security#the-secret).
 
-<Callout>Looking to send your audit events to a Kafka topic? That is the [Kafka sink](/docs/delivery#kafka-sink).</Callout>
+<Callout>Looking to send your audit events to a Kafka topic? See [Send your events to Kafka](#send-your-events-to-kafka).</Callout>
 
 ## Send
 
@@ -102,6 +102,34 @@ await consumer.run({
   },
 });
 ```
+
+## Send your events to Kafka
+
+`kafkaSink` sends every audit event to a topic. It is a [sink](/docs/delivery), so it needs the delivery table and a run that sends. Give it a connected producer:
+
+```ts title="lib/audit.ts"
+import { kafkaSink } from "opentrail/kafka";
+
+const producer = kafka.producer({ idempotent: true });
+await producer.connect();
+
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  plugins: [kafkaSink({ producer, topic: "audit-events" })],
+});
+```
+
+Each event is one message: the event as JSON, with its id in the `opentrail-event-id` header. An event can arrive twice, so a consumer should skip ids it has seen.
+
+| Option       | Default             | What it does                                                                        |
+| ------------ | ------------------- | ----------------------------------------------------------------------------------- |
+| `producer`   | Required            | A connected producer, from KafkaJS or Confluent's client                            |
+| `topic`      | Required            | The topic                                                                           |
+| `key`        | The organization id | The message key, as a function of the event. One organization's events stay in one partition |
+| `format`     | Opentrail's JSON    | [`ocsf()` or `cloudEvents()`](/docs/formats)                                        |
+| `batchSize`  | `100`               | Events in one send                                                                  |
+| `timeout`    | `"30s"`             | Gives up on a batch the producer hasn't taken after this long, and sends it again later |
+| `onRejected` | `"stop"`            | `"skip"` goes past an event the broker [refuses for good](/docs/delivery#refused-events), such as one that is too large |
 
 ## Details
 

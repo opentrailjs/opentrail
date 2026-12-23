@@ -1,0 +1,71 @@
+---
+title: Datadog
+description: Send events to Datadog as logs that Cloud SIEM understands.
+icon: Dog
+---
+
+`datadogSink` sends your events to Datadog Logs with Datadog's standard attributes, so Cloud SIEM rules, facets and dashboards work on them. It is a [sink](/docs/delivery), so it needs the delivery table and a run that sends.
+
+## Send
+
+Create an API key in Datadog (not an application key), and add the sink:
+
+```ts title="lib/audit.ts"
+import { datadogSink } from "opentrail/datadog";
+
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  plugins: [
+    datadogSink({
+      apiKey: process.env.DD_API_KEY!,
+      site: "datadoghq.eu", // the address you sign in at
+      service: "billing",
+      tags: ["env:prod"],
+    }),
+  ],
+});
+```
+
+## What Datadog gets
+
+```json
+{
+  "ddsource": "opentrail",
+  "service": "billing",
+  "ddtags": "env:prod",
+  "message": "invoice.updated by user user_1 on invoice inv_12",
+  "timestamp": 1797156000123,
+  "status": "info",
+  "evt": { "name": "invoice.updated", "outcome": "success" },
+  "usr": { "id": "user_1", "name": "Abebe" },
+  "network": { "client": { "ip": "192.0.2.4" } },
+  "http": { "useragent": "Firefox" },
+  "opentrail": { "id": "0193b1f2-7c00-7000-8000-000000000001", "action": "invoice.updated" }
+}
+```
+
+- `status` is `warn` for a failed action, and `info` otherwise.
+- `usr` is the person: the user, or the user an agent or admin acted for. A system or an API key has none.
+- `opentrail` holds the whole event, shortened here.
+
+## Options
+
+| Option                       | Default           | What it does                                                             |
+| ---------------------------- | ----------------- | ------------------------------------------------------------------------ |
+| `apiKey`                     | Required          | A Datadog API key                                                        |
+| `site`                       | `"datadoghq.com"` | Your Datadog site, such as `us3.datadoghq.com` or `ddog-gov.com`        |
+| `service`, `source`          | `"opentrail"`     | The log's `service` and `ddsource`                                       |
+| `hostname`, `tags`           |                   | The log's `hostname` and `ddtags`                                        |
+| `format`                     | Opentrail's JSON  | [`ocsf()` or `cloudEvents()`](/docs/formats), under `ocsf` or its own key |
+| `startFrom`                  | `"now"`           | Starts with new events, because Datadog drops logs older than 18 hours   |
+| `batchSize`                  | `1000`            | Logs in one request. 1000 is Datadog's limit                             |
+| `compress`                   | `true`            | Gzips each request, as Datadog recommends                                |
+| `onRejected`                 | `"stop"`          | `"skip"` goes past an event that is [refused for good](/docs/delivery#refused-events) |
+| `url`                        |                   | Sends somewhere else, such as a proxy                                    |
+
+## Details
+
+- **A 401 or 403** means the API key or the site is wrong. The events wait until you fix it.
+- **Sizes:** a request is at most 5 MB, so a large batch goes in several. Datadog cuts a log at 1 MB, so keep big values out of `metadata` and `changes`.
+- **How long Datadog keeps them** depends on your plan. To keep a copy for years, add the [S3 archive](/docs/s3) too.
+- **Tested** against a stand-in for Datadog's intake, not yet against Datadog itself.

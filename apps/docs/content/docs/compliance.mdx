@@ -31,13 +31,13 @@ A feature only helps once you turn it on. The last column names the page that sh
 | Redaction, hash mode, IP truncation | C1.1, P4.2 | 8.11 | 164.502(b) | Art. 5(1)(c), Art. 25 | [Concepts](/docs/concepts#redaction) |
 | Append-only guard | CC6.1, CC7.2 | 8.15, 5.33 | 164.312(c)(1) | Art. 5(1)(f) | [Tamper-evident log](/docs/tamper-evident#the-append-only-guard) |
 | Signed checkpoints and `opentrail verify` | CC7.2, CC4.1 | 8.15, 5.28, 5.33 | 164.312(c)(2) | Art. 5(1)(f) | [Tamper-evident log](/docs/tamper-evident) |
-| Encrypted context headers and signed webhooks | CC6.7 | 8.24 | 164.312(e)(2)(i) | Art. 32 | [Queues](/docs/queues), [Delivery](/docs/delivery#webhook-sink) |
+| Encrypted context headers and signed webhooks | CC6.7 | 8.24 | 164.312(e)(2)(i) | Art. 32 | [Queues](/docs/queues), [Webhook](/docs/webhook) |
 | Retention with `prune()` | C1.2, P4.2, P4.3 | 5.33, 8.10 | | Art. 5(1)(e) | [Retention](/docs/retention) |
 | Legal holds | | 5.28, 5.33 | | | [Retention](/docs/retention#legal-holds) |
 | Per-person encryption and `erase()` | P4.3 | 5.34, 8.10 | | Art. 17, Art. 25, Art. 32 | [Personal data](/docs/personal-data) |
 | Export as CSV or NDJSON, customer download | CC4.1, P5.1 | 5.28 | | Art. 15, Art. 20 | [Retention](/docs/retention#export) |
-| Sinks to Datadog, Splunk, Kafka and webhooks, in OCSF | CC7.2, CC7.3 | 8.16, 5.25 | 164.308(a)(1)(ii)(D) | Art. 33 | [Security tools](/docs/security-tools) |
-| S3 archive with Object Lock | A1.2, CC6.1 | 8.13, 5.33 | 164.312(c)(1) | Art. 5(1)(f) | [Security tools](/docs/security-tools#s3-archive) |
+| Sinks to Datadog, Splunk, Kafka and webhooks, in OCSF | CC7.2, CC7.3 | 8.16, 5.25 | 164.308(a)(1)(ii)(D) | Art. 33 | [Sinks](/docs/delivery), [OCSF](/docs/formats) |
+| S3 archive with Object Lock | A1.2, CC6.1 | 8.13, 5.33 | 164.312(c)(1) | Art. 5(1)(f) | [S3 archive](/docs/s3) |
 | Trace view and log explorer | CC7.3, CC7.4 | 5.25, 5.26, 8.16 | 164.308(a)(1)(ii)(D) | Art. 15 | [Log explorer](/docs/explorer) |
 
 An empty cell means the framework has no control that fits the feature well. The sections below say more for each framework.
@@ -62,7 +62,7 @@ These are the audit-log questions that come up most in security questionnaires, 
 
 **Are logs sent to your security monitoring?** If you add a sink. Opentrail sends committed events to Datadog, Splunk, Kafka, RabbitMQ, a webhook or S3, in OCSF or CloudEvents if you choose, and retries until each one arrives. See [Security tools](/docs/security-tools).
 
-**Are logs backed up somewhere an admin can't change?** The [S3 sink](/docs/security-tools#s3-archive) with Object Lock in `COMPLIANCE` mode writes events and checkpoints to objects nobody can change or delete before the lock ends.
+**Are logs backed up somewhere an admin can't change?** The [S3 sink](/docs/s3) with Object Lock in `COMPLIANCE` mode writes events and checkpoints to objects nobody can change or delete before the lock ends.
 
 ## SOC 2
 

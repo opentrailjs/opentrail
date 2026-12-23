@@ -1,0 +1,109 @@
+---
+title: OCSF and CloudEvents
+description: Send events in a standard shape that security tools and event brokers already read.
+icon: Braces
+---
+
+By default a [sink](/docs/delivery) sends each event as Opentrail's own JSON. Pass a `format` to send a standard shape instead:
+
+```ts title="lib/audit.ts"
+import { cloudEvents, ocsf } from "opentrail/formats";
+
+webhookSink({ url, secret, format: ocsf({ product: { name: "Acme Billing" } }) });
+
+kafkaSink({ producer, topic, format: cloudEvents({ source: "https://billing.acme.com" }) });
+```
+
+- **OCSF** for security tools: Splunk, Datadog, Amazon Security Lake and Microsoft Sentinel read it.
+- **CloudEvents** for queues and event brokers: Knative, Dapr and Azure Event Grid read it.
+
+Every sink takes one: webhook, Kafka, RabbitMQ, S3, Datadog and Splunk.
+
+## OCSF
+
+`ocsf()` writes [OCSF](https://schema.ocsf.io) 1.6.0. To change something for some events, such as the severity of role changes, pass `map`:
+
+```ts
+ocsf({
+  product: { name: "Acme Billing", vendorName: "Acme" },
+  map: (event, original) =>
+    original.action === "user.role_changed" ? { ...event, severity_id: 3 } : event,
+});
+```
+
+`severity_id` is always 1 (Informational) otherwise: decide what deserves an alert in your security tool.
+
+### Which class an event gets
+
+The events of the [Better Auth plugin](/docs/better-auth) go in the class OCSF has for them:
+
+| Action                                                          | OCSF class and activity                         |
+| --------------------------------------------------------------- | ----------------------------------------------- |
+| `user.signed_in`, `user.signed_out`                             | Authentication (3002): 1 Logon, 2 Logoff        |
+| `user.session_revoked`                                          | Authentication (3002): 2 Logoff                 |
+| `user.impersonation_started`, `user.impersonation_stopped`      | Authentication (3002): 7 Account Switch, as Impersonate |
+| `user.signed_up`, `user.deleted`                                | Account Change (3001): 1 Create, 6 Delete       |
+| `user.password_changed`, `user.password_reset`                  | Account Change (3001): 3 Password Change, 4 Password Reset |
+| `user.two_factor_enabled`, `user.two_factor_disabled`           | Account Change (3001): 10 MFA Factor Enable, 11 MFA Factor Disable |
+| `user.banned`, `user.unbanned`                                  | Account Change (3001): 5 Disable, 2 Enable      |
+| `user.password_set`                                             | Account Change (3001): 3 Password Change        |
+| `user.role_changed`, `user.account_linked`, `user.account_unlinked` | Account Change (3001): 99 Other, named after the action |
+| `user.passkey_added`, `user.passkey_removed`                    | Account Change (3001): 10 MFA Factor Enable, 11 MFA Factor Disable |
+
+Every other event is in Entity Management (3004), with the record it happened to as the entity. The last word of the action picks the activity:
+
+| Last word of the action                                   | Activity     |
+| --------------------------------------------------------- | ------------ |
+| `created`, `added`, `invited`                             | 1 Create     |
+| `read`, `viewed`, `accessed`, `exported`, `downloaded`    | 2 Read       |
+| `updated`, `changed`, `edited`, `renamed`                 | 3 Update     |
+| `deleted`, `removed`                                      | 4 Delete     |
+| Anything else                                             | 99 Other     |
+
+### The other fields
+
+| Opentrail                       | OCSF                                   |
+| ------------------------------- | -------------------------------------- |
+| `id`                            | `metadata.uid`                         |
+| `action`                        | `metadata.event_code` and `message`    |
+| `occurredAt`                    | `time` (milliseconds) and `metadata.original_time` |
+| `outcome`                       | `status_id`: 1 Success or 2 Failure    |
+| `actor`                         | `actor.user`, with `type_id` 1 User, 3 System or 99 Other for API keys and agents |
+| `target`                        | `entity.uid`, `entity.name`, `entity.type`, or `user` for account events |
+| `organizationId`                | `metadata.tenant_uid`                  |
+| `context.traceId`               | `metadata.correlation_uid`             |
+| `context.ip`                    | `src_endpoint.ip`                      |
+| `context.requestId`, `userAgent`| `http_request.uid`, `http_request.user_agent` |
+| Changes, metadata, the rest     | `unmapped`                             |
+
+- The `user` of an account event is the user it happened to, or else the one who did it. An account event with no user in it stays in Entity Management.
+- Authentication events also have your product as `service`.
+- `ocsf()` claims no OCSF profile, because Opentrail knows no `device`.
+
+## CloudEvents
+
+`cloudEvents()` writes [CloudEvents](https://cloudevents.io) 1.0 as JSON:
+
+```json
+{
+  "specversion": "1.0",
+  "id": "0193b1f2-7c00-7000-8000-000000000001",
+  "source": "https://billing.acme.com",
+  "type": "opentrail.invoice.updated",
+  "time": "2026-12-13T10:00:00.123Z",
+  "subject": "invoice/inv_12",
+  "datacontenttype": "application/json",
+  "data": { "action": "invoice.updated", "actor": { "type": "user", "id": "user_1" } },
+  "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-8000000000000001-01",
+  "organizationid": "org_1"
+}
+```
+
+| Option       | Default          | What it does                                     |
+| ------------ | ---------------- | ------------------------------------------------ |
+| `source`     | `"/opentrail"`   | Your app's address, or a function of the event   |
+| `typePrefix` | `"opentrail."`   | Put before the action in `type`                  |
+
+- **`data`** holds the whole event, shortened here.
+- **`traceparent`** has the event's trace id, so a receiver carries the trace on. It is from CloudEvents' [Distributed Tracing extension](https://github.com/cloudevents/spec/blob/main/cloudevents/extensions/distributed-tracing.md). The end of the event id stands for the span. A trace id that isn't a W3C one stays in `data.context.traceId`.
+- **On Kafka and RabbitMQ**, each message has the content type `application/cloudevents+json`. A webhook sends a bare array as `application/cloudevents-batch+json`.

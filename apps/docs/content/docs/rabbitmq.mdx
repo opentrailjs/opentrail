@@ -10,7 +10,7 @@ icon: Rabbit
 
 Set the same `OPENTRAIL_SECRET` in the API and the worker first. See [The secret](/docs/security#the-secret).
 
-<Callout>Looking to send your audit events to RabbitMQ? That is the [RabbitMQ sink](/docs/security-tools#rabbitmq-sink).</Callout>
+<Callout>Looking to send your audit events to RabbitMQ? See [Send your events to RabbitMQ](#send-your-events-to-rabbitmq).</Callout>
 
 ## Publish
 
@@ -83,6 +83,42 @@ rabbitSource(audit, handler, { channel, requeue: (msg) => !msg.fields.redelivere
 ```
 
 To log nothing twice when a job runs again, see [The duplicate guard](/docs/queues#the-duplicate-guard).
+
+## Send your events to RabbitMQ
+
+`rabbitSink` publishes every audit event to an exchange. It is a [sink](/docs/delivery), so it needs the delivery table and a run that sends. Give it a confirm channel:
+
+```ts title="lib/audit.ts"
+import { rabbitSink } from "opentrail/rabbitmq";
+
+const channel = await connection.createConfirmChannel();
+await channel.assertExchange("audit", "topic", { durable: true });
+
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  plugins: [rabbitSink({ channel, exchange: "audit" })],
+});
+```
+
+Each event is one persistent message: the event as JSON, with its id as `messageId`. The routing key is the action, so bind a queue to `invoice.*` to get only invoice events. An event can arrive twice, so a consumer should skip ids it has seen.
+
+A channel closes for good when the connection drops. To go on after that, pass a function that returns the open one:
+
+```ts
+let channel = await connection.createConfirmChannel();
+// Your reconnect code sets `channel` to a new one.
+rabbitSink({ channel: () => channel, exchange: "audit" });
+```
+
+| Option       | Default                                | What it does                                                               |
+| ------------ | -------------------------------------- | -------------------------------------------------------------------------- |
+| `channel`    | Required                               | A confirm channel, or a function that returns one                          |
+| `exchange`   | Required                               | The exchange. `""` is the default one, with a queue's name as `routingKey` |
+| `routingKey` | The action                             | A string, or a function of the event                                       |
+| `format`     | Opentrail's JSON                       | [`ocsf()` or `cloudEvents()`](/docs/formats)                               |
+| `mandatory`  | `true` on the default exchange         | Sends a batch again later when no queue takes one of its messages          |
+| `timeout`    | `"30s"`                                | Gives up waiting for the broker after this long, and sends the batch again later |
+| `onRejected` | `"stop"`                               | `"skip"` goes past an event the broker [refuses for good](/docs/delivery#refused-events) |
 
 ## Details
 
