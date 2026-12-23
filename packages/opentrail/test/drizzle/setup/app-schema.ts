@@ -39,6 +39,11 @@ export function appSchema(provider: DrizzleProvider) {
         (t) => [pg.primaryKey({ columns: [t.invoiceId, t.lineNo] })],
       ),
       notes: pg.pgTable("notes", { id: pg.serial("id").primaryKey(), body: pg.text("body").notNull() }),
+      subscribers: pg.pgTable("subscribers", {
+        id: pg.serial("id").primaryKey(),
+        email: pg.text("email").notNull().unique(),
+        plan: pg.text("plan").notNull(),
+      }),
       accounts: pg.pgTable("accounts", {
         id: pg.text("id").primaryKey().$defaultFn(nextAccountId),
         email: pg.text("email").notNull().unique(),
@@ -73,6 +78,11 @@ export function appSchema(provider: DrizzleProvider) {
         (t) => [my.primaryKey({ columns: [t.invoiceId, t.lineNo] })],
       ),
       notes: my.mysqlTable("notes", { id: my.serial("id").primaryKey(), body: my.text("body").notNull() }),
+      subscribers: my.mysqlTable("subscribers", {
+        id: my.serial("id").primaryKey(),
+        email: my.varchar("email", { length: 255 }).notNull().unique(),
+        plan: my.varchar("plan", { length: 64 }).notNull(),
+      }),
       accounts: my.mysqlTable("accounts", {
         id: my.varchar("id", { length: 64 }).primaryKey().$defaultFn(nextAccountId),
         email: my.varchar("email", { length: 255 }).notNull().unique(),
@@ -109,6 +119,11 @@ export function appSchema(provider: DrizzleProvider) {
       (t) => [lite.primaryKey({ columns: [t.invoiceId, t.lineNo] })],
     ),
     notes: lite.sqliteTable("notes", { id: lite.integer("id").primaryKey(), body: lite.text("body").notNull() }),
+    subscribers: lite.sqliteTable("subscribers", {
+      id: lite.integer("id").primaryKey(),
+      email: lite.text("email").notNull().unique(),
+      plan: lite.text("plan").notNull(),
+    }),
     accounts: lite.sqliteTable("accounts", {
       id: lite.text("id").primaryKey().$defaultFn(nextAccountId),
       email: lite.text("email").notNull().unique(),
