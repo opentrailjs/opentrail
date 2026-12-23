@@ -22,7 +22,7 @@ Before loading it, the CLI reads `.env.local`, then `.env`, so `OPENTRAIL_SECRET
 
 For Drizzle it writes the `audit_event` table to `./audit-schema.ts`. Then run `drizzle-kit generate` as usual.
 
-For Prisma (`--adapter prisma`) it writes an `AuditEvent` model to `./audit-model.prisma`. Copy it into your `schema.prisma`, or keep the file beside it if your schema is a folder, and run `prisma migrate dev`. With `--provider mysql` it also prints an `ALTER TABLE` to add to that migration, so organization ids and idempotency keys compare with case: see [Prisma on MySQL](/docs/prisma#mysql-compare-keys-with-case).
+For Prisma (`--adapter prisma`) it writes an `AuditEvent` model to `./audit-model.prisma`. Copy it into your `schema.prisma`, or keep the file beside it if your schema is a folder, run `prisma migrate dev`, then `prisma generate` so the client has the model. A config whose client doesn't have the model yet still loads: the adapter checks for it when it is used. With `--provider mysql` it also prints an `ALTER TABLE` to add to that migration, so organization ids and idempotency keys compare with case: see [Prisma on MySQL](/docs/prisma#mysql-compare-keys-with-case).
 
 For [Kysely](/docs/kysely) (`--adapter kysely`) it writes the SQL that creates the tables to `./audit-schema.sql`, and `--provider` also takes `mssql` for SQL Server. With Kysely, `opentrail migrate` can create the tables for you instead.
 

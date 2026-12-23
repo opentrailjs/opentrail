@@ -1,10 +1,12 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
 import { run } from "../../src/cli/run";
 import { opentrail } from "../../src/opentrail";
+import { prismaAdapter } from "../../src/prisma";
 
 function io(cwd: string) {
   const out: string[] = [];
@@ -30,6 +32,8 @@ describe("opentrail generate", () => {
     expect(source).toContain("model AuditLog {");
     expect(source).toContain('@@map("audit_log")');
     expect(t.stdout.join("")).toContain("prisma migrate dev");
+    // Prisma 7's migrate dev doesn't regenerate the client, which needs the model before the app starts.
+    expect(t.stdout.join("")).toContain("then `npx prisma generate`");
     const named = io(cwd);
     expect(
       await run(["generate", "--adapter", "prisma", "--provider", "mysql", "--model", "Audit", "-o", "-"], named),
@@ -184,6 +188,30 @@ export const audit = {
       expect(err).toContain('--provider is "pg", but the adapter in your config is for "mysql". Leave out --provider.');
       expect(err).toContain('--model is "Audit", but the adapter in your config uses "TeamLog". Leave out --model.');
       expect(err).toContain('--provider is "pg", but the adapter in your config is for "mssql". Leave out --provider.');
+    });
+
+    it("writes the Prisma model for a config whose client doesn't have it yet", async () => {
+      // A new app's client has no AuditEvent model until generate writes it: loading the config must not stop on that.
+      const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+      const src = (file: string) => pathToFileURL(join(import.meta.dirname, "../../src", file)).href;
+      writeFileSync(
+        join(cwd, "audit.mjs"),
+        `import { opentrail } from ${JSON.stringify(src("opentrail.ts"))};
+import { prismaAdapter } from ${JSON.stringify(src("prisma/index.ts"))};
+const prisma = { _activeProvider: "sqlite" };
+export const audit = opentrail({ database: prismaAdapter(prisma) });
+`,
+      );
+      const t = io(cwd);
+      expect(await run(["generate", "-o", "-"], t)).toBe(0);
+      expect(t.stderr.join("")).toBe("");
+      expect(t.stdout.join("")).toContain("model AuditEvent {");
+      expect(t.stdout.join("")).toContain('@@map("audit_event")');
+
+      // In the app it still fails at startup, with the command that fixes it.
+      expect(() => prismaAdapter({ _activeProvider: "sqlite" })).toThrow(
+        'The Prisma client has no "AuditEvent" model. Add it with `npx opentrail generate`',
+      );
     });
 
     it("explains a missing file or a file with no instance", async () => {
