@@ -257,6 +257,13 @@ type AnyLogInput<O> =
   | { [K in keyof ActionsOf<O> & string]: LogInput<O, K> }[keyof ActionsOf<O> & string]
   | (StrictOf<O> extends true ? never : LogInput<O, string & {}>);
 
+/**
+ * What `withContext` gives back: the callback's result, or for a lazy query it
+ * returned (anything awaitable that isn't already a promise), a promise of the
+ * query's result.
+ */
+export type ContextResult<T> = T extends Promise<unknown> ? T : T extends PromiseLike<infer U> ? Promise<U> : T;
+
 export interface QueryInput<A extends string = string> {
   target?: { type: string; id: string };
   /**
@@ -313,8 +320,13 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
   query(q?: QueryInput<ActionName<O>>): Promise<QueryResult<ActionName<O>>>;
   /** Returns one event, or `null`. */
   get(id: string): Promise<AuditEvent<ActionName<O>> | null>;
-  /** Runs `fn` with actor, IP and request id set for every event inside it. */
-  withContext<T>(ctx: RequestContext, fn: () => T): T;
+  /**
+   * Runs `fn` with actor, IP and request id set for every event inside it. A
+   * query `fn` returns without awaiting, such as a Drizzle or Prisma query,
+   * runs only when awaited, so it is awaited inside the context and you get
+   * back a promise of its result.
+   */
+  withContext<T>(ctx: RequestContext, fn: () => T): ContextResult<T>;
   /** Reads the current context. */
   context(): RequestContext | undefined;
   /**
@@ -625,6 +637,14 @@ function withoutUndefined<T extends object>(obj: T): T | undefined {
  * await audit.log({ action: "invoice.updated", target: { type: "invoice", id: "inv_1" } });
  * ```
  */
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
 export function opentrail<const O extends OpentrailOptions>(options: O): Opentrail<O> {
   // Reads match text exactly, even on a database that ignores case (see exact.ts).
   const adapter = withExactQuery(options.database);
@@ -1125,7 +1145,14 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       const row = await adapter.get(id);
       return row ? ((await readable([fromStoredEvent<ActionName<O>>(row)]))[0] ?? null) : null;
     },
-    withContext: (ctx, fn) => store.run(ctx, fn),
+    withContext: <T>(ctx: RequestContext, fn: () => T) =>
+      store.run(ctx, () => {
+        const result = fn();
+        // A Drizzle or Prisma query runs only when awaited. Awaited after run() returns, it
+        // would run outside the context, so start it here. A promise is already running.
+        if (result instanceof Promise || !isThenable(result)) return result as ContextResult<T>;
+        return Promise.resolve(result) as ContextResult<T>;
+      }),
     context: () => store.get(),
     async contextHeaders(opts) {
       const s = requireSigner("contextHeaders()");

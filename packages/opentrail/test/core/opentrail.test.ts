@@ -54,6 +54,21 @@ describe("log", () => {
     expect(event?.actor).toEqual({ type: "system", id: "system" });
   });
 
+  it("keeps the context for a lazy query the callback returns, as Drizzle and Prisma queries are", async () => {
+    const audit = opentrail({ database: memoryAdapter() });
+    // Runs only when awaited, after withContext has returned, as a Drizzle or Prisma query does.
+    const lazy: PromiseLike<Awaited<ReturnType<typeof audit.log>>> = {
+      then: (resolve, reject) => audit.log({ action: "invoice.paid" }).then(resolve, reject),
+    };
+    const event = await audit.withContext({ actor: { type: "user", id: "u_1" }, organizationId: "org_a" }, () => lazy);
+    expect(event?.actor).toEqual({ type: "user", id: "u_1" });
+    expect(event?.organizationId).toBe("org_a");
+    // Anything else comes back as it was.
+    expect(audit.withContext({}, () => 42)).toBe(42);
+    const running = Promise.resolve("done");
+    expect(audit.withContext({}, () => running)).toBe(running);
+  });
+
   it("fills actor, organization and context from withContext, with event values winning", async () => {
     const audit = opentrail({ database: memoryAdapter() });
     await audit.withContext(

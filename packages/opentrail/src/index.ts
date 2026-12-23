@@ -56,6 +56,7 @@ export { identifier, MAX_IDENTIFIER } from "./identifier";
 export {
   type ActionName,
   type ContextHeaderOptions,
+  type ContextResult,
   EXPORT_ACTION,
   type ExportOptions,
   type LogInput,

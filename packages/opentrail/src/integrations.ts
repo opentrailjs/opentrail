@@ -1,9 +1,10 @@
+import type { ContextResult } from "./opentrail";
 import type { ClientIp } from "./request";
 import type { Actor, RequestContext } from "./types";
 
 /** The part of an audit instance the framework helpers need. */
 export interface ContextRunner {
-  withContext<T>(ctx: RequestContext, fn: () => T): T;
+  withContext<T>(ctx: RequestContext, fn: () => T): ContextResult<T>;
 }
 
 export type MaybePromise<T> = T | Promise<T>;
