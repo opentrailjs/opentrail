@@ -116,6 +116,18 @@ export type VerifyProblem =
       message: string;
     }
   | {
+      /**
+       * An event's `occurredAt` isn't the time in its id. Opentrail always
+       * writes the same time in both, so someone else wrote the row, most
+       * likely to make it look older. `checkpoint()` never covers one: once
+       * you've kept a copy and removed the row, `verify()` passes again.
+       */
+      kind: "misdated";
+      checkpoint: number;
+      eventId: string;
+      message: string;
+    }
+  | {
       /** An event a checkpoint covers is gone. `after` and `before` are its neighbours, when there are any. */
       kind: "deleted";
       checkpoint: number;
@@ -467,6 +479,9 @@ function splitDigests(data: string): string[] | null {
  * Lines the events as they are now up with the digests the checkpoint kept,
  * and names the first event that differs.
  */
+/** Whether an event says it happened at another time than its id. `log()` never writes one. */
+const isMisdated = (e: StoredEvent) => e.occurredAt.getTime() !== idTimestamp(e.id);
+
 function locate(
   seq: number,
   now: readonly { id: string; digest: string }[],
@@ -787,6 +802,27 @@ export function createCheckpoints(deps: Deps) {
     return { checkpoint, digestData: hashed.digestData };
   }
 
+  /**
+   * The next events to cover: up to `maxEvents` after `afterId`, older than
+   * `cutoff`. Misdated ones are passed over, however many there are, so
+   * `verify()` names them and they can be removed.
+   */
+  async function nextEvents(adapter: CheckpointAdapter, afterId: string | undefined, cutoff: string) {
+    const events: StoredEvent[] = [];
+    let after = afterId;
+    while (events.length < maxEvents) {
+      const limit = maxEvents - events.length;
+      const rows = await adapter.readAfter(after === undefined ? { limit } : { after, limit });
+      for (const row of rows) {
+        if (row.id >= cutoff) return events;
+        if (!isMisdated(row)) events.push(row);
+      }
+      if (rows.length < limit) break;
+      after = rows[rows.length - 1]?.id;
+    }
+    return events;
+  }
+
   async function checkpoint(opts: CheckpointRunOptions = {}): Promise<CheckpointReport> {
     await deps.ensureInit();
     const adapter = requireAdapter();
@@ -796,12 +832,7 @@ export function createCheckpoints(deps: Deps) {
     const created: Checkpoint[] = [];
     let head = await latest(adapter);
     while (created.length < max) {
-      const rows = await adapter.readAfter(head ? { after: head.toId, limit: maxEvents } : { limit: maxEvents });
-      const events: StoredEvent[] = [];
-      for (const row of rows) {
-        if (row.id >= cutoff) break;
-        events.push(row);
-      }
+      const events = await nextEvents(adapter, head?.toId, cutoff);
       if (events.length === 0) break;
       const { checkpoint: cp, digestData } = await build(head, events);
       await adapter.insertRow(tableName, toRow(cp, digestData));
@@ -1012,6 +1043,15 @@ export function createCheckpoints(deps: Deps) {
   const mayBeLate = (cp: Checkpoint, e: StoredEvent) =>
     idTimestamp(e.id) >= cp.createdAt.getTime() - delay - LATE_BOUND;
 
+  const misdatedProblem = (cp: Checkpoint, e: StoredEvent): VerifyProblem => ({
+    kind: "misdated",
+    checkpoint: cp.seq,
+    eventId: e.id,
+    message:
+      `Event ${e.id} says it happened at ${e.occurredAt.toISOString()}, which isn't the time in its id ` +
+      `(${new Date(idTimestamp(e.id)).toISOString()}). Opentrail always writes the same time in both, so the row was written another way.`,
+  });
+
   const lateProblem = (cp: Checkpoint, id: string): VerifyProblem => ({
     kind: "late",
     checkpoint: cp.seq,
@@ -1025,18 +1065,20 @@ export function createCheckpoints(deps: Deps) {
   });
 
   /**
-   * When the only difference is events added to the range, each of which may
-   * have committed late, names the first. The other events must still give
-   * the checkpoint's root exactly, so nothing changed or deleted hides here.
+   * When the only difference is events added to the range, each of which is
+   * misdated or may have committed late, names the first. The other events
+   * must still give the checkpoint's root exactly, so nothing changed or
+   * deleted hides here.
    */
-  async function onlyLate(covered: Covered, range: StoredEvent[], hashed: Hashed): Promise<VerifyProblem | null> {
+  async function onlyAdded(covered: Covered, range: StoredEvent[], hashed: Hashed): Promise<VerifyProblem | null> {
     const { cp } = covered;
     const known = new Set(covered.digests);
     const added = range.filter((_, i) => !known.has(hashed.digests[i] as string));
-    if (added.length === 0 || !added.every((e) => mayBeLate(cp, e))) return null;
+    if (added.length === 0 || !added.every((e) => isMisdated(e) || mayBeLate(cp, e))) return null;
     const rest = range.filter((_, i) => known.has(hashed.digests[i] as string));
     if (rest.length !== covered.count || (await hashEvents(rest)).root !== covered.root) return null;
-    return lateProblem(cp, (added[0] as StoredEvent).id);
+    const misdated = added.find(isMisdated);
+    return misdated ? misdatedProblem(cp, misdated) : lateProblem(cp, (added[0] as StoredEvent).id);
   }
 
   interface Matched {
@@ -1061,8 +1103,8 @@ export function createCheckpoints(deps: Deps) {
     const hashed = await hashEvents(range);
     if (!record) {
       if (hashed.root !== covered.root || range.length !== covered.count) {
-        const late = await onlyLate(covered, range, hashed);
-        if (late) return { problem: late };
+        const added = await onlyAdded(covered, range, hashed);
+        if (added) return { problem: added };
         const now = range.map((e, i) => ({ id: e.id, digest: hashed.digests[i] as string }));
         return {
           problem: locate(cp.seq, now, digests) ?? {
@@ -1072,17 +1114,22 @@ export function createCheckpoints(deps: Deps) {
           },
         };
       }
+      // Covered by a version that didn't pass over them.
+      const misdated = range.find(isMisdated);
+      if (misdated) return { problem: misdatedProblem(cp, misdated) };
       return { matched: range.map((event, i) => ({ event, i, hash: hashed.hashes[i] as string })) };
     }
     const matched: Matched[] = [];
     const known = new Set(digests);
-    // An event the checkpoint never had that may have committed late. The rest are still checked.
+    // Events the checkpoint never had: a misdated one, or one that may have committed late. The rest are still checked.
+    let misdated: StoredEvent | undefined;
     let late: StoredEvent | undefined;
     let i = 0;
     for (let j = 0; j < range.length; j++) {
       const event = range[j] as StoredEvent;
-      if (!known.has(hashed.digests[j] as string) && mayBeLate(cp, event)) {
-        late ??= event;
+      if (!known.has(hashed.digests[j] as string) && (isMisdated(event) || mayBeLate(cp, event))) {
+        if (isMisdated(event)) misdated ??= event;
+        else late ??= event;
         continue;
       }
       while (i < digests.length && digests[i] !== hashed.digests[j]) i++;
@@ -1126,6 +1173,7 @@ export function createCheckpoints(deps: Deps) {
         };
       }
     }
+    if (misdated) return { problem: misdatedProblem(cp, misdated) };
     if (late) return { problem: lateProblem(cp, late.id) };
     return { matched };
   }
@@ -1321,6 +1369,8 @@ export function createCheckpoints(deps: Deps) {
         if (known.has(hashed.digests[i] as string)) {
           throw refuse(`Event ${id} is already covered by checkpoint ${cp.seq}: it isn't late.`);
         }
+        const event = range[i] as StoredEvent;
+        if (isMisdated(event)) throw refuse(misdatedProblem(cp, event).message);
       }
       // Without the events to accept, the range must be exactly what the checkpoint covers.
       const rest = range.flatMap((e, i) =>

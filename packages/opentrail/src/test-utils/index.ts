@@ -446,6 +446,18 @@ export function runAdapterTests(source: AdapterSource, options: AdapterTestOptio
       expect((await adapter.readAfter({ after: events[3]?.id, limit: 1 }))[0]).toEqual(events[4]);
     });
 
+    it("reads events after an id whatever their time says", async (ctx) => {
+      if (!adapter.readAfter) return ctx.skip();
+      const first = makeEvent();
+      // Written by someone with access to the database, not by `log()`: the time isn't the one in the id.
+      const backdated = { ...makeEvent(), occurredAt: new Date(Date.now() - 90 * 86_400_000) };
+      const last = makeEvent();
+      await adapter.insert([first, backdated, last]);
+      const found = await adapter.readAfter({ after: first.id, limit: 10 });
+      // A row left out here would never be checked by `verify()`, or sent by delivery.
+      expect(found.map((e) => e.id)).toEqual([backdated.id, last.id]);
+    });
+
     it("deletes events by id and counts them", async (ctx) => {
       if (!adapter.deleteEvents) return ctx.skip();
       const events = Array.from({ length: 4 }, () => makeEvent());

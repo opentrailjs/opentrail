@@ -324,10 +324,8 @@ export function kyselyAdapter(db: AnyKysely, options: KyselyAdapterOptions = {})
     },
     async readAfter({ after, limit }) {
       let qb = selectEvents(db);
-      if (after !== undefined) {
-        // The time bound lets the database start from the time indexes as well as the primary key.
-        qb = qb.where(col("occurredAt"), ">=", toDb(new Date(idTimestamp(after)), "date")).where(col("id"), ">", after);
-      }
+      // By id alone: a time bound would leave out a row whose time isn't the one in its id, so verify() would never see it.
+      if (after !== undefined) qb = qb.where(col("id"), ">", after);
       return readEvents(limited(qb.orderBy(col("id"), "asc"), limit));
     },
     async getRow(name, key, { tx }) {

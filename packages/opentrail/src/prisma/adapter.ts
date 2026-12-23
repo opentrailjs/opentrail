@@ -295,11 +295,8 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       for (const table of Object.keys(next.tables)) pluginTable(table);
     },
     async readAfter({ after, limit }) {
-      const where =
-        after === undefined
-          ? {}
-          : // The time bound lets the database start from the time indexes as well as the primary key.
-            { AND: [{ occurredAt: { gte: new Date(idTimestamp(after)) } }, { id: { gt: after } }] };
+      // By id alone: a time bound would leave out a row whose time isn't the one in its id, so verify() would never see it.
+      const where = after === undefined ? {} : { id: { gt: after } };
       return (await delegate(prisma).findMany({ where, orderBy: { id: "asc" }, take: limit })) as AdapterRow[];
     },
     async getRow(table, key, { tx }) {

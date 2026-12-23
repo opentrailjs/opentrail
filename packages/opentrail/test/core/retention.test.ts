@@ -326,8 +326,9 @@ describe("prune with checkpoints, when things go wrong", () => {
     } finally {
       vi.useRealTimers();
     }
-    const lateId = idAt(idTimestamp(first.id) + 1);
-    await s.database.insert([{ ...first, id: lateId, targetId: "inv_late" }]);
+    const lateAt = idTimestamp(first.id) + 1;
+    const lateId = idAt(lateAt);
+    await s.database.insert([{ ...first, id: lateId, occurredAt: new Date(lateAt), targetId: "inv_late" }]);
     const report = await s.audit.prune();
     expect(report).toMatchObject({ ok: false, removed: 0, done: false, problem: { kind: "late", checkpoint: 1 } });
     expect(report.problem?.message).toMatch(/committed after the checkpoint/);

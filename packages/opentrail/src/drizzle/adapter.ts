@@ -179,16 +179,11 @@ export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = 
       pluginTables.clear();
     },
     async readAfter({ after, limit }) {
-      const where: SQL[] = [];
-      if (after !== undefined) {
-        // The time bound lets the database start from the time indexes as well as the primary key.
-        where.push(gte(table.occurredAt, new Date(idTimestamp(after))));
-        where.push(gt(table.id, after));
-      }
+      // By id alone: a time bound would leave out a row whose time isn't the one in its id, so verify() would never see it.
       return db
         .select(events())
         .from(table)
-        .where(where.length > 0 ? and(...where) : undefined)
+        .where(after === undefined ? undefined : gt(table.id, after))
         .orderBy(asc(table.id))
         .limit(limit);
     },
