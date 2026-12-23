@@ -458,8 +458,10 @@ function toScope(result: AuthorizeResult): AccessScope | undefined {
 
 /** The query with the scope forced in. What it asks for within the scope still narrows it. */
 function applyScope(q: ScopedQuery, scope: AccessScope): ScopedQuery {
-  const out = { ...q };
-  if (scope.organizationId !== undefined) out.organizationId = scope.organizationId;
+  const { organizationId, ...rest } = q;
+  const id = scope.organizationId ?? organizationId;
+  // Left out when there is none: this reader may read every organization.
+  const out: ScopedQuery = id === undefined ? rest : { ...rest, organizationId: id };
   if (scope.actor !== undefined) {
     out.actor = { ...scope.actor };
     const type = scope.actor.type ?? q.actor?.type;
