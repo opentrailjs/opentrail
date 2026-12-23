@@ -114,6 +114,7 @@ interface CheckpointPrune {
   prune(req: {
     cutoff: string;
     keep(): Promise<(e: StoredEvent) => KeepReason | undefined>;
+    held(): Promise<(e: StoredEvent) => boolean>;
     archive?(events: StoredEvent[]): Promise<void>;
     maxEvents: number;
     dryRun: boolean;
@@ -382,12 +383,17 @@ export function createRetention(deps: Deps) {
     const cutoffMs = now() - config.keep - pruneMargin(config.keep);
     const cutoff = minIdAt(cutoffMs);
     const undeliveredBySink: Record<string, number> = {};
-    // Read again before each batch is removed, so a hold placed or an event sent during a long run counts.
-    const keep = async () => {
+    // Read again right before each delete, so a hold placed while the batch was archived counts.
+    const held = async () => {
       const active = await list({ active: true });
+      return (e: StoredEvent) => active.some((h) => holdCovers(h, e));
+    };
+    // Read again for each batch, so an event sent during a long run counts.
+    const keep = async () => {
+      const isHeld = await held();
       const sinks = await unsent(adapter);
       return (e: StoredEvent): KeepReason | undefined => {
-        if (active.some((h) => holdCovers(h, e))) return "hold";
+        if (isHeld(e)) return "hold";
         let waiting = false;
         for (const sink of sinks) {
           if (!sink.waits(e.id)) continue;
@@ -409,7 +415,8 @@ export function createRetention(deps: Deps) {
     let result: Omit<PruneReport, "cutoff" | "ok" | "dryRun" | "undeliveredBySink">;
     if (deps.checkpoints) {
       const cp = await deps.checkpoints();
-      result = await cp.prune({ cutoff, keep, maxEvents: config.maxEvents, dryRun, ...(archive ? { archive } : {}) });
+      const { maxEvents } = config;
+      result = await cp.prune({ cutoff, keep, held, maxEvents, dryRun, ...(archive ? { archive } : {}) });
     } else {
       let removed = 0;
       let heldCount = 0;
@@ -436,7 +443,10 @@ export function createRetention(deps: Deps) {
           if (dryRun) removed += remove.length;
           else {
             await archive?.(remove);
-            removed += await adapter.deleteEvents(remove.map((e) => e.id));
+            const isHeld = await held();
+            const go = remove.filter((e) => !isHeld(e));
+            heldCount += remove.length - go.length;
+            if (go.length > 0) removed += await adapter.deleteEvents(go.map((e) => e.id));
           }
         }
         const last = old[old.length - 1];

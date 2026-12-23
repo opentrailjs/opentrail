@@ -113,12 +113,12 @@ A sink that never catches up keeps old events forever, so watch [delivery health
 retention: {
   keep: "400d",
   archive: async (events) => {
-    await bucket.put(`audit/${events[0].id}.ndjson`, events.map((e) => JSON.stringify(e)).join("\n"));
+    await bucket.put(`audit/${Date.now()}-${events[0].id}.ndjson`, events.map((e) => JSON.stringify(e)).join("\n"));
   },
 },
 ```
 
-If `archive` throws, that batch stays and `prune()` throws the error, so an outage never loses events.
+If `archive` throws, that batch stays and `prune()` throws the error, so an outage never loses events. A batch can come again after a failure, or with some of its events when a legal hold kept the others, so give each file its own name, as here, and never write over an earlier one.
 
 ## Legal holds
 
@@ -134,6 +134,8 @@ const hold = await audit.holds.place({
 await audit.holds.list({ active: true });
 await audit.holds.release(hold.id, { reason: "Case closed" });
 ```
+
+A hold counts at once, also for a `prune()` that is running: it reads the holds again right before each delete of up to 500 events. Only events whose delete had started when `place()` returned can still go.
 
 A hold also stops [`erase()`](/docs/personal-data) for a person whose events it covers.
 
