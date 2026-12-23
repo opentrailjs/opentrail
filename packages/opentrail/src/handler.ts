@@ -185,7 +185,7 @@ interface HandlerDeps {
   recordExport?(request: Request, scope: AccessScope, details: ExportDetails): Promise<void>;
   /** Reads the events for `GET {basePath}/export` into one file. */
   export?(
-    q: ScopedQuery & { format: "csv" | "ndjson"; max: number; hide?: readonly HiddenField[] },
+    q: ScopedQuery & { format: "csv" | "ndjson"; max: number; hide?: readonly HiddenField[]; signal?: AbortSignal },
   ): Promise<ExportFile>;
 }
 
@@ -680,8 +680,11 @@ export function createHandler(deps: HandlerDeps): Handler {
         ...(cursor !== undefined ? { cursor } : {}),
         format,
         max,
+        signal: request.signal,
         ...(scope.hide ? { hide: scope.hide } : {}),
       });
+      // Nothing was downloaded, so nothing is recorded.
+      request.signal?.throwIfAborted();
       const day = new Date().toISOString().slice(0, 10);
       const headers: Record<string, string> = {
         "content-type": format === "csv" ? "text/csv; charset=utf-8" : "application/x-ndjson; charset=utf-8",
@@ -765,7 +768,9 @@ export function createHandler(deps: HandlerDeps): Handler {
     return errorResponse(404, "NOT_FOUND", "Not found.");
   }
 
-  function failed(error: unknown): Response {
+  function failed(error: unknown, request: Request): Response {
+    // The client has left, so nobody reads this answer and nothing went wrong.
+    if (request.signal?.aborted && error === request.signal.reason) return new Response(null, { status: 499 });
     // A plugin meant it: answer as it says, without a warning.
     if (APIError.is(error)) return errorResponse(error.status, error.code, error.message, error.headers);
     if (error instanceof BadRequest) return errorResponse(400, "INVALID_QUERY", error.message);
@@ -822,7 +827,7 @@ export function createHandler(deps: HandlerDeps): Handler {
     try {
       response = await route(request, undefined);
     } catch (error) {
-      response = failed(error);
+      response = failed(error, request);
     }
     if (input.asResponse) return response;
     // A file, or a Response a plugin made itself, goes back as it is.
@@ -847,12 +852,12 @@ export function createHandler(deps: HandlerDeps): Handler {
         try {
           answer = (await origins.check(before.request)) ?? (await route(before.request, corsOrigin));
         } catch (error) {
-          answer = failed(error);
+          answer = failed(error, request);
         }
         response = await pluginResponse(answer);
       }
     } catch (error) {
-      response = failed(error);
+      response = failed(error, request);
     }
     // Errors too, so the page on the other origin can read why.
     return corsOrigin ? withCors(response, corsOrigin) : response;
