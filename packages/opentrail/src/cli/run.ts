@@ -3,6 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { DEFAULT_CHECKPOINT_TABLE } from "../checkpoint-config";
+import { whileLoadingForCli } from "../cli-loading";
 import { generateDrizzleSchema } from "../drizzle/generate";
 import { appendOnlyGuard } from "../guard";
 import { generateKyselySchema } from "../kysely/sql";
@@ -286,7 +287,7 @@ async function generate(values: Values, io: Io): Promise<number> {
   if (written === null) return 0;
   const next = {
     prisma:
-      "copy the model into your schema.prisma (or keep the file beside it if your schema is a folder) and run `npx prisma migrate dev` to create the migration.",
+      "copy the model into your schema.prisma (or keep the file beside it if your schema is a folder), run `npx prisma migrate dev` to create the migration, then `npx prisma generate` so the client has the model.",
     drizzle: "add it to your Drizzle schema and run `npx drizzle-kit generate` to create the migration.",
     kysely:
       "run it once on your database, or add it to your Kysely migrations. `opentrail migrate` can run it for you.",
@@ -778,7 +779,7 @@ async function loadInstance(file: string, cwd: string): Promise<Opentrail> {
   loadEnv(cwd);
   let mod: Record<string, unknown>;
   try {
-    mod = await importConfig(file, cwd);
+    mod = await whileLoadingForCli(() => importConfig(file, cwd));
   } catch (error) {
     throw new Error(`Couldn't load ${name}: ${(error as Error).message}`);
   }

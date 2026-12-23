@@ -12,7 +12,9 @@ Works with Prisma 7 on Postgres, MySQL and SQLite, with the `prisma-client` gene
 
 <Run command="opentrail generate --adapter prisma --provider pg" />
 
-This writes an `AuditEvent` model (table `audit_event`) to `./audit-model.prisma`. Copy it into `schema.prisma`, or keep the file beside it if your schema is a folder, then run `npx prisma migrate dev`. `--table team_audit` names the table, and `--model` the model.
+This writes an `AuditEvent` model (table `audit_event`) to `./audit-model.prisma`. Copy it into `schema.prisma`, or keep the file beside it if your schema is a folder, then run `npx prisma migrate dev` to create the table and `npx prisma generate` to add the model to the client: Prisma 7's `migrate dev` doesn't regenerate it. `--table team_audit` names the table, and `--model` the model.
+
+With your `audit` instance already using `prismaAdapter`, plain `npx opentrail generate` reads the database, table and model from it, even before the client has the model.
 
 Events are never updated. Where your database allows it, give the app's database role only `INSERT` and `SELECT` on the event table, not `UPDATE`. Only the role that runs `prune()` needs `DELETE` on it. The delivery, legal-hold and subject-key tables, if you use those features, also need `UPDATE`.
 

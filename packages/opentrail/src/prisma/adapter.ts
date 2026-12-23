@@ -1,5 +1,6 @@
 // The browser runtime: it holds Prisma's null values without loading the query engine or Node modules.
 import * as prismaRuntime from "@prisma/client/runtime/index-browser";
+import { loadingForCli } from "../cli-loading";
 import {
   type AdapterOptions,
   type AdapterRow,
@@ -130,14 +131,15 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
     if (!d || typeof d.findMany !== "function") {
       throw new OpentrailError(
         "CONFIG",
-        `The Prisma client has no "${model}" model. Add it with \`npx opentrail generate --adapter prisma\`, ` +
-          "then run `prisma generate`.",
+        `The Prisma client has no "${model}" model. Add it with \`npx opentrail generate\`, ` +
+          "then run `prisma migrate dev` and `prisma generate`.",
       );
     }
     return d;
   };
-  // Fail at startup, not on the first event.
-  delegate(prisma);
+  // Fail at startup, not on the first event. Not while the CLI loads the config: `opentrail generate`
+  // loads it to write the model, so the model can't be there yet. Each use still checks.
+  if (!loadingForCli()) delegate(prisma);
   const provider = prismaProvider(prisma, options.provider);
   /** The events table and a column, as the database names them. */
   const sqlNames = () => {
@@ -175,7 +177,7 @@ export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions =
       throw new OpentrailError(
         "CONFIG",
         `The Prisma client has no "${name}" model for the "${table}" table. Add it with ` +
-          "`npx opentrail generate --adapter prisma`, then run `prisma generate`.",
+          "`npx opentrail generate`, then run `prisma migrate dev` and `prisma generate`.",
       );
     }
     return { d, def };
