@@ -175,6 +175,7 @@ export const authClient = createAuthClient({ plugins: [opentrailAuditClient()] }
 
 const { data, error } = await authClient.audit.feed({ query: { limit: 20 } });
 const one = await authClient.audit.event(id);
+const file = await authClient.audit.export({ query: { format: "csv" } }); // file.data is the CSV text
 ```
 
 ## Who can read the feed, from your own route
