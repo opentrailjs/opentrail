@@ -314,6 +314,62 @@ describe("a legal hold placed while prune runs", () => {
   });
 });
 
+describe("two runs at once", () => {
+  /** Two servers on one database. `during` runs once, after the second read its retention records and before it reads the events. */
+  async function overlap(
+    during: (first: ReturnType<typeof setup>["audit"], s: ReturnType<typeof setup>) => Promise<unknown>,
+  ) {
+    const s = setup({ checkpoints: true });
+    await seed(s, 6);
+    await s.audit.checkpoint();
+    const readAfter = must(s.database.readAfter).bind(s.database);
+    let waiting = true;
+    const second = opentrail({
+      database: {
+        ...s.database,
+        readAfter: async (query) => {
+          if (waiting) {
+            waiting = false;
+            await during(s.audit, s);
+          }
+          return readAfter(query);
+        },
+      },
+      secret: SECRET,
+      retention: { keep: "365d" },
+      checkpoints: { delay: 0, maxEvents: 3 },
+    });
+    return { s, second };
+  }
+
+  it("verify passes while another server prunes", async () => {
+    const { second } = await overlap((first) => first.prune());
+    expect(await second.verify()).toMatchObject({ ok: true, removed: 6 });
+  });
+
+  it("verify passes while another server prunes what a released hold kept", async () => {
+    const { s, second } = await overlap(async (first) => {
+      const [hold] = await first.holds.list({ active: true });
+      await first.holds.release(must(hold).id);
+      expect(await first.prune()).toMatchObject({ ok: true, removed: 2 });
+    });
+    await s.audit.holds.place({ reason: "Case 1", organizationId: "org_1" });
+    expect(await s.audit.prune()).toMatchObject({ ok: true, removed: 4, held: 2 });
+    expect(await second.verify()).toMatchObject({ ok: true, removed: 6 });
+  });
+
+  it("prune goes on while another server prunes", async () => {
+    const { second } = await overlap((first) => first.prune());
+    expect(await second.prune()).toMatchObject({ ok: true, done: true });
+    expect(await second.verify()).toMatchObject({ ok: true, removed: 6 });
+  });
+
+  it("still names an event someone else deletes during verify", async () => {
+    const { second } = await overlap(async (_first, s) => s.rows().splice(1, 1));
+    expect((await second.verify()).problem).toMatchObject({ kind: "deleted", checkpoint: 1 });
+  });
+});
+
 describe("prune with checkpoints, when things go wrong", () => {
   it("finishes a range whose delete failed after its record was written", async () => {
     const s = setup({ checkpoints: true });

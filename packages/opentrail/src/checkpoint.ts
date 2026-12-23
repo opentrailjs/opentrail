@@ -1000,41 +1000,86 @@ export function createCheckpoints(deps: Deps) {
     return { covered: now };
   }
 
+  const recordProblem = (seq: number, message: string) => ({
+    problem: { kind: "retention" as const, checkpoint: seq, message },
+  });
+  const unreadable = (seq: number) =>
+    recordProblem(seq, `A retention record for checkpoint ${seq} or later can't be read.`);
+
+  /** Checks a retention record against the range it is about, and its signature. */
+  async function checkRecord(
+    covered: Covered,
+    r: RetentionRecord,
+  ): Promise<{ record: RetentionRecord } | { problem: VerifyProblem }> {
+    const { seq } = covered.cp;
+    if (r.key !== recordKey(r.seq, r.run) || r.version !== CHECKPOINT_VERSION) {
+      return recordProblem(seq, `The retention record for checkpoint ${seq} was changed.`);
+    }
+    if (r.checkpointHash !== covered.hash || (await recordHash(r)) !== r.hash) {
+      return recordProblem(seq, `The retention record for checkpoint ${seq} was changed after it was made.`);
+    }
+    if (!(await signedByUs(r.hash, r.signature))) {
+      return recordProblem(
+        seq,
+        `The retention record for checkpoint ${seq} wasn't signed with any of the checkpoint keys.`,
+      );
+    }
+    let last = -1;
+    for (const k of r.kept) {
+      if (k.i <= last || k.i >= covered.count) {
+        return recordProblem(seq, `The retention record for checkpoint ${seq} is damaged.`);
+      }
+      last = k.i;
+    }
+    return { record: r };
+  }
+
   /** Reads the retention records alongside the checkpoints. */
   function recordReader(adapter: CheckpointAdapter) {
     const rows = rowReader(adapter, deps.retentionTable);
     /** The newest record for `cp`, checked, or `null` when retention never removed events from its range. */
     return async (covered: Covered): Promise<{ record: RetentionRecord | null } | { problem: VerifyProblem }> => {
-      const { cp } = covered;
-      const bad = (message: string) => ({ problem: { kind: "retention" as const, checkpoint: cp.seq, message } });
+      const { seq } = covered.cp;
       let latest: RetentionRecord | null = null;
       for (let row = await rows.peek(); row; row = await rows.peek()) {
         const r = parseRecord(row);
-        if (!r) return bad(`A retention record for checkpoint ${cp.seq} or later can't be read.`);
-        if (r.seq > cp.seq) break;
+        if (!r) return unreadable(seq);
+        if (r.seq > seq) break;
         await rows.next();
-        if (r.seq === cp.seq) latest = r;
+        if (r.seq === seq) latest = r;
       }
-      if (!latest) return { record: null };
-      const r = latest;
-      if (r.key !== recordKey(r.seq, r.run) || r.version !== CHECKPOINT_VERSION) {
-        return bad(`The retention record for checkpoint ${cp.seq} was changed.`);
-      }
-      if (r.checkpointHash !== covered.hash || (await recordHash(r)) !== r.hash) {
-        return bad(`The retention record for checkpoint ${cp.seq} was changed after it was made.`);
-      }
-      if (!(await signedByUs(r.hash, r.signature))) {
-        return bad(`The retention record for checkpoint ${cp.seq} wasn't signed with any of the checkpoint keys.`);
-      }
-      let last = -1;
-      for (const k of r.kept) {
-        if (k.i <= last || k.i >= covered.count) {
-          return bad(`The retention record for checkpoint ${cp.seq} is damaged.`);
-        }
-        last = k.i;
-      }
-      return { record: r };
+      return latest ? checkRecord(covered, latest) : { record: null };
     };
+  }
+
+  /**
+   * Reads and checks the events in a checkpoint's range. A `prune()` on
+   * another server signs its record before it deletes, so events may be gone
+   * that the record read earlier doesn't account for: when the range doesn't
+   * match, it is checked again with the next record, if there is one by now.
+   */
+  async function checkCovered(
+    adapter: CheckpointAdapter,
+    covered: Covered,
+    known: RetentionRecord | null,
+  ): Promise<
+    { record: RetentionRecord | null; range: StoredEvent[]; matched: Matched[] } | { problem: VerifyProblem }
+  > {
+    const { cp } = covered;
+    let record = known;
+    for (;;) {
+      const range = await readRange(adapter, cp.afterId, cp.toId);
+      const result = await checkRange(covered, record, range);
+      if (!("problem" in result)) return { record, range, matched: result.matched };
+      const table = deps.retentionTable;
+      const row = table ? await adapter.getRow(table, recordKey(cp.seq, (record?.run ?? 0) + 1)) : null;
+      if (!row) return result;
+      const parsed = parseRecord(row);
+      if (!parsed) return unreadable(cp.seq);
+      const next = await checkRecord(covered, parsed);
+      if ("problem" in next) return next;
+      record = next.record;
+    }
   }
 
   /**
@@ -1211,13 +1256,12 @@ export function createCheckpoints(deps: Deps) {
       const { cp } = covered;
       const found = await recordFor(covered);
       if ("problem" in found) return report(found.problem);
-      const range = await readRange(adapter, cp.afterId, cp.toId);
-      const result = await checkRange(covered, found.record, range);
+      const result = await checkCovered(adapter, covered, found.record);
       if ("problem" in result) return report(result.problem);
       checkpoints++;
-      events += range.length;
+      events += result.range.length;
       accepted += covered.accepted;
-      if (found.record) removed += covered.count - range.length;
+      if (result.record) removed += covered.count - result.range.length;
       prev = cp;
     }
     return report();
@@ -1298,13 +1342,12 @@ export function createCheckpoints(deps: Deps) {
       prev = cp;
       const found = await recordFor(covered);
       if ("problem" in found) return result({ problem: found.problem });
-      const { record } = found;
       // Retention removed every event of this range before, unless that delete failed half way.
-      if (record && record.kept.length === 0 && !(await anyLeft(adapter, cp))) continue;
+      if (found.record?.kept.length === 0 && !(await anyLeft(adapter, cp))) continue;
       if (removed >= req.maxEvents) return result({ done: false });
-      const range = await readRange(adapter, cp.afterId, cp.toId);
-      const checkedRange = await checkRange(covered, record, range);
+      const checkedRange = await checkCovered(adapter, covered, found.record);
       if ("problem" in checkedRange) return result({ problem: checkedRange.problem });
+      const { record } = checkedRange;
       const reason = await req.keep();
       const keep: Matched[] = [];
       let remove: Matched[] = [];
