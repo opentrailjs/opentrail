@@ -133,6 +133,7 @@ opentrail({
 | `startFrom` | `"now"` | Datadog drops logs more than 18 hours old, so the sink starts with new events. |
 | `compress` | `true` | Gzips each request, as Datadog recommends. |
 | `batchSize` | `1000` | Logs per request. 1000 is Datadog's limit. |
+| `onRejected` | `"stop"` | `"skip"` goes past an event Datadog [refuses for good](/docs/delivery#refused-events). |
 
 Each log looks like this:
 
@@ -193,6 +194,7 @@ Create the token in Splunk under **Settings > Data inputs > HTTP Event Collector
 | `maxBytes` | `1000000` | Most bytes per request. A larger batch is split into several requests. |
 | `batchSize` | `1000` | Events per batch. |
 | `startFrom` | `"beginning"` | Sends the events already in the table too. Use `"now"` to start with new events. |
+| `onRejected` | `"stop"` | `"skip"` goes past an event Splunk [refuses for good](/docs/delivery#refused-events). |
 
 Each event looks like this:
 
