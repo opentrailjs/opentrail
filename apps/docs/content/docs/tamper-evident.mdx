@@ -213,7 +213,7 @@ On SQL Server, which Opentrail supports through [Kysely](/docs/kysely), the file
 
 A user who owns the table can drop the trigger. So:
 
-- Give the app's database role only `INSERT` and `SELECT` on the event table, not `UPDATE`, and keep the owner for migrations. Only the role that runs `prune()` needs `DELETE` on it. The delivery, legal-hold and subject-key tables, if you use those features, also need `UPDATE`.
+- Give the app's database role only the rights it needs, and keep the owner for migrations. See [Limit the database role](/docs/security#limit-the-database-role).
 - Keep checkpoints on. They catch changes made by anyone who got past the guard.
 - Delete old events with [retention](/docs/retention), which works with the guard and checkpoints. Without it, the guard also blocks your own cleanup jobs.
 
