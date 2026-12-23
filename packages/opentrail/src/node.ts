@@ -3,6 +3,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { setBridgedIp } from "./client-ip";
+import { APIError, BASE_ERROR_CODES } from "./error-codes";
 import { type FetchHandler, fetchHandler, internalError, mountLogger } from "./fetch-handler";
 import { nodeHeaders } from "./node-headers";
 
@@ -38,15 +39,57 @@ function parsedBody(body: unknown, headers: Headers): BodyInit | undefined {
   return JSON.stringify(body);
 }
 
+/** Most bytes read from a request's body, unless `bodyLimit` says otherwise: 1 MB, as in Fastify. */
+const BODY_LIMIT = 1024 * 1024;
+
+/**
+ * The request's body, read from Node only when someone reads it. A caller the
+ * handler refuses then costs no memory, whatever they send. Past `limit`
+ * bytes, reading fails with a 413.
+ */
+function limitedBody(req: IncomingMessage, limit: number): ReadableStream<Uint8Array> {
+  let chunks: AsyncIterator<Buffer | string> | undefined;
+  let read = 0;
+  /** Lets Node throw away what is left, so the connection can take the next request. */
+  const discard = async () => {
+    await chunks?.return?.();
+    req.resume();
+  };
+  return new ReadableStream(
+    {
+      async pull(controller) {
+        try {
+          if (Number(req.headers["content-length"]) > limit) {
+            throw new APIError("PAYLOAD_TOO_LARGE", BASE_ERROR_CODES.PAYLOAD_TOO_LARGE);
+          }
+          chunks ??= req.iterator({ destroyOnReturn: false });
+          const next = await chunks.next();
+          if (next.done) return controller.close();
+          const chunk = typeof next.value === "string" ? Buffer.from(next.value) : next.value;
+          read += chunk.byteLength;
+          if (read > limit) throw new APIError("PAYLOAD_TOO_LARGE", BASE_ERROR_CODES.PAYLOAD_TOO_LARGE);
+          controller.enqueue(new Uint8Array(chunk));
+        } catch (error) {
+          await discard();
+          throw error;
+        }
+      },
+      cancel: discard,
+    },
+    { highWaterMark: 0 },
+  );
+}
+
 /**
  * A standard `Request` for a Node request. The body is read from the stream,
  * or, when a framework has read it already, taken from `parsed`.
  */
-export async function nodeToRequest(
+export function nodeToRequest(
   req: NodeHandlerRequest,
   signal: AbortSignal,
   parsed: { body?: unknown; url?: string; ip?: string } = { body: req.body, url: req.originalUrl },
-): Promise<Request> {
+  bodyLimit: number = BODY_LIMIT,
+): Request {
   const headers = nodeHeaders(req.headers);
   const protocol = (req.socket as { encrypted?: boolean } | null)?.encrypted ? "https" : "http";
   const path = pathOf(parsed.url ?? req.url ?? "/");
@@ -64,12 +107,13 @@ export async function nodeToRequest(
       headers.delete("content-length");
       headers.delete("transfer-encoding");
     } else {
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-      if (chunks.length > 0) body = new Uint8Array(Buffer.concat(chunks));
+      const { "content-length": length = "0", "transfer-encoding": encoding } = req.headers;
+      if (encoding !== undefined || length !== "0") body = limitedBody(req, bodyLimit);
     }
   }
-  const request = new Request(url, { method, headers, body, signal });
+  // A body that is a stream needs `duplex`, which TypeScript's types don't have.
+  const init: RequestInit & { duplex: "half" } = { method, headers, body, signal, duplex: "half" };
+  const request = new Request(url, init);
   // The address the server knows: Express's req.ip follows its trust proxy setting.
   setBridgedIp(request, parsed.ip ?? (req as { ip?: string }).ip ?? req.socket?.remoteAddress);
   return request;
@@ -101,8 +145,14 @@ export function nodeBody(response: Response): Readable | null {
  * ```
  *
  * When the client goes away, the request's `signal` aborts, so a long export stops.
+ *
+ * A body no framework parsed is read when a plugin endpoint reads it, up to
+ * `bodyLimit` bytes, 1 MB by default. A larger one gets 413.
  */
-export function toNodeHandler(target: FetchHandler): (req: NodeHandlerRequest, res: ServerResponse) => Promise<void> {
+export function toNodeHandler(
+  target: FetchHandler,
+  options: { bodyLimit?: number } = {},
+): (req: NodeHandlerRequest, res: ServerResponse) => Promise<void> {
   const handle = fetchHandler(target);
   const logger = mountLogger(target);
   return async (req, res) => {
@@ -112,7 +162,7 @@ export function toNodeHandler(target: FetchHandler): (req: NodeHandlerRequest, r
     });
     let response: Response;
     try {
-      response = await handle(await nodeToRequest(req, controller.signal));
+      response = await handle(nodeToRequest(req, controller.signal, undefined, options.bodyLimit));
     } catch (error) {
       logger.warn("[opentrail] The audit handler failed.", error);
       response = internalError();
