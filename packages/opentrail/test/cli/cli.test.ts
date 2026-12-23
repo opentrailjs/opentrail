@@ -1,4 +1,6 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,7 +13,7 @@ import { prismaAdapter } from "../../src/prisma";
 function io(cwd: string) {
   const out: string[] = [];
   const err: string[] = [];
-  return { cwd, out: (t: string) => out.push(t), err: (t: string) => err.push(t), stdout: out, stderr: err };
+  return { cwd, out: (t: string) => void out.push(t), err: (t: string) => void err.push(t), stdout: out, stderr: err };
 }
 
 describe("opentrail generate", () => {
@@ -599,6 +601,58 @@ export const audit = opentrail({ database, retention: { keep: "365d", maxEvents:
     expect(err).toContain("needs retention turned on");
     expect(err).toContain("--format csv or --format ndjson");
     expect(err).toContain("--from must be an ISO date");
+  });
+
+  it("keeps the old file when an export fails, and refuses a folder", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const file = join(cwd, "audit.mjs");
+    writeFileSync(file, config);
+    const { audit, database } = await import(file);
+    const { oldEvents } = await import("../core/old-events");
+    await database.insert(oldEvents(1500, 400));
+    await audit.log({ action: "invoice.created" });
+    writeFileSync(join(cwd, "events.csv"), "the last good export");
+    const { query } = database;
+    let reads = 0;
+    database.query = async (q: never) => {
+      if (++reads > 1) throw new Error("connection lost");
+      return query(q);
+    };
+    const failed = io(cwd);
+    expect(await run(["export", "--config", "audit.mjs", "-o", "events.csv", "--force"], failed)).toBe(1);
+    expect(failed.stderr.join("")).toContain("connection lost");
+    expect(reads).toBe(2);
+    expect(readFileSync(join(cwd, "events.csv"), "utf8")).toBe("the last good export");
+    expect(readdirSync(cwd).sort()).toEqual(["audit.mjs", "events.csv"]);
+    database.query = query;
+    expect(await run(["export", "--config", "audit.mjs", "-o", "events.csv", "--force"], io(cwd))).toBe(0);
+    expect(readFileSync(join(cwd, "events.csv"), "utf8")).toContain("invoice.created");
+    expect(readdirSync(cwd).sort()).toEqual(["audit.mjs", "events.csv"]);
+
+    mkdirSync(join(cwd, "exports"));
+    for (const argv of [["export"], ["generate", "--adapter", "drizzle", "--provider", "pg"]]) {
+      const folder = io(cwd);
+      expect(await run([...argv, "--config", "audit.mjs", "-o", "exports", "--force"], folder), argv[0]).toBe(1);
+      expect(folder.stderr.join(""), argv[0]).toContain("exports is a folder. Pass the name of a file.");
+    }
+  });
+
+  it("ends quietly when the reader of its pipe leaves, as head does", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "opentrail-cli-"));
+    const events =
+      'Array.from({ length: 3000 }, () => ({ action: "note.added", metadata: { note: "x".repeat(500) } }))';
+    writeFileSync(join(cwd, "audit.mjs"), `${config}\nawait audit.logMany(${events});\n`);
+    const jiti = join(__dirname, "../../node_modules/jiti/lib/jiti-cli.mjs");
+    const argv = [jiti, join(src, "cli/index.ts"), "export", "--config", "audit.mjs", "-o", "-"];
+    const child = spawn(process.execPath, argv, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", (text) => {
+      stderr += text;
+    });
+    child.stdout.once("data", () => child.stdout.destroy());
+    const [code] = await once(child, "close");
+    expect(stderr).toBe("");
+    expect(code).toBe(0);
   });
 
   it("asks before pruning in a terminal", async () => {
