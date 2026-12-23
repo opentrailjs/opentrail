@@ -1,20 +1,18 @@
 ---
 title: Retention and legal hold
-description: Remove old events on a schedule, keep the ones a legal hold covers, and export events as CSV or NDJSON.
+description: Remove old events on a schedule, and keep the ones a legal case needs.
 icon: Archive
 ---
 
-Most teams keep audit events for a fixed time, such as 400 days, then remove them. Opentrail does this with three parts:
-
-- **Retention** removes events older than `keep`, oldest first, from a cron job. It waits for your [sinks](/docs/delivery): an event goes only once each of them has sent it.
-- **Legal holds** stop retention from removing the events a case or an investigation needs, until the hold is released.
-- **Export** writes events as CSV or NDJSON, for an auditor, or to copy them somewhere before they are removed.
-
-Retention works with the [append-only guard and checkpoints](/docs/tamper-evident): the guard lets only old events be deleted, and `opentrail verify` still checks the events that are left. Events are never updated, and `prune()` is the only thing that deletes them.
-
-The app's database role needs `INSERT` and `SELECT` on the event table, not `UPDATE`. Only the role that runs `prune()` needs `DELETE` on it, and the legal-hold table also needs `UPDATE`.
+Most teams keep audit events for a fixed time, such as 400 days, and then remove them. `audit.prune()` does that. It is the only thing that ever deletes an event, and it works together with the [guard and checkpoints](/docs/tamper-evident).
 
 ## Turn on retention
+
+<Steps>
+
+<Step>
+
+### Say how long to keep events
 
 ```ts title="lib/audit.ts"
 export const audit = opentrail({
@@ -23,193 +21,154 @@ export const audit = opentrail({
 });
 ```
 
-Retention adds an `audit_hold` table, and with checkpoints on, an `audit_retention` table. Create them with the CLI, then run your migration as usual:
+</Step>
+
+<Step>
+
+### Create the table
+
+Retention adds a table for legal holds, and with checkpoints on, one that records each removal:
 
 <Run command="opentrail generate" />
 
-| `retention` option | Default           | Meaning                                                                   |
-| ------------------ | ----------------- | ------------------------------------------------------------------------- |
-| `keep`             |                   | How long events are kept, such as `"400d"`. Required, at least one minute |
-| `archive`          |                   | Called with each batch of events just before they are removed. If it throws, nothing is removed |
-| `maxEvents`        | `10000`           | Most events one `prune()` call removes                                    |
-| `waitForDelivery`  | `true`            | Keep old events a sink hasn't sent yet. See [Events a sink hasn't sent](#events-a-sink-hasnt-sent) |
-| `holdTableName`    | `audit_hold`      | The legal hold table                                                      |
-| `holdFields`       |                   | Renamed columns of the legal hold table. See [Table and column names](/docs/adapters#table-and-column-names) |
-| `tableName`        | `audit_retention` | With checkpoints, where each removal is recorded and signed               |
-| `fields`           |                   | Renamed columns of the retention record table                             |
+Then run your migration. With Kysely, `opentrail migrate` does both.
 
-## Remove old events
+</Step>
 
-Run `audit.prune()` on a schedule, once a day for example:
+<Step>
+
+### Remove old events every day
 
 ```ts title="app/api/cron/prune/route.ts"
-export async function GET() {
-  await audit.checkpoint(); // with checkpoints on
-  const { removed, held, undelivered, done } = await audit.prune();
-  return Response.json({ removed, held, undelivered, done });
+import { audit } from "@/lib/audit";
+
+export async function GET(request: Request) {
+  const secret = process.env.CRON_SECRET;
+  const sent = request.headers.get("authorization");
+  if (!secret || sent !== `Bearer ${secret}`) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+  await audit.checkpoint(); // if you use checkpoints
+  return Response.json(await audit.prune());
 }
 ```
 
-Or from a terminal or a cron job. The CLI keeps calling `prune()` until nothing old is left. It asks first; `--yes` skips the question, and a cron job, which has no terminal to ask in, must pass it:
+Or from a cron job on a server. `--yes` runs it without asking:
 
-<Run command="opentrail prune" />
+<Run command="opentrail prune --yes" />
 
 ```txt
 Removed 18,204 events from before 2025-11-08T09:59:00.000Z.
 Kept 312 old events on legal hold.
 ```
 
-`prune()` returns:
+</Step>
 
-| Field               | Meaning                                                                  |
-| ------------------- | ------------------------------------------------------------------------ |
-| `removed`           | Events removed in this call. In a dry run, the events it would remove    |
-| `held`              | Old events a legal hold kept                                             |
-| `undelivered`       | Old events kept because a sink hasn't sent them yet                      |
-| `undeliveredBySink` | The same by sink id, such as `{ datadog: 120 }`. An event two sinks wait for counts for both |
-| `dryRun`            | `true` when nothing was removed because `dryRun` was set                 |
-| `done`              | `false` when `maxEvents` stopped it early. Call it again                 |
-| `waiting`           | With checkpoints, old events wait for the next `checkpoint()`            |
-| `ok`                | `false` when the events to remove don't match their checkpoint. Nothing past that point is removed, and `problem` says what changed |
-
-Each call that removes events logs one `audit_log.pruned` event, with the counts in `metadata`. `prune()` stays a minute behind `keep`, so a small clock difference between the app and the database never runs into the guard.
+</Steps>
 
 ### See what would go first
 
-A dry run works out what `prune()` would remove, and removes nothing. It doesn't call `archive` or log an event, and with checkpoints on it still checks the events, so `ok` tells you whether a real run would stop:
-
-```ts
-const preview = await audit.prune({ dryRun: true });
-// { dryRun: true, removed: 18204, held: 312, undelivered: 0, ... }
-```
-
-From the CLI, `--dry-run` never asks, because it changes nothing:
+A dry run removes nothing, and says what a real one would:
 
 <Run command="opentrail prune --dry-run" />
 
-```txt
-Dry run: would remove 10,000 events from before 2025-11-08T09:59:00.000Z. Nothing was removed. That is one run's limit (retention.maxEvents); more would go on the next.
-Would keep 312 old events on legal hold.
-```
-
-### Events a sink hasn't sent
-
-If a [sink](/docs/delivery) falls behind, for example because Datadog or a webhook was down for days, `prune()` keeps the old events it hasn't sent yet, so they still reach it. They are removed on a later run, once sent. `undelivered` and `undeliveredBySink` say how many were kept, and the CLI names the sinks:
-
-```txt
-Removed 18,204 events from before 2025-11-08T09:59:00.000Z.
-Kept 120 old events a sink hasn't sent yet (datadog: 120). They go once sent; `opentrail health` shows each sink's lag.
-```
-
-`prune()` reads each sink's delivery mark: the events above where it got to, and the recent ones it hasn't sent, wait. A sink that has never run waits for every event, unless it has `startFrom: "now"`. To stop waiting for a sink you no longer use, remove it from `plugins`.
-
-A sink that never catches up keeps old events forever, so watch [delivery health](/docs/delivery#delivery-health). If the law sets a hard limit on how long you may keep data, set `waitForDelivery: false`: old events are then removed on time, sent or not.
-
-### Copy events out first
-
-`archive` gets each batch, oldest first, before it is removed. Send it to cold storage, a file or a SIEM:
-
 ```ts
-retention: {
-  keep: "400d",
-  archive: async (events) => {
-    await bucket.put(`audit/${Date.now()}-${events[0].id}.ndjson`, events.map((e) => JSON.stringify(e)).join("\n"));
-  },
-},
+await audit.prune({ dryRun: true });
+// { dryRun: true, removed: 18204, held: 312, undelivered: 0, ... }
 ```
 
-If `archive` throws, that batch stays and `prune()` throws the error, so an outage never loses events. A batch can come again after a failure, or with some of its events when a legal hold kept the others, so give each file its own name, as here, and never write over an earlier one.
+## Copy events out first
+
+`archive` gets each batch of events just before they are removed. If it throws, nothing is removed:
+
+```ts title="lib/audit.ts"
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  retention: {
+    keep: "400d",
+    archive: async (events) => {
+      const name = `audit/${Date.now()}-${events[0].id}.ndjson`;
+      await bucket.put(name, events.map((event) => JSON.stringify(event)).join("\n"));
+    },
+  },
+});
+```
+
+Give each file its own name, as here: after a failure, some events can come a second time. If you use the [S3 archive](/docs/s3), you don't need this.
 
 ## Legal holds
 
-A hold stops `prune()` from removing the events it covers. Every part you set must match; a hold with none covers every event.
+A hold keeps the events a case or an investigation needs, however old they are:
 
 ```ts
 const hold = await audit.holds.place({
   reason: "Case 2026-114",
   organizationId: "org_1",
-  // Also: actor: { id }, target: { type, id? }, from, to
 });
 
 await audit.holds.list({ active: true });
 await audit.holds.release(hold.id, { reason: "Case closed" });
 ```
 
-A hold counts at once, also for a `prune()` that is running: it reads the holds again right before each delete of up to 500 events. Only events whose delete had started when `place()` returned can still go.
+Narrow it with `organizationId`, `actor: { id }`, `target: { type, id }`, `from` and `to`. An event must match all of those you set. A hold with none of them keeps everything.
 
-A hold also stops [`erase()`](/docs/personal-data) for a person whose events it covers.
+It works at once, and also stops [`erase()`](/docs/personal-data) for a person whose events it covers. Placing and releasing one is logged, as `legal_hold.placed` and `legal_hold.released`, with who did it.
 
-Placing and releasing a hold logs `legal_hold.placed` and `legal_hold.released` events, with the actor from the current context and what the hold covers. A released hold stays in the table, with who released it and when. These actions work with `strictActions` without being declared.
+## Events a sink hasn't sent
 
-### When someone edits the hold table
+`prune()` never removes an event that one of your [sinks](/docs/delivery) still has to send. So when Datadog is down for days, its events wait:
 
-The log is the record of every hold, so nobody can end one quietly in the database. Before `prune()` or `erase()` removes anything, it compares the hold table with the `legal_hold.placed` and `legal_hold.released` events. When a hold was deleted, changed or ended without a release in the log, `prune()` removes nothing and returns `problem.kind: "hold"` with the hold's id, and `erase()` throws `LEGAL_HOLD`.
+```txt
+Removed 18,204 events from before 2025-11-08T09:59:00.000Z.
+Kept 120 old events a sink hasn't sent yet (datadog: 120).
+```
 
-Find out what happened. If the hold still counts, place it again. Then call `release()` with the old id, which logs who ended it, and the next run goes on.
+A sink that never catches up keeps old events forever, so watch [delivery health](/docs/delivery#delivery-health). If the law limits how long you may keep data, set `waitForDelivery: false`: old events then go on time, sent or not.
 
 ## With checkpoints and the guard
 
-Retention and the tamper-evident log are built to work together:
-
-- **The guard** lets `DELETE` through only for events older than `keep`. Newer events, `UPDATE` and `TRUNCATE` stay blocked. A legal hold can be released, but not changed or deleted. This works on Postgres, MySQL, SQLite and SQL Server. Write the guard again after turning on retention, and again whenever you change `keep`:
+- **Run `checkpoint()` before `prune()`.** Only events that are signed can be removed. Before it removes any, `prune()` checks them, and stops when one was changed, so retention never removes the evidence of an edit.
+- **`opentrail verify` still passes** after events are removed. Each removal is recorded and signed first, so `verify` can tell it from events someone deleted.
+- **Write the guard again** after you turn retention on, and when you change `keep`. It then lets events older than `keep` be deleted, and nothing else:
 
   <Run command="opentrail guard" />
 
-- **Checkpoints** come first. `prune()` removes only events a checkpoint covers, a whole checkpoint at a time, except those on legal hold or not yet sent to a sink. Before it removes anything, it checks those events against their checkpoint and refuses if one was changed, so retention never removes the evidence of an edit. It stops there and returns the problem; for a `late` event, which a long transaction causes, [accept it](/docs/tamper-evident#accept-a-late-event) once you've checked it, and the next run goes on.
-- **A signed record** of each removal goes into `audit_retention` before anything is deleted: which events of the checkpoint were kept, with their full hashes. `opentrail verify` uses it to tell events retention removed from events someone deleted, and still checks every held event.
+## Options
 
-```txt
-Verified 42 checkpoints and 23,666 events.
-```
+| `retention`       | Default        | What it does                                                                     |
+| ----------------- | -------------- | -------------------------------------------------------------------------------- |
+| `keep`            | Required       | How long events are kept, such as `"400d"`                                       |
+| `archive`         |                | Gets each batch of events before they are removed                                |
+| `maxEvents`       | `10000`        | Most events one `prune()` call removes. The CLI goes on until all are gone       |
+| `waitForDelivery` | `true`         | Keeps events a sink hasn't sent yet                                              |
+| `holdTableName`, `holdFields` | `audit_hold` | [Other names](/docs/adapters#table-and-column-names) for the legal hold table |
+| `tableName`, `fields` | `audit_retention` | The same for the table that records removals                            |
 
-`audit.verify()` also returns `removed`, the number of events retention removed. A changed or forged record fails with `problem.kind: "retention"`.
+`prune()` returns:
 
-The guard lets any event older than `keep` go, a held one too, so someone with database access could still delete it. `opentrail verify` catches that, because the signed record says the event was kept.
+| Field               | Meaning                                                                             |
+| ------------------- | ----------------------------------------------------------------------------------- |
+| `removed`           | Events removed, or in a dry run, the events it would remove                         |
+| `held`              | Old events a legal hold kept                                                        |
+| `undelivered`       | Old events a sink hasn't sent yet. `undeliveredBySink` has them for each sink       |
+| `done`              | `false` when `maxEvents` stopped it early. Call it again                            |
+| `waiting`           | With checkpoints: old events that wait for the next `checkpoint()`                  |
+| `ok`                | `false` when it found something wrong. Then `problem` says what, and nothing past that point was removed |
 
-## Export
+## Details
 
-`audit.export()` streams the events that match, newest first, as CSV or NDJSON. It takes the same filters as `query()`:
+You don't need these to start. They say exactly what happens in the less common cases.
 
-```ts
-const stream = await audit.export({ format: "csv", organizationId: "org_1", from: new Date("2026-01-01") });
-return new Response(stream, { headers: { "content-type": "text/csv" } });
-```
+- **What is logged:** one `audit_log.pruned` event for each call that removed something, with the counts.
+- **A minute's margin:** `prune()` stays a minute behind `keep`, so a small difference between two clocks doesn't run into the guard.
+- **A `late` event stops `prune()`** until you [accept it](/docs/tamper-evident#accept-a-late-event).
+- **A held event and the guard:** the guard lets any event older than `keep` be deleted, a held one too. Someone with database access could delete it, and `opentrail verify` would say so.
+- **A hold that starts during a run** still counts: the holds are read again before each delete of up to 500 events.
+- **A sink that never ran** keeps every event, unless it has `startFrom: "now"`. To stop waiting for a sink you no longer use, take it out of `plugins`.
+- **Your own adapter** needs [more methods](/docs/adapters#methods-for-more-features).
 
-| Format   | What you get                                                                  |
-| -------- | ----------------------------------------------------------------------------- |
-| `csv`    | One row per event, for a spreadsheet. Changes, metadata and plugin columns are JSON text. A value that starts like a formula gets a `'` in front, so opening the file never runs it. The file starts with a UTF-8 byte order mark, so Excel shows names in any script as written |
-| `ndjson` | One event as JSON per line, with nothing left out                             |
+### When someone edits the hold table
 
-From the CLI:
+The log is the record of every hold, so nobody can end one quietly in the database. Before `prune()` or `erase()` removes anything, it compares the hold table with the log. When a hold was deleted, changed or ended without a release in the log, `prune()` removes nothing and returns `problem.kind: "hold"`, and `erase()` throws `LEGAL_HOLD`.
 
-<Run command="opentrail export --format ndjson --organization org_1 --from 2026-01-01" />
-
-### Let people download their own events
-
-`audit.handler` serves `GET {basePath}/export?format=csv`, with the same query parameters as the feed. `authorize` sees `endpoint: "export"`, and the organization or actor it returns is forced in, as for the feed.
-
-One file holds up to 10,000 events, newest first; `limit` asks for fewer. The answer is read in full before it is sent, so a database error answers 500, never a file cut short. Its `opentrail-export-count` header says how many events are in it. When more matched, it also has `opentrail-next-cursor`: pass that as `cursor` for the next part.
-
-```ts
-const { file, count, nextCursor } = await opentrailClient.download({ organizationId }, { format: "csv" });
-if (nextCursor) {
-  const next = await opentrailClient.download({ organizationId, cursor: nextCursor }, { format: "csv" });
-}
-```
-
-The [log explorer](/docs/explorer) says when a file was cut and offers the next part. For any number of events in one file, use `audit.export()` on the server.
-
-Each download logs an `audit_log.exported` event, so you can see who took a copy of the log:
-
-| Field            | Value                                                                                         |
-| ---------------- | --------------------------------------------------------------------------------------------- |
-| `actor`          | The `viewer` that `authorize` returns, else the request's [context](/docs/concepts#context) actor, else `system` |
-| `organizationId` | The organization `authorize` limited the read to                                              |
-| `context`        | The IP, user agent and ids from the request's [context](/docs/concepts#context), else read from the request, with the IP as [`rateLimit.clientIp`](/docs/security#rate-limiting) says |
-| `metadata`       | `format`, `count`, `cut` (more events matched than the file holds), the `filters` it was read with, and `hidden`: what `authorize` [hid](/docs/feed#hiding-fields-from-some-readers) from it, when it hid anything |
-
-When the client leaves before the file is ready, the reading stops and nothing is logged. The event works with `strictActions` without being declared. Like any event, a write that fails follows `onError`: with `"warn"` the file is still sent, and with `"throw"` the download answers 500. `audit.export()` and the CLI's `opentrail export` run in your own code, so they don't log one: log your own if your policy asks for it.
-
-## Your own adapter
-
-Retention needs `deleteEvents` on the adapter, on top of the four methods checkpoints use. The memory, Drizzle, Prisma and Kysely adapters have it. See [Adapters](/docs/adapters).
+Find out what happened. If the hold still counts, place it again. Then call `release()` with the old id, which logs who ended it, and the next run goes on.

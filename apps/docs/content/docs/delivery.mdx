@@ -105,7 +105,9 @@ In a serverless app, call `audit.deliver()` from a cron job instead:
 import { audit } from "@/lib/audit";
 
 export async function GET(request: Request) {
-  if (request.headers.get("authorization") !== `Bearer ${process.env.CRON_SECRET}`) {
+  const secret = process.env.CRON_SECRET;
+  const sent = request.headers.get("authorization");
+  if (!secret || sent !== `Bearer ${secret}`) {
     return new Response("Unauthorized", { status: 401 });
   }
   return Response.json(await audit.deliver());

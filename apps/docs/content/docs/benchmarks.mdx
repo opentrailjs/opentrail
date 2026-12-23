@@ -1,46 +1,56 @@
 ---
 title: Benchmarks
-description: What Opentrail adds to a request, how fast checkpoints run, and how much code it ships.
+description: What Opentrail adds to a request, how fast it reads, and how much code it ships.
 icon: Gauge
 ---
 
-Every pull request runs the benchmarks on SQLite, Postgres 17 and MySQL 8.4 and prints the results in the CI job summary. The numbers below are from one run on a development machine, with the database on the same machine. Your numbers depend on your hardware and how far away your database is, so treat them as a rough guide and run the benchmarks yourself.
+Every pull request runs these benchmarks on SQLite, Postgres 17 and MySQL 8.4, and prints the results in the CI job summary. The speeds below are from 30 of those runs, on GitHub's own machines, with the database on the same machine.
 
-## log()
+Your numbers depend on your hardware, and most of all on how far away your database is. [Run them yourself](#run-them-yourself) to know.
 
-One `log()` call writes one row. It adds about as much time as any other single insert:
+## What log() adds to a request
 
-| Database | Events per second | Median  | 95th percentile |
-| -------- | ----------------- | ------- | --------------- |
-| SQLite   | 2,987             | 0.30 ms | 0.52 ms         |
-| Postgres | 1,057             | 0.83 ms | 1.17 ms         |
-| MySQL    | 874               | 1.10 ms | 1.52 ms         |
+One `log()` call writes one row, so it takes as long as any other single insert:
 
-Writing in batches with `logMany()` stores 7,000 to 13,000 events per second.
+| Database | Typical | Slowest run |
+| -------- | ------- | ----------- |
+| SQLite   | 0.5 ms  | 0.8 ms      |
+| Postgres | 0.6 ms  | 0.9 ms      |
+| MySQL    | 0.8 ms  | 1.4 ms      |
 
-The [append-only guard](/docs/tamper-evident#the-append-only-guard) makes no measurable difference: its triggers only fire on `UPDATE` and `DELETE`, never on an insert. Checkpoints don't run inside `log()` at all.
+These are medians. The [append-only guard](/docs/tamper-evident#the-append-only-guard) makes no measurable difference, and checkpoints don't run inside `log()`.
 
-## Checkpoints and verify
+## Many events at once
 
-`checkpoint()` and `verify()` each handle about 10,000 to 12,000 events per second on all three databases. So a run over a million events takes under two minutes. After the first run, each `checkpoint()` only reads the events written since the last one.
+Events per second, in the middle run and the slowest one:
+
+| Database | `logMany()`, 100 at a time | `checkpoint()`         | `verify()`             |
+| -------- | -------------------------- | ---------------------- | ---------------------- |
+| SQLite   | 11,800, at least 5,200     | 13,400, at least 10,000 | 15,000, at least 9,800 |
+| Postgres | 7,300, at least 4,000      | 15,500, at least 11,400 | 17,200, at least 12,800 |
+| MySQL    | 10,100, at least 4,900     | 16,000, at least 9,900 | 18,900, at least 12,500 |
+
+So `verify()` checks a million events in one to two minutes. After the first run, `checkpoint()` only reads the events written since the last one.
 
 ## Bundle size
 
-Gzipped, with the shared code each import pulls in. Peers such as Drizzle, Prisma and React aren't counted. CI fails when an import grows past its budget.
+Gzipped, with the shared code each import pulls in. Libraries you already have, such as Drizzle, Prisma and React, aren't counted. CI fails when an import grows past its budget.
 
-| Import                  | Gzipped |
+| On your server          | Gzipped |
 | ----------------------- | ------- |
-| `opentrail`             | 39.4 kB |
-| `opentrail/drizzle`     | 58.7 kB |
-| `opentrail/prisma`      | 58.9 kB |
-| `opentrail/kysely`      | 45.8 kB |
-| `opentrail/better-auth` | 49.1 kB |
-| `opentrail/client`      | 2.9 kB  |
-| `opentrail/react`       | 9.7 kB  |
-| `opentrail/explorer`    | 13.7 kB |
-| `opentrail/webhook`     | 5.1 kB  |
+| `opentrail`             | 46 kB   |
+| `opentrail/drizzle`     | 68 kB   |
+| `opentrail/prisma`      | 68 kB   |
+| `opentrail/kysely`      | 53 kB   |
+| `opentrail/better-auth` | 57 kB   |
 
-The code that hashes and verifies checkpoints (10.0 kB) loads the first time you call `checkpoint()` or `verify()`, so apps that don't use them don't load it.
+| In the browser          | Gzipped |
+| ----------------------- | ------- |
+| `opentrail/client`      | 7 kB    |
+| `opentrail/react`       | 10 kB   |
+| `opentrail/explorer`    | 14 kB   |
+
+An import that isn't in the first table, such as a sink or a framework, is 10 kB or less. These share code, so two of them together are smaller than the sum.
 
 ## Run them yourself
 
@@ -51,4 +61,4 @@ pnpm --filter @opentrail/benchmarks bench   # speed
 pnpm --filter @opentrail/benchmarks size    # bundle size
 ```
 
-Set `OPENTRAIL_PG_URL` and `OPENTRAIL_MYSQL_URL` to include Postgres and MySQL. `docker compose up -d` in the repository starts both.
+To include Postgres and MySQL, start them with `docker compose up -d` and set `OPENTRAIL_PG_URL` and `OPENTRAIL_MYSQL_URL`. `BENCH_BULK=1000000` measures with a million events.
