@@ -1,6 +1,7 @@
-import { createWriteStream, existsSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { createWriteStream, existsSync, statSync } from "node:fs";
+import { mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { parseArgs } from "node:util";
 import { DEFAULT_CHECKPOINT_TABLE } from "../checkpoint-config";
 import { whileLoadingForCli } from "../cli-loading";
@@ -97,7 +98,8 @@ Options:
 
 export interface Io {
   cwd: string;
-  out(text: string): void;
+  /** Writes to the terminal, or the pipe. A promise says when it can take more. */
+  out(text: string): void | Promise<void>;
   err(text: string): void;
   /** Asks a yes or no question. Without it, a question that needs an answer fails, and --yes is needed. */
   confirm?(question: string): Promise<boolean>;
@@ -117,7 +119,8 @@ export async function run(argv: string[], io: Io): Promise<number> {
     io.out(HELP);
     return values.help ? 0 : 1;
   }
-  const [command] = positionals;
+  const [command = "", ...rest] = positionals;
+  if (Object.hasOwn(OPTIONS, command) && unknownInput(command, rest, values, io)) return 1;
   switch (command) {
     case "generate":
       return generate(values, io);
@@ -130,7 +133,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
     case "verify":
       return verify(values, io);
     case "accept-late":
-      return acceptLate(positionals.slice(1), values, io);
+      return acceptLate(rest, values, io);
     case "prune":
       return prune(values, io);
     case "export":
@@ -142,7 +145,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
     case "keygen":
       return keygen(io);
     case "erase":
-      return erase(positionals.slice(1), values, io);
+      return erase(rest, values, io);
     case "rewrap-keys":
       return rewrapKeys(values, io);
     default:
@@ -152,6 +155,44 @@ export async function run(argv: string[], io: Io): Promise<number> {
 }
 
 type Values = ReturnType<typeof parse>["values"];
+
+/**
+ * The options each command takes. Any other is refused, so that
+ * `erase --dry-run --yes` doesn't erase. The ones `migrate` and `guard`
+ * refuse with a reason of their own are here too.
+ */
+const OPTIONS: Record<string, readonly (keyof Values)[]> = {
+  generate: ["config", "adapter", "provider", "table", "model", "output", "force"],
+  guard: ["config", "adapter", "provider", "table", "model", "output", "force"],
+  migrate: ["config", "adapter", "provider", "model", "output", "force", "yes"],
+  checkpoint: ["config"],
+  verify: ["config", "expect"],
+  "accept-late": ["config", "reason"],
+  prune: ["config", "yes", "dry-run"],
+  export: ["config", "format", "organization", "from", "to", "output", "force"],
+  health: ["config", "json", "behind-after"],
+  secret: [],
+  keygen: [],
+  erase: ["config", "yes", "reason", "ignore-holds"],
+  "rewrap-keys": ["config"],
+};
+
+/** Commands that take ids after their name. */
+const TAKES_IDS = new Set(["erase", "accept-late"]);
+
+/** Says so and returns true when a command was given something it doesn't take. */
+function unknownInput(command: string, rest: string[], values: Values, io: Io): boolean {
+  const takes = OPTIONS[command] ?? [];
+  const extra = Object.keys(values).find((name) => !takes.includes(name as keyof Values));
+  if (extra) {
+    const known = takes.length > 0 ? `It takes ${takes.map((name) => `--${name}`).join(", ")}.` : "It takes none.";
+    io.err(`opentrail ${command} has no --${extra} option. ${known}\n`);
+    return true;
+  }
+  if (rest.length === 0 || TAKES_IDS.has(command)) return false;
+  io.err(`opentrail ${command} doesn't take "${rest[0]}".\n`);
+  return true;
+}
 
 type Provider = "pg" | "mysql" | "sqlite" | "mssql";
 
@@ -197,6 +238,41 @@ function eventTable(values: Values, configured: string | undefined, io: Io): str
 
 const errorText = (error: unknown) => `${(error as Error).message.replace(/^\[opentrail\] /, "")}\n`;
 
+/** The file at a path a command was given, or `null` when it can't be written, after saying why. */
+function outputFile(output: string, values: Values, io: Io): string | null {
+  const file = resolve(io.cwd, output);
+  const found = statSync(file, { throwIfNoEntry: false });
+  if (found?.isDirectory()) {
+    io.err(`${relative(io.cwd, file) || output} is a folder. Pass the name of a file.\n`);
+    return null;
+  }
+  if (found && !values.force) {
+    io.err(`${relative(io.cwd, file)} already exists. Pass --force to overwrite it.\n`);
+    return null;
+  }
+  return file;
+}
+
+/**
+ * Writes a stream to a file. It goes to a new file beside it, which takes its
+ * place at the end: a run that fails leaves the old one as it was.
+ */
+async function writeStream(file: string, stream: ReadableStream<Uint8Array>): Promise<void> {
+  await mkdir(dirname(file), { recursive: true });
+  // A link stays a link: the file it points at is replaced. A device, such as /dev/null, is written to.
+  const target = await realpath(file).catch(() => file);
+  const found = statSync(target, { throwIfNoEntry: false });
+  if (found && !found.isFile()) return pipeline(stream, createWriteStream(target));
+  const partial = `${target}.${process.pid}.tmp`;
+  try {
+    await pipeline(stream, createWriteStream(partial));
+    await rename(partial, target);
+  } catch (error) {
+    await rm(partial, { force: true });
+    throw error;
+  }
+}
+
 /** Writes `source` to `--output`, or to the terminal with `--output -`. Returns the file written, or `null`. */
 async function writeOutput(source: string, values: Values, fallback: string, io: Io): Promise<string | null | 1> {
   const output = values.output ?? fallback;
@@ -204,11 +280,8 @@ async function writeOutput(source: string, values: Values, fallback: string, io:
     io.out(source);
     return null;
   }
-  const file = resolve(io.cwd, output);
-  if (existsSync(file) && !values.force) {
-    io.err(`${relative(io.cwd, file)} already exists. Pass --force to overwrite it.\n`);
-    return 1;
-  }
+  const file = outputFile(output, values, io);
+  if (file === null) return 1;
   await mkdir(dirname(file), { recursive: true });
   await writeFile(file, source);
   return relative(io.cwd, file);
@@ -735,27 +808,18 @@ async function exportEvents(values: Values, io: Io): Promise<number> {
     filters[key] = d;
   }
   const output = values.output ?? `./audit-export.${format}`;
-  const file = output === "-" ? null : resolve(io.cwd, output);
-  if (file && existsSync(file) && !values.force) {
-    io.err(`${relative(io.cwd, file)} already exists. Pass --force to overwrite it.\n`);
-    return 1;
-  }
+  const file = output === "-" ? undefined : outputFile(output, values, io);
+  if (file === null) return 1;
   const audit = await requireInstance(values, io, "export", null);
   if (!audit) return 1;
   try {
     const stream = await audit.export({ format, ...filters });
-    const decoder = new TextDecoder();
-    if (file) {
-      await mkdir(dirname(file), { recursive: true });
-      const out = createWriteStream(file);
-      for await (const chunk of stream) {
-        if (!out.write(chunk)) await new Promise((r) => out.once("drain", r));
-      }
-      await new Promise<void>((done, fail) => out.end((err?: Error | null) => (err ? fail(err) : done())));
-    } else {
-      for await (const chunk of stream) io.out(decoder.decode(chunk, { stream: true }));
+    if (file === undefined) {
+      const decoder = new TextDecoder();
+      for await (const chunk of stream) await io.out(decoder.decode(chunk, { stream: true }));
       return 0;
     }
+    await writeStream(file, stream);
     io.out(`Wrote ${relative(io.cwd, file)}.\n`);
     return 0;
   } catch (error) {

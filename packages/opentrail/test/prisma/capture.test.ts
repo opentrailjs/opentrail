@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client/extension";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type AuditEvent, defineActions, opentrail } from "../../src/index";
 import { opentrailExtension, prismaAdapter } from "../../src/prisma/index";
@@ -163,6 +164,45 @@ for (const target of testDatabases) {
         expect(event.metadata).toMatchObject({ model: "Team", reason: "the row couldn't be read back" });
       }
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("couldn't be read back"));
+    });
+
+    it("reads from the primary of a client with read replicas, which may lag behind", async () => {
+      // As @prisma/extension-read-replicas works, with replicas that hold nothing yet.
+      const reads: Record<string, Any> = { findMany: [], findFirst: null, findUnique: null, count: 0 };
+      const readReplicas = Prisma.defineExtension((client: Any) =>
+        client.$extends({
+          client: { $primary: () => client },
+          query: {
+            $allOperations({ args, operation, query, __internalParams }: Any) {
+              return !__internalParams.transaction && operation in reads ? reads[operation] : query(args);
+            },
+          },
+        } as Any),
+      );
+      const spread = raw.$extends(readReplicas);
+      expect(await spread.team.findMany()).toEqual([]);
+      const own = makeAudit({ database: prismaAdapter(spread) });
+      const options = { models: { Team: true as const } };
+      const clients = [
+        spread.$extends(opentrailExtension(own, options)),
+        raw.$extends(opentrailExtension(own, options)).$extends(readReplicas),
+      ];
+      const actor = { type: "user" as const, id: "user_1", name: "Abebe" };
+      for (const cdb of clients) {
+        await tdb.truncate();
+        await cdb.team.create({ data: { id: "t1", code: "red", name: "Red" } });
+        await cdb.team.update({ where: { id: "t1" }, data: { name: "Crimson" } });
+        // A repeated event is found by its key.
+        const viewed = await own.log({ action: "team.viewed", actor, idempotencyKey: "view_1" });
+        expect((await own.log({ action: "team.viewed", actor, idempotencyKey: "view_1" }))?.id).toBe(viewed?.id);
+        expect((await own.get(viewed?.id as string))?.actor).toEqual(actor);
+        const recorded = (await own.query({ limit: 100 })).events.reverse();
+        expect(recorded.map((e) => [e.action, e.changes?.name])).toEqual([
+          ["team.created", { before: null, after: "Red" }],
+          ["team.updated", { before: "Red", after: "Crimson" }],
+          ["team.viewed", undefined],
+        ]);
+      }
     });
 
     it("gives a relation read from a write what Prisma gives, and names the row written", async () => {

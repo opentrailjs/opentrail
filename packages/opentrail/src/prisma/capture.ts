@@ -3,7 +3,7 @@ import { diff, filterShape, normalize, type Row } from "../capture-values";
 import { type Changes, type LogInput, type Opentrail, OpentrailError } from "../index";
 import { tableNameRedactor } from "../redact-table";
 import { resolveSecret } from "../secret";
-import { type AnyPrisma, delegateName, modelName, readProvider, readSchema } from "./client";
+import { type AnyPrisma, delegateName, modelName, primaryOf, readProvider, readSchema } from "./client";
 import type { GenerateProvider } from "./generate";
 import {
   backField,
@@ -1522,7 +1522,7 @@ function scopeFor(shared: Shared, transaction: { kind?: string } | undefined): S
   if (transaction?.kind !== "itx") {
     // No transaction, or a batch `$transaction([...])`: its queries can't be joined, so Opentrail reads
     // before and after it and writes the events once it has committed.
-    return { reader: shared.client };
+    return { reader: primaryOf(shared.client) };
   }
   const create = shared.client?._createItxClient;
   if (typeof create !== "function") {
