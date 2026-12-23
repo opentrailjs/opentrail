@@ -64,8 +64,11 @@ export const audit = opentrail({
 ```
 
 ```ts
-await audit.log({ action: "invoice.sent", target: { type: "invoice", id: "inv_1" } }); // ok
-await audit.log({ action: "invoice.sent", target: { type: "customer", id: "c_1" } }); // type error
+// ok
+await audit.log({ action: "invoice.sent", target: { type: "invoice", id: "inv_1" } });
+
+// type error: the target of invoice.sent is an invoice
+await audit.log({ action: "invoice.sent", target: { type: "customer", id: "c_1" } });
 ```
 
 - `target` is the type of record the action happens to.
@@ -102,8 +105,8 @@ A log is only worth trusting if it matches what happened. Pass your transaction,
 
 ```ts
 await db.transaction(async (tx) => {
-  await tx.update(invoices).set({ status: "sent" }).where(eq(invoices.id, "inv_1"));
-  await audit.log({ action: "invoice.sent", target: { type: "invoice", id: "inv_1" } }, { tx });
+  await tx.update(invoices).set({ status: "sent" }).where(eq(invoices.id, id));
+  await audit.log({ action: "invoice.sent", target: { type: "invoice", id } }, { tx });
 });
 ```
 
@@ -132,8 +135,10 @@ To store many events in one insert, use `audit.logMany([event1, event2])`.
 Values under keys like `password`, `token` and `apiKey` never reach the table. Before a write, Opentrail replaces them with `"[REDACTED]"`, at any depth in `changes` and `metadata`:
 
 ```ts
-await audit.log({ action: "report.exported", metadata: { format: "csv", apiKey: "sk_live_1" } });
-// metadata: { format: "csv", apiKey: "[REDACTED]" }
+await audit.log({
+  action: "report.exported",
+  metadata: { format: "csv", apiKey: "sk_live_1" }, // stored as "[REDACTED]"
+});
 ```
 
 It always runs, and nothing can turn it off. Add your own keys, for every event or for one type of target:
