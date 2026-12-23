@@ -83,6 +83,8 @@ app.use(
 app.all("/api/audit/*", (c) => audit.handler(c.req.raw));
 ```
 
+As in Hono's `createMiddleware`, `c` is untyped until you pass your app's context type: `opentrailHono<Context<Env>>(audit, { … })`, with `Context` from `hono` and `Env` the type you gave `new Hono<Env>()`.
+
 ## Express
 
 Add the middleware after your session or auth middleware, so `getActor` can read the user. It can go before or after `express.json()`: the context lasts through the rest of the request either way.
