@@ -111,7 +111,7 @@ export type {
 } from "./rate-limit-config";
 export { createRedactor, DEFAULT_REDACT_KEYS, REDACTED, type RedactKey, type RedactOptions } from "./redact";
 export { type ClientIp, headersContext, type RequestContextOptions, requestContext, truncateIp } from "./request";
-export type { Holds, LegalHold, LegalHoldInput, PruneOptions, PruneReport } from "./retention";
+export type { HoldProblem, Holds, LegalHold, LegalHoldInput, PruneOptions, PruneReport } from "./retention";
 export {
   DEFAULT_HOLD_TABLE,
   DEFAULT_RETENTION_TABLE,

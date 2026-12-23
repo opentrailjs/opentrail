@@ -181,9 +181,9 @@ The guard is a small SQL migration of triggers. Write it with the CLI:
 
 <Run command="opentrail guard" />
 
-It writes `./audit-guard.sql`. Add it as a migration of its own, for example with `npx drizzle-kit generate --custom` or `npx prisma migrate dev --create-only`, and paste the SQL in. With [your config](/docs/cli#your-config), it also covers the checkpoint table and the retention record table, and on MySQL it knows your plugin columns. It writes SQL for the database your adapter uses; without a config, pass `--provider pg`, `mysql`, `sqlite` or `mssql` for SQL Server.
+It writes `./audit-guard.sql`. Add it as a migration of its own, for example with `npx drizzle-kit generate --custom` or `npx prisma migrate dev --create-only`, and paste the SQL in. With [your config](/docs/cli#your-config), it also covers the checkpoint table, the retention record table and the legal hold table, and on MySQL it knows your plugin columns. It writes SQL for the database your adapter uses; without a config, pass `--provider pg`, `mysql`, `sqlite` or `mssql` for SQL Server.
 
-After that, every `UPDATE`, `DELETE` and, on Postgres and SQL Server, `TRUNCATE` on the audit tables fails with an error. New events, a repeated `idempotencyKey` and new checkpoints still go through.
+After that, every `UPDATE`, `DELETE` and, on Postgres and SQL Server, `TRUNCATE` on the audit tables fails with an error. New events, a repeated `idempotencyKey`, new checkpoints and the release of a [legal hold](/docs/retention#legal-holds) still go through.
 
 | Database | How it is blocked                                                                 |
 | -------- | --------------------------------------------------------------------------------- |

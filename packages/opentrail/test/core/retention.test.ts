@@ -136,6 +136,70 @@ describe("legal holds", () => {
     ]);
   });
 
+  it.each([false, true])(
+    "notices a hold deleted, changed or ended in the database (checkpoints: %s)",
+    async (checkpoints) => {
+      const s = setup({ checkpoints });
+      await seed(s);
+      if (checkpoints) await s.audit.checkpoint();
+      const hold = await s.audit.holds.place({ reason: "Case 2026-114", organizationId: "org_1" });
+      const table = s.database.tables.get(DEFAULT_HOLD_TABLE) as Map<string, Record<string, unknown>>;
+      const row = structuredClone(table.get(hold.id)) as Record<string, unknown>;
+      const tampered: [string, () => unknown, RegExp][] = [
+        ["deleted", () => table.delete(hold.id), /is gone/],
+        ["ended", () => table.set(hold.id, { ...row, releasedAt: new Date() }), /was ended/],
+        ["changed", () => table.set(hold.id, { ...row, organizationId: "org_9" }), /was changed/],
+      ];
+      for (const [name, tamper, says] of tampered) {
+        tamper();
+        const report = await s.audit.prune();
+        expect(report, name).toMatchObject({ ok: false, removed: 0, problem: { kind: "hold", holdId: hold.id } });
+        expect(report.problem?.message, name).toMatch(says);
+        table.set(hold.id, structuredClone(row));
+      }
+      expect(await s.audit.prune({ dryRun: true })).toMatchObject({ ok: true, removed: 4, held: 2 });
+
+      // Someone looked into it: the hold ends for real, with who ended it in the log.
+      table.delete(hold.id);
+      expect(await s.audit.holds.release(hold.id, { reason: "Closed in June" })).toMatchObject({
+        id: hold.id,
+        reason: "Case 2026-114",
+        organizationId: "org_1",
+        active: false,
+      });
+      expect((await s.audit.query({ action: "legal_hold.released" })).events).toHaveLength(1);
+      expect(await s.audit.prune()).toMatchObject({ ok: true, removed: 6 });
+      await expect(s.audit.holds.release(hold.id)).rejects.toMatchObject({ code: "NOT_FOUND" });
+    },
+  );
+
+  it("keeps the event that says a hold was placed as long as the hold", async () => {
+    const s = setup();
+    await seed(s);
+    const hold = await s.audit.holds.place({ reason: "A long case", organizationId: "org_1" });
+    // Placed two years ago.
+    const placed = s.rows().find((e) => e.action === "legal_hold.placed") as AdapterRow;
+    placed.id = idAt(Date.now() - 730 * DAY);
+    s.rows().sort((a, b) => (a.id < b.id ? -1 : 1));
+    expect(await s.audit.prune()).toMatchObject({ ok: true, removed: 4, held: 3 });
+    await s.audit.holds.release(hold.id);
+    expect(await s.audit.prune()).toMatchObject({ ok: true, removed: 3, held: 0 });
+  });
+
+  it("keeps what a hold covers in the event that says it was placed", async () => {
+    const s = setup();
+    const from = new Date("2026-01-01T00:00:00.000Z");
+    await s.audit.holds.place({ reason: "Case 1", target: { type: "invoice", id: "inv_4" }, from });
+    const [event] = (await s.audit.query({ action: "legal_hold.placed" })).events;
+    expect(event?.metadata).toEqual({
+      reason: "Case 1",
+      targetType: "invoice",
+      targetId: "inv_4",
+      from: from.toISOString(),
+      hash: expect.any(String),
+    });
+  });
+
   it("matches on actor, target and time", async () => {
     const s = setup();
     const old = await seed(s, 6);

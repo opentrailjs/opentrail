@@ -10,7 +10,7 @@ import { generateKyselySchema } from "../kysely/sql";
 import type { Opentrail, OpentrailOptions } from "../opentrail";
 import type { Duration } from "../plugin";
 import { generatePrismaModel, prismaMysqlKeyCollation } from "../prisma/generate";
-import { DEFAULT_RETENTION_TABLE } from "../retention-config";
+import { DEFAULT_HOLD_TABLE, DEFAULT_RETENTION_TABLE } from "../retention-config";
 import { opentrailSchema } from "../schema";
 import type { OpentrailAdapter, OpentrailSchema } from "../types";
 import { findConfig, importConfig, loadEnv, NOT_FOUND, shown } from "./config";
@@ -391,6 +391,7 @@ async function guard(values: Values, io: Io): Promise<number> {
         options?.retention && options.checkpoints
           ? (options.retention.tableName ?? DEFAULT_RETENTION_TABLE)
           : undefined,
+      holdTable: options?.retention ? (options.retention.holdTableName ?? DEFAULT_HOLD_TABLE) : undefined,
       keep: options?.retention?.keep,
     });
   } catch (error) {

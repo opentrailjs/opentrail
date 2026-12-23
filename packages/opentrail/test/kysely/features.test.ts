@@ -14,6 +14,7 @@ import { opentrailSchema } from "../../src/schema";
 import type { AuditEvent } from "../../src/types";
 import { RENAMED_CHECKS, RENAMED_EVENT_FIELDS, renamedOptions, renamedTables } from "../core/column-checks";
 import { checkDeadLetters, skippingSink } from "../core/dead-letter-checks";
+import { checkHoldGuard } from "../core/hold-guard-checks";
 import { checkJsonNull, checkJsonValues, notesPlugin } from "../core/json-checks";
 import { checkOneSender, checkUpdateRow } from "../core/lease-checks";
 import { oldEvents } from "../core/old-events";
@@ -66,6 +67,7 @@ const TABLES = [
   "k_event_no_truncate",
   "k_checkpoint_no_truncate",
   "k_retention_no_truncate",
+  "k_hold_no_truncate",
   "audit_event",
   "team_audit",
   "k_event",
@@ -495,6 +497,12 @@ for (const target of kyselyDatabases) {
       expect(await audit.get(old[4]?.id as string)).not.toBeNull();
       const csv = await new Response(await audit.export({ format: "csv" })).text();
       expect(csv.trim().split("\r\n").length).toBeGreaterThan(3);
+    });
+
+    it("lets a legal hold be released and nothing else under the guard", async () => {
+      const audit = await fresh({ retention: { keep: "365d", holdTableName: "k_hold" } }, "k_event");
+      await runGuard(appendOnlyGuard({ provider: target.provider, tableName: "k_event", holdTable: "k_hold" }));
+      await checkHoldGuard(audit, (await connect()).exec, "k_hold", target.provider);
     });
 
     it("creates the indexes and the guard of a table with a long name", async () => {

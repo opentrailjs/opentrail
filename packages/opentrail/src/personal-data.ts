@@ -71,7 +71,7 @@ interface Deps {
   config: PersonalDataConfig;
   ensureInit(): Promise<void>;
   logger: Logger;
-  /** Active legal holds, when retention is on. */
+  /** Active legal holds, when retention is on. Throws when one was removed or ended without a trace. */
   holds?: () => Promise<LegalHold[]>;
   /** Logs the `personal_data.erased` event. */
   log(event: {
