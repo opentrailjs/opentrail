@@ -18,7 +18,7 @@ export const audit = opentrail({
   plugins: [
     splunkSink({
       url: "https://splunk.acme.com:8088",
-      token: process.env.SPLUNK_HEC_TOKEN!,
+      token: process.env.SPLUNK_HEC_TOKEN,
       index: "audit",
     }),
   ],

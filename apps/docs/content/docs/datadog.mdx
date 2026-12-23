@@ -17,7 +17,7 @@ export const audit = opentrail({
   database: drizzleAdapter(db),
   plugins: [
     datadogSink({
-      apiKey: process.env.DD_API_KEY!,
+      apiKey: process.env.DD_API_KEY,
       site: "datadoghq.eu", // the address you sign in at
       service: "billing",
       tags: ["env:prod"],

@@ -60,7 +60,7 @@ These are the audit-log questions that come up most in security questionnaires, 
 
 **Can a customer get a copy of their logs?** Yes. `GET /export` and `client.download()` return the customer's own events as CSV or NDJSON, and the [log explorer](/docs/explorer) has a download button.
 
-**Are logs sent to your security monitoring?** If you add a sink. Opentrail sends committed events to Datadog, Splunk, Kafka, RabbitMQ, a webhook or S3, in OCSF or CloudEvents if you choose, and retries until each one arrives. See [Security tools](/docs/security-tools).
+**Are logs sent to your security monitoring?** If you add a sink. Opentrail sends committed events to Datadog, Splunk, Kafka, RabbitMQ, a webhook or S3, in OCSF or CloudEvents if you choose, and retries until each one arrives. See [Sinks and delivery](/docs/delivery).
 
 **Are logs backed up somewhere an admin can't change?** The [S3 sink](/docs/s3) with Object Lock in `COMPLIANCE` mode writes events and checkpoints to objects nobody can change or delete before the lock ends.
 

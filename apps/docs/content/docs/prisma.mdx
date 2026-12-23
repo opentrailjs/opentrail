@@ -1,54 +1,44 @@
 ---
 title: Prisma
-description: Store events through Prisma 7, and record creates, updates and deletes with their before and after values.
+description: Store events with Prisma, and record creates, updates and deletes for you.
 icon: Database
 ---
 
-Works with Prisma 7 on Postgres, MySQL and SQLite, with the `prisma-client` generator and a driver adapter. Tested with node-postgres, PGlite, the MariaDB driver on MySQL, and better-sqlite3.
+Works with Prisma 7 on Postgres, MySQL and SQLite, with the `prisma-client` generator and a driver adapter.
 
-<Install packages="opentrail" />
+## Connect your database
 
-## Add the model
-
-<Run command="opentrail generate --adapter prisma --provider pg" />
-
-This writes an `AuditEvent` model (table `audit_event`) to `./audit-model.prisma`. Copy it into `schema.prisma`, or keep the file beside it if your schema is a folder, then run `npx prisma migrate dev` to create the table and `npx prisma generate` to add the model to the client: Prisma 7's `migrate dev` doesn't regenerate it. `--table team_audit` names the table, and `--model` the model.
-
-With your `audit` instance already using `prismaAdapter`, plain `npx opentrail generate` reads the database, table and model from it, even before the client has the model.
-
-Events are never updated. Where your database allows it, give the app's database role only `INSERT` and `SELECT` on the event table, not `UPDATE`. Only the role that runs `prune()` needs `DELETE` on it. The delivery, legal-hold and subject-key tables, if you use those features, also need `UPDATE`.
-
-On MySQL, long text fields that aren't indexed, such as the actor and target names, are `TEXT` columns.
-
-### MySQL: compare keys with case
-
-MySQL's default collation compares text ignoring case, so `org_a` and `ORG_A` count as one organization and two idempotency keys that differ only in case collide. Prisma can't set a column's collation, so add it to the migration yourself. `opentrail generate --adapter prisma --provider mysql` prints this SQL with your table name. Create the migration with `npx prisma migrate dev --create-only`, add this at the end of its `migration.sql`, then run `npx prisma migrate dev`:
-
-```sql title="prisma/migrations/…/migration.sql"
-ALTER TABLE `audit_event`
-  MODIFY `organization_id` VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
-  MODIFY `trace_id` VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
-  MODIFY `idempotency_key` VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL;
-```
-
-Use your table name if you passed `--table`. Prisma doesn't track column collations, so later migrations leave these as they are. The actor and target columns keep MySQL's collation, so search still ignores case there.
-
-Opentrail is safe without it too: every read is checked again in JavaScript, so a query for `org_a` never returns `ORG_A`'s events, and a `log()` whose key MySQL matches to a stored key with other letters throws a `VALIDATION` error instead of returning an event that wasn't stored. The collation makes those reads use the index and lets both keys be stored.
-
-## Store events
+Pass your Prisma client to the adapter. It reads from it which database you use:
 
 ```ts title="lib/audit.ts"
 import { opentrail } from "opentrail";
 import { prismaAdapter } from "opentrail/prisma";
+import { prisma } from "@/lib/prisma"; // your Prisma client
 
-export const audit = opentrail({ database: prismaAdapter(prisma), actions });
+export const audit = opentrail({
+  database: prismaAdapter(prisma),
+});
 ```
 
-`prismaAdapter(prisma, { tableName: "team_audit" })` or `{ model: "TeamAudit" }` uses another model. `fields` renames its columns: `opentrail generate` writes each as an `@map`, and the model's `@map` lines are what Prisma reads at runtime. See [Table and column names](/docs/adapters#table-and-column-names).
+## Create the table
 
-The database is read from the Prisma client. If Opentrail can't tell, it says so at startup: pass `provider: "pg"` (or `"mysql"`, `"sqlite"`). `maxParameters` sets the most values one statement may bind, so large writes are split under it; the default fits each database.
+The CLI writes an `AuditEvent` model to `audit-model.prisma`:
 
-Write the event in the same interactive transaction as the change, so both happen or neither does:
+<Run command="opentrail generate" />
+
+Copy the model into your `schema.prisma`, or keep the file beside it if your schema is a folder. Then create the migration, and update the client so it has the new model:
+
+<Run command="prisma migrate dev --name audit" />
+
+<Run command="prisma generate" />
+
+On MySQL, add one more statement to that migration first. See [MySQL: compare keys with case](#mysql-compare-keys-with-case).
+
+Run `opentrail generate` again after you turn on a feature or add a plugin that needs a table or column of its own. The [CLI](/docs/cli) page lists its options.
+
+## Log in the same transaction
+
+Pass `tx`, and the change and its event are saved together or not at all:
 
 ```ts
 await prisma.$transaction(async (tx) => {
@@ -59,8 +49,12 @@ await prisma.$transaction(async (tx) => {
 
 ## Record changes automatically
 
+`opentrailExtension` extends your client and records every create, update and delete on the models you list, with the values before and after:
+
 ```ts title="lib/db.ts"
 import { opentrailExtension } from "opentrail/prisma";
+import { audit } from "@/lib/audit";
+import { prisma } from "@/lib/prisma";
 
 export const db = prisma.$extends(
   opentrailExtension(audit, {
@@ -70,28 +64,122 @@ export const db = prisma.$extends(
     },
   }),
 );
-
-await db.invoice.update({ where: { id: "inv_1" }, data: { amount: 120, status: "sent" } });
-// → invoice.updated, target { type: "invoice", id: "inv_1", name: "INV-001" },
-//   changes { amount: { before: 100, after: 120 }, status: { before: "draft", after: "sent" } }
 ```
 
-- Only the models you list are recorded, by Prisma model name (`Invoice`, or `ledger_entries` as `prisma db pull` names a table) or by the name on the client (`invoice`). The target type is the model name in snake case (`LineItem` becomes `line_item`), or set `target`.
-- Actions are `<target>.created`, `<target>.updated` and `<target>.deleted`, one event per row. Upserts record `created` or `updated`.
-- Values are written as JSON: dates as ISO strings, `BigInt` as text, bytes as `base64:...`, and a value object, such as Prisma's `Decimal`, as its `toJSON` writes it.
-- Rows are named by the model's `@id` or `@@id` (joined with `:`), or failing those its first unique field, as the database stored it. Set `id: ["field"]` to choose. When the database stores a key in another form than the one you gave, such as a `@db.Uuid` in lower case on Postgres or a `@db.Char` without its trailing spaces on MySQL, Opentrail asks the database for that key alone and names the row as stored. A row it can't read back, for example behind row-level security, gets a summary event and a warning, never nothing.
-- Prisma doesn't return old values, so Opentrail reads the rows first with the same `where`. That read, the change and the event share a transaction, and commit or roll back together: your interactive `$transaction`, or outside one, a transaction Opentrail opens for each write it records. So a failed event write rolls the change back. Set its limits with `transaction: { timeout, maxWait }` (default 60 and 10 seconds), or turn it off with `transaction: false`. In a batch `$transaction([...])`, which can't hold another, and with `transaction: false`, events are written after the change.
-- More than `maxRows` rows (default 100) in one call records one summary event.
-- What the call returns is unchanged, `select` and `omit` included. Fields your client leaves out of every result (`new PrismaClient({ omit })`) are still recorded: list those that shouldn't be in `ignore`, or [redact](/docs/concepts#redaction) them.
-- Nested writes are recorded for each captured model they reach, from any model, captured or not: `team.update({ data: { members: { create: [...] } } })` records `member.created` for each new member. Prisma runs them inside the one call, so Opentrail reads the related rows along each relation path before and after it: rows that are new are `created`, rows that are gone are `deleted`, and rows that `connect`, `disconnect` or `set` move, or that a nested update changes, are `updated`. More than `maxRows` related rows on one path records one summary event.
-- Rows that foreign keys delete or change are recorded too: `onDelete: Cascade`, `SetNull`, `SetDefault` and `onUpdate: Cascade`, at every level and through models you don't capture: a row a relation deletes or changes sets off the relations that point at it in turn. An action left out gets Prisma's default: `SetNull` for an optional relation, and `Cascade` on update. Deleting a customer then records `invoice.deleted` for each of their invoices, with `metadata.cascadeFrom: "Customer"`. Opentrail reads those rows before the call, at most `maxRows` per model, and records a summary above that.
+Use it like `prisma`:
 
-Not recorded: raw SQL (`$executeRaw`, `$queryRaw`), migrations and changes made outside the app.
+```ts
+await db.invoice.update({ where: { id: "inv_1" }, data: { amount: 120 } });
+```
+
+```json title="The event it records"
+{
+  "action": "invoice.updated",
+  "target": { "type": "invoice", "id": "inv_1", "name": "INV-001" },
+  "changes": { "amount": { "before": 100, "after": 120 } }
+}
+```
+
+The actor and the organization come from the [context](/docs/concepts#context). [Redaction](/docs/concepts#redaction) runs on the values, so a field like `apiToken` is stored as `"[REDACTED]"`.
+
+### What it records
+
+| You run                                  | Opentrail records                                                        |
+| ---------------------------------------- | ------------------------------------------------------------------------ |
+| A create                                 | `invoice.created` for each row                                           |
+| An update                                | `invoice.updated` for each row, with the fields that changed. Nothing when no field changed |
+| A delete                                 | `invoice.deleted` for each row, with its last values                     |
+| An upsert                                | `created` or `updated`                                                   |
+| A nested write                           | An event for each row it creates, changes or deletes, in every model you list |
+| A delete that removes rows in other models through a relation | An event for each of those rows too, with `metadata.cascadeFrom` |
+| A call on more than 100 rows             | One summary event, with the number of rows                               |
+
+Each change commits together with its event. If the event can't be written, the change is rolled back. What the call returns stays the same, `select` and `omit` included.
+
+### Options
+
+For each model, by its name in the schema (`Invoice`) or on the client (`invoice`):
+
+| Option   | What it does                                                                         |
+| -------- | ------------------------------------------------------------------------------------ |
+| `ignore` | Fields to leave out                                                                  |
+| `name`   | A readable name for the row, shown in the feed                                       |
+| `target` | The target type. Default: the model name in snake case, so `LineItem` gives `line_item` |
+| `id`     | The fields that identify a row. Default: the model's `@id` or `@@id`, or else its first unique field |
+
+For all of them:
+
+| Option        | What it does                                                                    |
+| ------------- | ------------------------------------------------------------------------------- |
+| `maxRows`     | The most rows one call records one by one. Default 100                          |
+| `transaction` | The limits of the transaction Opentrail opens: `{ timeout, maxWait }` in milliseconds. Default 60 and 10 seconds. `false` writes the event after the change instead |
+
+### What it can't see
+
+- Raw SQL (`$executeRaw`, `$queryRaw`), migrations, and changes made outside your app.
+- Writes on the plain `prisma` client. Use `db` for the models you want recorded.
+
+## MySQL: compare keys with case
+
+MySQL ignores case when it compares text, so `org_a` and `ORG_A` would count as one organization. Prisma can't change that in the schema, so it goes in the migration. Create the migration without running it:
+
+<Run command="prisma migrate dev --name audit --create-only" />
+
+Add this at the end of its `migration.sql`, then run `prisma migrate dev`. `opentrail generate` prints it with your table name:
+
+```sql title="prisma/migrations/…/migration.sql"
+ALTER TABLE `audit_event`
+  MODIFY `organization_id` VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+  MODIFY `trace_id` VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+  MODIFY `idempotency_key` VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL;
+```
+
+Prisma doesn't track this, so later migrations leave it as it is. Without it, Opentrail still never mixes two organizations: it checks each read again. But those reads can't use the index as well, and two idempotency keys that differ only in case collide.
+
+## Use other names
+
+```ts
+prismaAdapter(prisma, { tableName: "team_audit", fields: { actorId: "user_id" } });
+```
+
+The CLI writes the model with the same names. If you name the model yourself, pass `{ model: "TeamAudit" }`. See [Table and column names](/docs/adapters#table-and-column-names).
+
+## Limit your app's database role
+
+Events are never updated, so your app needs only `SELECT` and `INSERT` on the table. Give its database role no more than that, and nobody can quietly edit the log through your app. See [Limit the database role](/docs/security#limit-the-database-role).
 
 ## Details
 
-- **`createMany` with database-made ids** (autoincrement, `dbgenerated`) can't name the rows, so Opentrail warns and records a summary. Use `createManyAndReturn`, or set the ids.
-- **Row locks:** inside an interactive `$transaction`, Opentrail locks the rows before it reads them, on Postgres and MySQL: no other transaction changes them until yours commits, so the event shows your change and nothing else. It is the lock your write takes anyway, a moment earlier: on Postgres, other transactions can still add rows that point at a row whose keys you leave alone. Rows it can only find by reading first, such as those of an `updateMany`, a foreign key or a nested write, are locked and then read again. Outside a transaction, the one Opentrail opens locks them the same way. On MySQL it reads at READ COMMITTED; in your own transaction, the default REPEATABLE READ keeps reading the snapshot of your transaction's first read, so a change another transaction made after it shows up as yours: pass `isolationLevel: "ReadCommitted"` to `$transaction` where that matters. In a batch `$transaction([...])`, and with `transaction: false`, the rows aren't locked: two writes to the same row at once can record each other's change. SQLite lets one writer in at a time.
-- **Read replicas:** with `@prisma/extension-read-replicas`, Opentrail reads and writes on the primary, because a replica may not have the newest rows yet. Add that extension after Opentrail's, `prisma.$extends(opentrailExtension(...)).$extends(readReplicas(...))`, so that writes on `db.$primary()` are recorded too.
-- **Rows added meanwhile:** Locks hold the rows that exist. A row another transaction adds while an update or delete by filter runs can be changed by it, though Opentrail didn't read it first: when the database reports more rows changed than Opentrail read, it records one summary event for the rest (`metadata.rows`), and one for each captured model their foreign keys reach. An upsert that updates a row another transaction added meanwhile records `updated` with the row's id and a `reason`, without its old values. Rows that point at a row can't be added while its key changes or it is deleted, so cascades have none.
-- **Prisma 7 only:** Prisma's runtime no longer exposes primary keys, so Opentrail reads them, and the relations that nested writes and foreign keys follow, from the schema the client was generated from. That is internal to Prisma, which is why the supported range is Prisma 7 and it is tested on each release.
+You don't need these to start. They say exactly what happens in the less common cases.
+
+### Transactions and locks
+
+- **Old values** come from reading the rows first, with the same `where`, because Prisma doesn't return them. On Postgres and MySQL that read locks them until the change commits, so the event shows your change and nothing else. It is the lock your write takes anyway, a moment earlier.
+- **Outside `$transaction`**, Opentrail opens a transaction for each write it records, on MySQL at READ COMMITTED.
+- **Your own `$transaction` on MySQL** keeps reading the snapshot of its first read, so a change someone else made after that can show up as yours. Pass `isolationLevel: "ReadCommitted"` to it where that matters.
+- **A batch, `$transaction([...])`,** can't hold another transaction. Its events are written after the change and the rows aren't locked, as with `transaction: false`: two writes to one row at once can record each other's change.
+- **A row added by someone else while your update or delete runs** can be changed by it without Opentrail having read it. When the database reports more rows changed than Opentrail read, it records one summary event for the rest, with `metadata.rows`. An upsert that updates such a row records `updated` with a `reason`, and no old values.
+
+### Which row an event names
+
+- **By its id**, as the database stored it. If that differs from what you gave, such as a uuid in upper case, Opentrail asks the database for the key. An id of several fields is joined with `:`.
+- **`createMany` with ids the database makes** can't say which rows it made, so Opentrail warns and records a summary. Use `createManyAndReturn`, or set the ids.
+- **A row it can't read back**, behind row-level security for example, gets a summary and a warning, never nothing.
+
+### Nested writes and relations
+
+- **Nested writes** are recorded from any model, listed or not: `team.update({ data: { members: { create: [...] } } })` records `member.created` for each new member. Rows that `connect`, `disconnect` or `set` move are `updated`.
+- **Relations** with `onDelete: Cascade`, `SetNull`, `SetDefault` or `onUpdate: Cascade` are followed at every level, also through models you don't list. Deleting a customer records `invoice.deleted` for each of their invoices, with `metadata.cascadeFrom: "Customer"`.
+- **More than `maxRows` rows** on one path gives one summary event.
+
+### How values are stored
+
+As JSON: dates as ISO strings, `BigInt` as text, bytes as `base64:...`, and Prisma's `Decimal` as its `toJSON` writes it. Fields your client always leaves out (`new PrismaClient({ omit })`) are still recorded: put those that shouldn't be in `ignore`.
+
+### Drivers and versions
+
+- **Tested with** node-postgres, PGlite, the MariaDB driver on MySQL, and better-sqlite3.
+- **Prisma 7 only.** Opentrail reads ids and relations from the schema your client was generated from. That is internal to Prisma, so each release is tested.
+- **Read replicas:** with `@prisma/extension-read-replicas`, Opentrail reads and writes on the primary, because a replica may be behind. Add that extension after Opentrail's: `prisma.$extends(opentrailExtension(...)).$extends(readReplicas(...))`.
+- **If Opentrail can't tell which database you use**, it says so at startup. Pass `provider: "pg"` (or `"mysql"`, `"sqlite"`) to the adapter.
+- **On MySQL**, long text fields that aren't indexed, such as the actor's name, are `TEXT` columns.

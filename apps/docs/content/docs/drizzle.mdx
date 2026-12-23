@@ -1,16 +1,47 @@
 ---
 title: Drizzle
-description: Store events through Drizzle, and record inserts, updates and deletes with their before and after values.
+description: Store events with Drizzle, and record inserts, updates and deletes for you.
 icon: Database
 ---
 
-Works with Postgres, MySQL and SQLite, and `drizzle-orm` 0.40 or later. Tested with node-postgres, postgres-js, PGlite, mysql2, better-sqlite3 and libSQL.
+Works with Postgres, MySQL and SQLite, on `drizzle-orm` 0.40 or later.
 
-<Install packages="opentrail drizzle-orm" />
+## Connect your database
 
-## Add the table
+Pass your Drizzle instance to the adapter. It reads from it which database you use:
 
-Import the table into your schema, then create a migration as usual:
+```ts title="lib/audit.ts"
+import { opentrail } from "opentrail";
+import { drizzleAdapter } from "opentrail/drizzle";
+import { db } from "@/db"; // your Drizzle instance
+
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+});
+```
+
+## Create the table
+
+The CLI writes the table for your database to `audit-schema.ts`:
+
+<Run command="opentrail generate" />
+
+Add that file to `schema` in your `drizzle.config.ts`, then create the migration and run it:
+
+```ts title="drizzle.config.ts"
+export default defineConfig({
+  schema: ["./db/schema.ts", "./audit-schema.ts"],
+  // ...
+});
+```
+
+<Run command="drizzle-kit generate" />
+
+<Run command="drizzle-kit migrate" />
+
+Run `opentrail generate` again after you turn on a feature or add a plugin that needs a table or column of its own. The [CLI](/docs/cli) page lists its options.
+
+Or skip the CLI, and add the table to your own schema file:
 
 ```ts title="db/schema.ts"
 import { pgAuditTable } from "opentrail/drizzle"; // or mysqlAuditTable, sqliteAuditTable
@@ -18,26 +49,9 @@ import { pgAuditTable } from "opentrail/drizzle"; // or mysqlAuditTable, sqliteA
 export const auditEvent = pgAuditTable();
 ```
 
-`pgAuditTable("team_audit")` uses another table name.
+## Log in the same transaction
 
-<Run command="drizzle-kit generate" />
-
-Or write it to its own file with the [CLI](/docs/cli): `npx opentrail generate --adapter drizzle --provider pg`.
-
-Events are never updated. Where your database allows it, give the app's database role only `INSERT` and `SELECT` on the event table, not `UPDATE`, so nobody can quietly edit the log through the app. Only the role that runs `prune()` needs `DELETE` on it. The delivery, legal-hold and subject-key tables, if you use those features, also need `UPDATE`.
-
-## Store events
-
-```ts title="lib/audit.ts"
-import { opentrail } from "opentrail";
-import { drizzleAdapter } from "opentrail/drizzle";
-
-export const audit = opentrail({ database: drizzleAdapter(db), actions });
-```
-
-`drizzleAdapter(db, { tableName: "team_audit" })` uses another table name, and `fields` renames its columns: see [Table and column names](/docs/adapters#table-and-column-names). The provider is read from `db`, or pass `provider: "pg"` (or `"mysql"`, `"sqlite"`). `maxParameters` sets the most values one statement may bind, so large writes are split under it; the default fits each database, and Cloudflare D1 needs `maxParameters: 100`.
-
-Write the event in the same transaction as the change, so both happen or neither does:
+Pass `tx`, and the change and its event are saved together or not at all:
 
 ```ts
 await db.transaction(async (tx) => {
@@ -48,44 +62,128 @@ await db.transaction(async (tx) => {
 
 ## Record changes automatically
 
-```ts title="lib/audit.ts"
+`withAudit` wraps your `db` and records every insert, update and delete on the tables you list, with the values before and after:
+
+```ts title="lib/audited-db.ts"
 import { withAudit } from "opentrail/drizzle";
-import * as schema from "./schema";
+import { db } from "@/db";
+import * as schema from "@/db/schema";
+import { audit } from "@/lib/audit";
 
 export const auditedDb = withAudit(db, audit, {
+  schema,
   tables: {
     invoices: { ignore: ["updatedAt"], name: (row) => String(row.number) },
     customers: true,
   },
-  // Checks the names above, and says which rows a delete removes in other tables.
-  schema,
 });
-
-await auditedDb.update(invoices).set({ amount: 120, status: "sent" }).where(eq(invoices.id, "inv_1"));
-// → invoice.updated, target { type: "invoice", id: "inv_1", name: "INV-001" },
-//   changes { amount: { before: 100, after: 120 }, status: { before: "draft", after: "sent" } }
 ```
 
-- Only the tables you list are recorded, by their name in the database: `line_items`, not `lineItems`. With `schema`, or a `db` made with `drizzle(client, { schema })`, a wrong table or `ignore` name is an error when your app starts. A table in a database schema is `"crm.users"`, or just `users` when no other table has that name. The target type is the singular table name (`invoices` becomes `invoice`), or set `target`.
-- Actions are `<target>.created`, `<target>.updated` and `<target>.deleted`, one event per row. An update records only fields that changed, and an update that changes nothing records nothing.
-- Values are written as JSON: dates as ISO strings, `BigInt` as text, bytes as `base64:...`, and a value object, such as a Decimal.js amount or a Luxon date from a `customType` column, as its `toJSON` writes it.
-- Old values come from reading the rows first with the same `where`. That read locks the rows on Postgres and MySQL, so no other transaction changes them until the change commits, and the event shows that statement and nothing else. It is the lock your statement takes anyway, a moment earlier: on Postgres, other transactions can still add rows that point at a row whose keys you leave alone. The event is written in the same transaction as the change, so a failed event write rolls the change back: your `db.transaction()`, or outside one, a transaction Opentrail opens for each write it records (on MySQL at READ COMMITTED, so the read after the lock isn't an older snapshot). When that transaction can't start, as when no connection is free, your statement throws and nothing is changed. Pass `transaction: false` to `withAudit` to turn that off. Synchronous SQLite drivers (better-sqlite3, bun:sqlite, Durable Objects, Expo SQLite, sql.js) can't wait for the event inside a transaction. There Opentrail reads the rows, makes the change and reads them again in one immediate transaction, so the old and new values are exact and no other write comes between them, and writes the event right after it commits. If that write fails, the change stays and `onError` decides what happens. `withAudit` warns once when it wraps such a db. Drivers without interactive transactions (neon-http, D1) record outside one, as with `transaction: false`: the rows aren't locked, the event is written after the change, and a failed event write follows `onError`. A transaction you open on the plain `db` and wrap afterwards, with `withAudit(tx, audit, options)`, works the same way: its events go in it and roll back with it.
-- Locks hold the rows that exist. A row another transaction adds while an update or delete by filter runs can be changed by it, though Opentrail didn't read it first: when the database reports more rows changed than Opentrail read, it records one summary event for the rest (`metadata.rows`), and one for each captured table their foreign keys reach. An upsert that updates a row another transaction added meanwhile records `updated` with the row's id and a `reason`, without its old values. Rows that point at a row can't be added while its key changes or it is deleted, so cascades have none.
-- More than `maxRows` rows (default 100) in one statement records one summary event, with the table, the row count and the filter's SQL without its values.
-- Actor, organization and request come from `audit.withContext` or the [framework helpers](/docs/frameworks). Redaction still runs, so a column like `apiToken` shows as `"[REDACTED]"`.
-- Upserts (`onConflictDoUpdate`, `onDuplicateKeyUpdate`) record `created` or `updated` per row, and nothing for a row that is left as it was, `onConflictDoNothing` included. Opentrail finds the rows by what their values have: the primary key, a unique column in your Drizzle schema, or the conflict `target`. With none of them, it records a summary. The foreign keys that point at the columns their update sets are followed as for an update, also on tables you don't capture.
-- The event names a row by its primary key as the database stored it. When the database stores a key in another form than the one you gave, such as a uuid in lower case on Postgres or `"007"` as `7` in an integer column, Opentrail asks the database for that key alone and names the row as stored. A row it can't read back, for example behind row-level security or under a trigger that changes the id, gets a summary event and a warning, never nothing.
+Use it like `db`:
 
-- Rows that foreign keys delete or change are recorded too: `ON DELETE CASCADE`, `SET NULL`, `SET DEFAULT` and `ON UPDATE CASCADE`, at every level and through tables you don't capture: a row a foreign key deletes or changes sets off the foreign keys that point at it in turn. Deleting a customer then records `invoice.deleted` for each of their invoices, with `metadata.cascadeFrom: "customers"`. Opentrail reads those rows before the statement, at most `maxRows` per table, and records a summary above that. It needs the schema: pass `schema`, or make the db with `drizzle(client, { schema })`. Without one it warns once.
-- Prepared statements (`.prepare()`) are recorded like any other write. Each run reads the rows with the placeholder values it was given.
+```ts
+await auditedDb.update(invoices).set({ amount: 120 }).where(eq(invoices.id, "inv_1"));
+```
 
-Not recorded: raw SQL (`db.execute`, `sql`), migrations and changes made outside the app. A captured write in `db.batch()`, or inside another query with `db.$with()`, throws, so none goes missing: run it on its own. `UPDATE ... FROM` and joins record a summary.
+```json title="The event it records"
+{
+  "action": "invoice.updated",
+  "target": { "type": "invoice", "id": "inv_1", "name": "INV-001" },
+  "changes": { "amount": { "before": 100, "after": 120 } }
+}
+```
 
-## Driver notes
+The actor and the organization come from the [context](/docs/concepts#context). [Redaction](/docs/concepts#redaction) runs on the values, so a column like `apiToken` is stored as `"[REDACTED]"`.
 
-- **Read replicas:** with a db made by `withReplicas()`, Opentrail reads and writes on the primary, because a replica may not have the newest rows yet. Your own reads still go to the replicas, and writes on `auditedDb.$primary` are recorded too.
-- **Postgres with a serial id:** add `.returning()` to inserts or set the id, so the event can name the row. Otherwise Opentrail warns and records a summary.
-- **MySQL:** long text fields that aren't indexed, such as the actor and target names, are `TEXT` columns.
-- **MySQL keys compare with case.** MySQL's default collation ignores case, which would make `org_a` and `ORG_A` one organization. The generated schema declares its key columns (ids, action, actor, target, organization, trace and idempotency key) with an `opentrailKey` column type, `VARCHAR` with the `utf8mb4_bin` collation, since Drizzle has no collation option. Search still ignores case. On a table made another way, Opentrail checks every read again in JavaScript, so results stay exact.
+### What it records
+
+| You run                                  | Opentrail records                                                        |
+| ---------------------------------------- | ------------------------------------------------------------------------ |
+| An insert                                | `invoice.created` for each row                                           |
+| An update                                | `invoice.updated` for each row, with the fields that changed. Nothing when no field changed |
+| A delete                                 | `invoice.deleted` for each row, with its last values                     |
+| An upsert                                | `created` or `updated` for each row. Nothing for a row left as it was    |
+| A delete that removes rows in other tables through foreign keys | An event for each of those rows too, with `metadata.cascadeFrom` |
+| A statement on more than 100 rows        | One summary event, with the number of rows and the filter without its values |
+
+Each change commits together with its event. If the event can't be written, the change is rolled back. A few drivers, such as better-sqlite3 and neon-http, [can't do this](#drivers).
+
+### Options
+
+For each table, by its name in the database (`line_items`, not `lineItems`):
+
+| Option   | What it does                                                                      |
+| -------- | --------------------------------------------------------------------------------- |
+| `ignore` | Columns to leave out, by their name in your Drizzle table                         |
+| `name`   | A readable name for the row, shown in the feed                                    |
+| `target` | The target type. Default: the table name in the singular, so `invoices` gives `invoice` |
+
+For all of them:
+
+| Option        | What it does                                                                 |
+| ------------- | ---------------------------------------------------------------------------- |
+| `schema`      | Your Drizzle schema. Opentrail checks your table and column names against it when your app starts, and reads your foreign keys from it. Not needed when you made the db with `drizzle(client, { schema })` |
+| `maxRows`     | The most rows one statement records one by one. Default 100                  |
+| `transaction` | `false` writes the event after the change instead of in one transaction      |
+
+### What it can't see
+
+- Raw SQL (`db.execute`), migrations, and changes made outside your app.
+- Writes on the plain `db`. Use `auditedDb` for the tables you want recorded.
+- The values of an `UPDATE ... FROM` or a join. It records a summary.
+
+A recorded write inside `db.batch()` or `db.$with()` throws, so none goes missing. Run it on its own.
+
+## Use other names
+
+```ts
+drizzleAdapter(db, { tableName: "team_audit", fields: { actorId: "user_id" } });
+```
+
+The CLI uses the same names. If you add the table yourself, pass the name to it: `pgAuditTable("team_audit")`. See [Table and column names](/docs/adapters#table-and-column-names).
+
+## Limit your app's database role
+
+Events are never updated, so your app needs only `SELECT` and `INSERT` on the table. Give its database role no more than that, and nobody can quietly edit the log through your app. See [Limit the database role](/docs/security#limit-the-database-role).
+
+## Details
+
+You don't need these to start. They say exactly what happens in the less common cases.
+
+### Transactions and locks
+
+- **Old values** come from reading the rows first, with the same `where`. On Postgres and MySQL that read locks them until the change commits, so the event shows your statement and nothing else. It is the lock your statement takes anyway, a moment earlier.
+- **Outside `db.transaction()`**, Opentrail opens a transaction for each write it records, on MySQL at READ COMMITTED. If it can't start one, because no connection is free for example, your statement throws and nothing is changed.
+- **A transaction you opened on the plain `db`** can be wrapped too: `withAudit(tx, audit, options)`.
+- **A row added by someone else while your update or delete runs** can be changed by it without Opentrail having read it. When the database reports more rows changed than Opentrail read, it records one summary event for the rest, with `metadata.rows`. An upsert that updates such a row records `updated` with a `reason`, and no old values.
+
+### Drivers
+
+Tested with node-postgres, postgres-js, PGlite, mysql2, better-sqlite3 and libSQL.
+
+- **better-sqlite3 and other synchronous SQLite drivers** (bun:sqlite, Durable Objects, Expo SQLite, sql.js) can't wait for the event inside a transaction. The old and new values are still exact, and the event is written right after the change commits. If that write fails, the change stays, and `onError` decides what happens. `await` your writes instead of calling `.run()` or `.sync()`, and don't write to recorded tables inside their own transactions: both throw rather than skip an event.
+- **neon-http and Cloudflare D1** have no interactive transactions, so they work as with `transaction: false`. D1 also needs `drizzleAdapter(db, { maxParameters: 100 })`, the most values it takes in one statement.
+- **Read replicas:** with `withReplicas()`, Opentrail reads and writes on the primary, because a replica may be behind. Your own reads still go to the replicas.
+- **Prepared statements** are recorded like any other write.
+
+### Which row an event names
+
+- **By its primary key**, as the database stored it. If that differs from what you gave, such as a uuid in upper case, Opentrail asks the database for the key.
+- **Postgres with a serial id:** add `.returning()` to inserts, or set the id yourself. Otherwise Opentrail can't know the new id: it warns and records a summary.
 - **MySQL auto-increment ids** are read from `insertId`, which assumes `auto_increment_increment` is 1.
-- **better-sqlite3** is synchronous: `await` writes to captured tables, or `await prepared.execute()`, instead of calling `.run()` or `prepared.execute().sync()`, which throw rather than skip the event. Don't write to them inside its transactions, which are synchronous too. Each recorded write gets a transaction of its own, and its event is written right after it commits (see above). libSQL has async transactions and works fully.
+- **Upserts** are matched by the primary key, a unique column in your schema, or the conflict `target`. With none of them, Opentrail records a summary.
+- **A row it can't read back**, behind row-level security for example, gets a summary and a warning, never nothing.
+- **A table in a database schema** is `"crm.users"`, or `users` when no other table has that name.
+
+### Foreign keys
+
+`ON DELETE CASCADE`, `SET NULL`, `SET DEFAULT` and `ON UPDATE CASCADE` are followed at every level, also through tables you don't record. Deleting a customer records `invoice.deleted` for each of their invoices, with `metadata.cascadeFrom: "customers"`. Above `maxRows` rows in one table, it records a summary. This needs `schema`, and Opentrail warns once without it.
+
+### How values are stored
+
+As JSON: dates as ISO strings, `BigInt` as text, bytes as `base64:...`, and a value object, such as a Decimal.js amount, as its `toJSON` writes it.
+
+### MySQL
+
+- **Keys compare with case.** MySQL's default collation ignores case, which would make `org_a` and `ORG_A` one organization. The generated table gives its key columns the `utf8mb4_bin` collation. Search still ignores case. On a table made another way, Opentrail checks each read again, so results stay exact.
+- **Long text fields** that aren't indexed, such as the actor's name, are `TEXT` columns.

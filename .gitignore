@@ -9,3 +9,7 @@ coverage/
 packages/opentrail/test/drizzle/.generated/
 packages/opentrail/test/prisma/generated/
 examples/hono-prisma/generated/
+
+# Written by next dev
+apps/docs/AGENTS.md
+apps/docs/CLAUDE.md
