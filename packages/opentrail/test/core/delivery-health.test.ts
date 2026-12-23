@@ -132,6 +132,22 @@ describe("audit.deliveryHealth()", () => {
     expect(waiting?.lag).toBeLessThan(60_000);
   });
 
+  it("keeps a receiver's error as text every database can store", async () => {
+    const sink = definePlugin({
+      id: "odd",
+      sink: {
+        async send() {
+          throw new Error(`bad byte \u0000 and ${"😀".slice(0, 1)}`);
+        },
+      },
+    });
+    const { audit, log } = setup(sink);
+    await log(1);
+    await audit.deliver();
+    const health = (await audit.deliveryHealth()).sinks[0];
+    expect(health?.lastError).toBe("bad byte \uFFFD and \uFFFD");
+  });
+
   it("reports a failing sink with its error and next try", async () => {
     const r = recorder();
     const { audit, log } = setup(r.plugin);
