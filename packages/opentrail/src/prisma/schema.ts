@@ -92,6 +92,16 @@ export function readModelKeys(schema: string, model: string): ModelKeys | undefi
   return { id, table };
 }
 
+/** Every field in a key of the model: its `@id`, `@unique`, `@@id` and `@@unique` fields. */
+export function readKeyFields(schema: string, model: string): Set<string> {
+  const body = modelBody(stripComments(schema), model) ?? "";
+  const out = new Set([...fieldsWith(body, "id"), ...fieldsWith(body, "unique")]);
+  for (const block of body.matchAll(/@@(?:id|unique)\s*\(\s*(?:[^[)]*)\[([^\]]*)\]/g)) {
+    for (const field of (block[1] as string).split(",")) out.add(field.trim().replace(/\(.*$/, "").trim());
+  }
+  return out;
+}
+
 /** What a foreign key does to its rows when the row it points at is deleted, or its key changes. */
 export type KeyAction = "cascade" | "set null" | "set default" | "none";
 

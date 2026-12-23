@@ -935,6 +935,59 @@ for (const target of testDatabases) {
         });
       }
 
+      describe.skipIf(provider !== "pg")("rows that point at the row", () => {
+        const teams = { Team: true, Member: true } as const;
+        const addMember = (c: Any, id: string) => c.member.create({ data: { id, teamId: "t1", name: "Sara" } });
+
+        it("doesn't deadlock two transactions that each add a row and then update its parent", async () => {
+          await seedTeams();
+          const cdb = extend(audit, { models: teams });
+          let added = 0;
+          let bothAdded = () => {};
+          const both = new Promise<void>((resolve) => (bothAdded = resolve));
+          const join = (id: string) =>
+            cdb.$transaction(async (tx: Any) => {
+              await addMember(tx, id);
+              if (++added === 2) bothAdded();
+              await both;
+              await tx.team.update({ where: { id: "t1" }, data: { name: `Red, joined by ${id}` } });
+            });
+          await Promise.all([join("m8"), join("m9")]);
+          expect((await all()).map((e) => `${e.action} ${e.target?.id}`).sort()).toEqual([
+            "member.created m8",
+            "member.created m9",
+            "team.updated t1",
+            "team.updated t1",
+          ]);
+        });
+
+        it("lets another transaction add one while the row's name changes, and an upsert's", async () => {
+          await seedTeams();
+          const update = interleave("Team", () => addMember(raw, "m8"));
+          await update.extend({ models: teams }).team.update({ where: { code: "red" }, data: { name: "Crimson" } });
+          expect(update.state.blocked).toBe(false);
+          const upsert = interleave("Team", () => addMember(raw, "m9"));
+          await upsert.extend({ models: teams }).team.upsert({
+            where: { id: "t1" },
+            create: { id: "t1", code: "red", name: "Scarlet" },
+            update: { name: "Scarlet" },
+          });
+          expect(upsert.state.blocked).toBe(false);
+        });
+
+        it("holds them back while the row's key changes or it is deleted", async () => {
+          await seedTeams();
+          const update = interleave("Team", () => addMember(raw, "m8"));
+          await update.extend({ models: teams }).team.update({ where: { id: "t1" }, data: { code: "crimson" } });
+          expect(await update.state.other).toBe("done");
+          expect(update.state.blocked).toBe(true);
+          const remove = interleave("Team", () => addMember(raw, "m9"));
+          await remove.extend({ models: teams }).team.delete({ where: { id: "t1" } });
+          expect(await remove.state.other).toBeInstanceOf(Error);
+          expect(remove.state.blocked).toBe(true);
+        });
+      });
+
       it("opens no transaction of its own with transaction: false", async () => {
         const inv = await newInvoice();
         const race = interleave("Invoice", () =>
