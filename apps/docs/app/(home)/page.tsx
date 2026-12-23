@@ -8,24 +8,28 @@ import { repoUrl } from "@/lib/shared";
 
 const files = {
   "audit.ts": `import { defineActions, opentrail } from "opentrail";
-import { ownActivity } from "opentrail/better-auth";
 import { drizzleAdapter, withAudit } from "opentrail/drizzle";
+import { db } from "@/db";
 
 export const audit = opentrail({
   database: drizzleAdapter(db),
   actions: defineActions({
     "invoice.updated": { target: "invoice" },
   }),
-  authorize: ownActivity(auth), // or { organizationId }
+  authorize: async (request) => {
+    const user = await getUser(request); // your auth library
+    return user ? { organizationId: user.organizationId } : false;
+  },
 });
 
 export const auditedDb = withAudit(db, audit, {
   tables: { invoices: true },
 });`,
   "route.ts": `// app/api/audit/[...path]/route.ts
+import { toNextJsHandler } from "opentrail/next";
 import { audit } from "@/lib/audit";
 
-export const GET = (request: Request) => audit.handler(request);`,
+export const { GET, POST } = toNextJsHandler(audit);`,
   "feed.tsx": `"use client";
 import { ActivityFeed, createOpentrailClient } from "opentrail/react";
 
@@ -75,7 +79,7 @@ const imports = [
   ["opentrail/drizzle", "drizzleAdapter, withAudit and the table schemas"],
   ["opentrail/prisma", "prismaAdapter and opentrailExtension for Prisma 7"],
   ["opentrail/kysely", "kyselyAdapter, with SQL Server"],
-  ["opentrail/better-auth", "opentrailAudit, betterAuthContext and ownActivity"],
+  ["opentrail/better-auth", "opentrailAudit, the plugin that also serves the feed, and betterAuthContext"],
   ["opentrail/react", "ActivityFeed, useActivity and the client"],
   ["opentrail/explorer", "LogExplorer and useLogExplorer"],
   ["opentrail/next", "withOpentrail for route handlers"],

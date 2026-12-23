@@ -1329,6 +1329,10 @@ async function memberOf(auth: MemberRoleReader, headers: Headers, userId: string
  * there; a role that isn't listed, no active organization, or no session
  * gets 403. With several roles, the widest one wins.
  *
+ * Only without the `opentrailAudit` plugin: with it, `audit.ts` and `auth.ts`
+ * would import each other and the app wouldn't start. Pass `feed` to the
+ * plugin instead.
+ *
  * ```ts
  * authorize: accessByRole(auth, { roles: { owner: "organization", admin: "organization", member: "own" } }),
  * ```
@@ -1361,6 +1365,10 @@ export function accessByRole(auth: MemberRoleReader, access: RolesAccess): Autho
  * reads inside the user's active organization, while they are a member of it.
  * The signed-in user is the
  * `viewer`: the actor of the `audit_log.exported` event each download logs.
+ *
+ * Only without the `opentrailAudit` plugin: with it, `audit.ts` and `auth.ts`
+ * would import each other and the app wouldn't start. Pass `feed` to the
+ * plugin instead.
  *
  * ```ts
  * export const audit = opentrail({ database, actions, authorize: ownActivity(auth) });
