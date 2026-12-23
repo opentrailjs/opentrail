@@ -255,6 +255,36 @@ describe("erase()", () => {
     expect(JSON.stringify(row)).not.toMatch(/Alice|alice@|203\.0\.113|Firefox|\+251/);
   });
 
+  it("shows text shaped like an encrypted value as it was written", async () => {
+    const { audit, database } = setup();
+    const token = "ote1.AAAAAAAAAAAAAAAAAAAAAA.";
+    // A document isn't a person, so its name is stored as it is. Someone picks a name that reads as erased.
+    for (const name of [token, "ote1.~.plain", "ote1."]) {
+      const event = await audit.log({
+        action: "document.renamed",
+        actor: { type: "agent", id: "bot", name },
+        target: { type: "document", id: "doc_1", name },
+        context: { userAgent: name },
+        metadata: { $opentrail: name },
+      });
+      const read = await audit.get(event?.id as string);
+      for (const e of [event, read]) {
+        expect(e).toMatchObject({
+          actor: { name },
+          target: { name },
+          context: { userAgent: name },
+          metadata: { $opentrail: name },
+        });
+        expect(e?.erased).toBeUndefined();
+      }
+    }
+    // Without the option, plain rows read as they are.
+    expect(database.events).toHaveLength(3);
+    await sleep(5);
+    await audit.checkpoint();
+    expect((await audit.verify()).ok).toBe(true);
+  });
+
   it("can erase someone before they have a key", async () => {
     const { audit } = setup();
     await audit.erase("user_alice");
