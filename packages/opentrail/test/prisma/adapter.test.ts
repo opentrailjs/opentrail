@@ -79,6 +79,30 @@ for (const target of testDatabases) {
       expect(await adapter.getByIdempotencyKeys?.(["tx-job:charged"])).toHaveLength(1);
     });
 
+    // A year past 9999, or before 1, is a valid date in JavaScript and one the databases refuse.
+    it("answers a feed request for dates the database can't hold", async () => {
+      const { prisma } = await ready();
+      const audit = opentrail({ database: prismaAdapter(prisma), authorize: () => ({ all: true }) });
+      const id = crypto.randomUUID(); // drivers of one database share its tables
+      await audit.log({ action: "doc.viewed", target: { type: "doc", id }, organizationId: id });
+      const read = async (query: string) => {
+        const res = await audit.handler(new Request(`https://app.test/api/audit/feed?${query}`));
+        return [res.status, ((await res.json()) as { events?: unknown[] }).events?.length];
+      };
+      const late = encodeURIComponent("9999-12-31T23:59:59-05:00");
+      const early = encodeURIComponent("0000-01-01T00:00:00+05:00");
+      for (const scope of [`organizationId=${id}`, `targetType=doc&targetId=${id}`]) {
+        expect(await read(`${scope}&to=${late}`)).toEqual([200, 1]);
+        expect(await read(`${scope}&from=${late}`)).toEqual([200, 0]);
+        expect(await read(`${scope}&from=${early}`)).toEqual([200, 1]);
+        expect(await read(`${scope}&to=${early}`)).toEqual([200, 0]);
+      }
+      // Without a filter the feed is read by id.
+      expect(await read(`from=${late}`)).toEqual([200, 0]);
+      expect(await read(`to=${early}`)).toEqual([200, 0]);
+      expect((await read(`from=${early}&to=${late}&limit=1`))[1]).toBe(1);
+    });
+
     it("logs a job delivered twice at the same time once", async () => {
       const { prisma } = await ready();
       const audit = opentrail({ database: prismaAdapter(prisma) });

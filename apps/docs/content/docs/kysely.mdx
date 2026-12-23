@@ -6,6 +6,105 @@ icon: Database
 
 For apps that write SQL with [Kysely](https://kysely.dev), or that use no ORM at all. Works with Kysely 0.29 on Postgres, MySQL, SQLite and SQL Server.
 
+## Install
+
+<Install packages="opentrail" />
+
+If your app already uses Kysely, go on to [Connect your database](#connect-your-database).
+
+### New to Kysely?
+
+Install it with the driver for your database, and create the connection:
+
+<Tabs groupId="database" persist items={["Postgres", "MySQL", "SQLite", "SQL Server"]}>
+<Tab value="Postgres">
+
+<Install packages="kysely pg dotenv" />
+
+<Install dev packages="@types/pg" />
+
+```ts title="db/index.ts"
+import "dotenv/config";
+import { Kysely, PostgresDialect } from "kysely";
+import { Pool } from "pg";
+import type { Database } from "./types"; // your tables
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+
+export const db = new Kysely<Database>({ dialect: new PostgresDialect({ pool }) });
+```
+
+</Tab>
+<Tab value="MySQL">
+
+<Install packages="kysely mysql2 dotenv" />
+
+```ts title="db/index.ts"
+import "dotenv/config";
+import { Kysely, MysqlDialect } from "kysely";
+import { createPool } from "mysql2";
+import type { Database } from "./types"; // your tables
+
+const pool = createPool(process.env.DATABASE_URL!);
+
+export const db = new Kysely<Database>({ dialect: new MysqlDialect({ pool }) });
+```
+
+</Tab>
+<Tab value="SQLite">
+
+<Install packages="kysely better-sqlite3" />
+
+<Install dev packages="@types/better-sqlite3" />
+
+```ts title="db/index.ts"
+import SQLite from "better-sqlite3";
+import { Kysely, SqliteDialect } from "kysely";
+import type { Database } from "./types"; // your tables
+
+const database = new SQLite("local.db");
+
+export const db = new Kysely<Database>({ dialect: new SqliteDialect({ database }) });
+```
+
+</Tab>
+<Tab value="SQL Server">
+
+<Install packages="kysely tedious tarn dotenv" />
+
+<Install dev packages="@types/tedious" />
+
+```ts title="db/index.ts"
+import "dotenv/config";
+import { Kysely, MssqlDialect } from "kysely";
+import * as tarn from "tarn";
+import * as tedious from "tedious";
+import type { Database } from "./types"; // your tables
+
+const dialect = new MssqlDialect({
+  tarn: { ...tarn, options: { min: 0, max: 10 } },
+  tedious: {
+    ...tedious,
+    connectionFactory: () =>
+      new tedious.Connection({
+        server: process.env.DB_HOST!,
+        authentication: {
+          type: "default",
+          options: { userName: process.env.DB_USER, password: process.env.DB_PASSWORD },
+        },
+        options: { database: process.env.DB_NAME, port: 1433 },
+      }),
+  },
+});
+
+export const db = new Kysely<Database>({ dialect });
+```
+
+</Tab>
+</Tabs>
+
+`Database` is the type of your tables, as [Kysely's guide](https://kysely.dev/docs/getting-started#types) shows. Put your database's address in `DATABASE_URL` in `.env`.
+
 ## Connect your database
 
 Pass your Kysely instance to the adapter. It reads from it which database you use:
