@@ -1,15 +1,17 @@
-import type { FastifyPluginCallback, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyPluginCallback, FastifyReply, FastifyRequest, preHandlerHookHandler } from "fastify";
 import { type FetchHandler, fetchHandler, internalError, mountLogger } from "./fetch-handler";
 import type { ContextRunner, HelperOptions } from "./integrations";
 import { nodeBody, nodeToRequest, responseHeaders } from "./node";
 import { nodeRequestContext } from "./node-request";
+import type { ActorInput, Id } from "./types";
 
 export type OpentrailFastifyOptions = HelperOptions<FastifyRequest>;
 
 /**
  * A Fastify plugin that sets actor, IP, user agent and request id for every
- * event logged while a route handler runs. Register it after your auth hooks,
- * so `getActor` can read the signed-in user.
+ * event logged while a route handler runs. Register it before your routes.
+ * `getActor` can read the user any auth hook sets: the app's, a plugin's, or
+ * a route's own `preHandler`.
  *
  * ```ts
  * await app.register(opentrailFastify(audit, { getActor: (req) => req.user && { type: "user", id: req.user.id } }));
@@ -20,16 +22,27 @@ export type OpentrailFastifyOptions = HelperOptions<FastifyRequest>;
  */
 export function opentrailFastify(audit: ContextRunner, options: OpentrailFastifyOptions = {}): FastifyPluginCallback {
   const plugin: FastifyPluginCallback = (instance, _opts, done) => {
-    instance.addHook("preHandler", (request, _reply, next) => {
+    /** Who each request is from, as far as its hooks have found out. */
+    const found = new WeakMap<FastifyRequest, { actor?: ActorInput; organizationId?: Id }>();
+    const identify: preHandlerHookHandler = (request, _reply, next) => {
       const run = async () => {
-        const actor = (await options.getActor?.(request)) ?? undefined;
-        const organizationId = (await options.getOrganizationId?.(request)) ?? undefined;
-        audit.withContext(
-          { ...nodeRequestContext(request, options), actor, organizationId, source: options.source },
-          () => next(),
-        );
+        const before = found.get(request);
+        const who = {
+          actor: before?.actor ?? (await options.getActor?.(request)) ?? undefined,
+          organizationId: before?.organizationId ?? (await options.getOrganizationId?.(request)) ?? undefined,
+        };
+        found.set(request, who);
+        // The second time, the hooks since found nothing more.
+        if (before && who.actor === before.actor && who.organizationId === before.organizationId) return next();
+        audit.withContext({ ...nodeRequestContext(request, options), ...who, source: options.source }, () => next());
       };
       run().catch((error: unknown) => next(error instanceof Error ? error : new Error(String(error))));
+    };
+    // First, so what the other hooks log has the request's context. Then last on each route: a plugin's
+    // own hooks and a route's preHandler, such as an auth check, run after the app's.
+    instance.addHook("preHandler", identify);
+    instance.addHook("onRoute", (route) => {
+      route.preHandler = [route.preHandler ?? [], identify].flat();
     });
     done();
   };
