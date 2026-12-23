@@ -1,6 +1,5 @@
-import { eq, inArray, sql } from "drizzle-orm";
-import { withReplicas as mysqlReplicas } from "drizzle-orm/mysql-core";
 import { DrizzleQueryError, eq, inArray, sql } from "drizzle-orm";
+import { withReplicas as mysqlReplicas } from "drizzle-orm/mysql-core";
 import * as pg from "drizzle-orm/pg-core";
 import { withReplicas as sqliteReplicas } from "drizzle-orm/sqlite-core";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -557,6 +556,8 @@ for (const target of testDatabases) {
           ]);
           await tdb.truncate([events]);
         }
+      });
+
       it("throws when a transaction can't start, instead of going on without one", async ({ skip }) => {
         if (tdb.syncTransactions) skip();
         await raw.insert(schema.invoices).values({ id: "inv_a", ...newInvoice() });
