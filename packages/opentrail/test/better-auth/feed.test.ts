@@ -164,6 +164,45 @@ describe("the feed as Better Auth endpoints", () => {
     expect(data?.events.map((e) => e.target?.id)).toEqual(["inv_1", team?.id]);
   });
 
+  it.each([
+    ['"organization"', "organization"],
+    ["{ roles }", { roles: { owner: "organization", member: "organization" } }],
+  ] as const)(
+    "refuses a person removed from the organization, whose session still names it, with access: %s",
+    async (_name, access) => {
+      const t = await setup({ access });
+      const abebe = await t.person("abebe@example.com", "Abebe");
+      const team = await t.auth.api.createOrganization({
+        body: { name: "Team", slug: "team" },
+        headers: abebe.headers,
+      });
+      const teamId = team?.id as string;
+      const sara = await t.person("sara@example.com", "Sara");
+      await t.auth.api.addMember({ body: { userId: sara.id, organizationId: teamId, role: "member" } });
+      await t.auth.api.setActiveOrganization({ body: { organizationId: teamId }, headers: sara.headers });
+      expect(
+        (await t.authClient.audit.feed({ fetchOptions: { headers: sara.headers } })).data?.events.length,
+      ).toBeGreaterThan(0);
+
+      await t.auth.api.removeMember({
+        body: { memberIdOrEmail: "sara@example.com", organizationId: teamId },
+        headers: abebe.headers,
+      });
+      const later = await t.audit.log({
+        action: "invoice.paid",
+        organizationId: teamId,
+        target: { type: "invoice", id: "inv_1" },
+      });
+      // Better Auth leaves the organization active in the sessions of someone else who removed them.
+      const session = await t.auth.api.getSession({ headers: sara.headers });
+      expect(session?.session).toMatchObject({ activeOrganizationId: teamId });
+      expect((await t.authClient.audit.feed({ fetchOptions: { headers: sara.headers } })).error?.status).toBe(403);
+      const client = t.feedClient(sara.headers);
+      await expect(client.event(later?.id as string)).rejects.toMatchObject({ status: 403 });
+      await expect(client.download({}, { format: "ndjson" })).rejects.toMatchObject({ status: 403 });
+    },
+  );
+
   it("decides by the person's role in the active organization, with access: { roles }", async () => {
     const t = await setup({ access: { roles: { owner: "organization", admin: "organization", member: "own" } } });
     const abebe = await t.person("abebe@example.com", "Abebe");
@@ -255,12 +294,14 @@ describe("the feed as Better Auth endpoints", () => {
     ]) {
       expect(() => opentrailAudit({ audit, feed: { access: access as never } })).toThrow(OpentrailError);
     }
-    const auth = betterAuth({
-      database: authMemoryAdapter({}),
-      emailAndPassword: { enabled: true },
-      plugins: [opentrailAudit({ audit, feed: { access: { roles: { owner: "organization" } } } })],
-    });
-    await expect(auth.$context).rejects.toThrow(/organization\(\)/);
+    for (const access of ["organization", { roles: { owner: "organization" } }] as const) {
+      const auth = betterAuth({
+        database: authMemoryAdapter({}),
+        emailAndPassword: { enabled: true },
+        plugins: [opentrailAudit({ audit, feed: { access } })],
+      });
+      await expect(auth.$context).rejects.toThrow(/organization\(\)/);
+    }
   });
 
   it("asks an access function, with the session and the query", async () => {

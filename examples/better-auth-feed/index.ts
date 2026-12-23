@@ -26,11 +26,10 @@ const audit = opentrail({
   database: memoryAdapter(),
   actions,
   authorize: async (request) => {
-    const session = await auth.api.getSession({ headers: request.headers });
-    const organizationId = session?.session.activeOrganizationId;
-    if (!organizationId) return false;
+    // Their row among the members of their active organization, or an error when they aren't one.
+    const member = await auth.api.getActiveMember({ headers: request.headers }).catch(() => null);
     // Members read their own organization's log and nothing else.
-    return { organizationId };
+    return member ? { organizationId: member.organizationId } : false;
   },
 });
 

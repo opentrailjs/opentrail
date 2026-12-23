@@ -14,12 +14,13 @@ An audit log holds who did what in your app, so it deserves the same care as the
 opentrail({
   // ...
   authorize: async (request) => {
-    const session = await auth.api.getSession({ headers: request.headers });
-    const organizationId = session?.session.activeOrganizationId;
-    return organizationId ? { organizationId } : false;
+    const member = await auth.api.getActiveMember({ headers: request.headers }).catch(() => null);
+    return member ? { organizationId: member.organizationId } : false;
   },
 });
 ```
+
+Check that the person still belongs to the organization, as `getActiveMember` does here, and not only that their session names it: a session outlives a membership, so someone you removed could go on reading.
 
 Return `{ organizationId }` to keep each customer inside their own organization, or `{ actorId }` to show each person only their own activity. An empty id answers 403, never "everyone". The full table is on [The feed endpoint](/docs/feed#who-can-read-what).
 
