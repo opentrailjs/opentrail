@@ -31,8 +31,8 @@ function stripComments(source: string): string {
     .join("\n");
 }
 
-function modelBody(source: string, name: string): string | undefined {
-  const re = new RegExp(`(^|\\n)\\s*model\\s+${name}\\s*\\{`);
+function modelBody(source: string, name: string, block = "model"): string | undefined {
+  const re = new RegExp(`(^|\\n)\\s*${block}\\s+${name}\\s*\\{`);
   const match = re.exec(source);
   if (!match) return undefined;
   let depth = 1;
@@ -98,6 +98,22 @@ export function readKeyFields(schema: string, model: string): Set<string> {
   const out = new Set([...fieldsWith(body, "id"), ...fieldsWith(body, "unique")]);
   for (const block of body.matchAll(/@@(?:id|unique)\s*\(\s*(?:[^[)]*)\[([^\]]*)\]/g)) {
     for (const field of (block[1] as string).split(",")) out.add(field.trim().replace(/\(.*$/, "").trim());
+  }
+  return out;
+}
+
+/** The name the database stores for each value of every enum, by enum and value: its `@map`, or the value itself. */
+export function readEnumValues(schema: string): Map<string, Map<string, string>> {
+  const source = stripComments(schema);
+  const out = new Map<string, Map<string, string>>();
+  for (const match of source.matchAll(/(?:^|\n)\s*enum\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/g)) {
+    const name = match[1] as string;
+    const values = new Map<string, string>();
+    for (const line of (modelBody(source, name, "enum") ?? "").split("\n")) {
+      const value = /^\s*([A-Za-z_][A-Za-z0-9_-]*)(?:\s+@map\(\s*(?:name\s*:\s*)?"((?:[^"\\]|\\.)*)"\s*\))?/.exec(line);
+      if (value?.[1]) values.set(value[1], value[2]?.replace(/\\(.)/g, "$1") ?? value[1]);
+    }
+    out.set(name, values);
   }
   return out;
 }
