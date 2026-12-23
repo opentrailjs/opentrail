@@ -167,12 +167,14 @@ A middleware for your procedures. `getActor` and `getOrganizationId` get the tRP
 ```ts
 import { opentrailTrpc } from "opentrail/trpc";
 
-const audited = opentrailTrpc(audit, {
-  getActor: (ctx) => (ctx.user ? { type: "user", id: ctx.user.id } : null),
-});
-
-export const protectedProcedure = t.procedure.use(isAuthed).use(audited);
+export const protectedProcedure = t.procedure.use(isAuthed).use(
+  opentrailTrpc(audit, {
+    getActor: (ctx) => ({ type: "user", id: ctx.user.id }),
+  }),
+);
 ```
+
+Events logged in a subscription, or in a query that streams its answer, get the same person for as long as it runs.
 
 IP, user agent and request id come from `ctx.req` or `ctx.request`, whether it is a standard `Request` (the fetch adapter, Next.js) or a Node request (the standalone, Express and Fastify adapters). If your context keeps it elsewhere, pass `getRequest: (ctx) => ctx.httpRequest`.
 
