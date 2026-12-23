@@ -1,7 +1,9 @@
 // Give yourself a raise in the database, delete the evidence, and get caught.
-// Runs on SQLite in memory, so you need no database:
-//   pnpm install && pnpm build --filter opentrail
-//   pnpm --filter @opentrail/example-give-yourself-a-raise start
+// It uses SQLite in memory, so you need no database. To run it on its own, save this
+// file as raise.mts in a new folder, then:
+//   npm init -y
+//   npm install opentrail drizzle-orm drizzle-kit @libsql/client
+//   node raise.mts
 import assert from "node:assert/strict";
 import { execSync } from "node:child_process";
 import { createClient } from "@libsql/client";

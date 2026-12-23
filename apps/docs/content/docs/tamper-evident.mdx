@@ -13,14 +13,12 @@ Someone who gets into your database can't change a signed event without `verify`
 
 Neither one runs inside `log()`, so writing an event costs the same as before.
 
-To see both at work, run the [raise example](https://github.com/opentrailjs/opentrail/tree/main/examples/give-yourself-a-raise). It changes a salary, deletes the event from the database, and gets caught. It uses SQLite in memory, so you need no database:
+To see both at work, save [this example](https://github.com/opentrailjs/opentrail/blob/main/examples/give-yourself-a-raise/index.ts) as `raise.mts` in a new folder and run it. It changes a salary, deletes the event from the database, and gets caught. It uses SQLite in memory, so you need no database, only Node 22.18 or later:
 
 ```sh title="Terminal"
-git clone https://github.com/opentrailjs/opentrail
-cd opentrail
-pnpm install
-pnpm build --filter opentrail
-pnpm --filter @opentrail/example-give-yourself-a-raise start
+npm init -y
+npm install opentrail drizzle-orm drizzle-kit @libsql/client
+node raise.mts
 ```
 
 ## Turn on checkpoints
