@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "start": "node prepare.ts && node index.ts",
-    "example": "node prepare.ts && node index.ts"
+    "example": "node prepare.ts && node index.ts",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "opentrail": "workspace:*",

@@ -5,7 +5,7 @@
 // Run with: pnpm --filter @opentrail/example-better-auth-feed example
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { betterAuth } from "better-auth";
+import { type BetterAuthOptions, betterAuth } from "better-auth";
 import { getMigrations } from "better-auth/db/migration";
 import { organization } from "better-auth/plugins/organization";
 import { defineActions, memoryAdapter, opentrail } from "opentrail";
@@ -40,7 +40,7 @@ const options = {
   database: new DatabaseSync(":memory:"),
   emailAndPassword: { enabled: true },
   plugins: [organization(), opentrailAudit({ audit })],
-};
+} satisfies BetterAuthOptions;
 await (await getMigrations(options)).runMigrations();
 const auth = betterAuth(options);
 
