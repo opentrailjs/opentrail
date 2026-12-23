@@ -133,7 +133,10 @@ export interface EndpointContext {
   params: Record<string, string>;
   query: HandlerQuery;
   scope: AccessScope;
-  /** Reads events with the scope from `authorize` forced in, without what it hides. */
+  /**
+   * Reads events with the scope from `authorize` forced in, without what it
+   * hides. Asking for an organization or actor outside the scope finds none.
+   */
   queryEvents(q: ScopedQuery): Promise<{ events: AuditEvent[]; nextCursor?: string }>;
   opentrail: OpentrailContext;
 }
@@ -261,7 +264,7 @@ function parseQuery(url: URL, endpoint: string, params: Record<string, string>):
   if (actorId !== undefined) {
     q.actor = { id: actorId };
     if (actorType !== undefined) q.actor.type = actorType as ActorType;
-    if (includeOnBehalfOf === "true") q.actor.includeOnBehalfOf = true;
+    if (includeOnBehalfOf !== undefined) q.actor.includeOnBehalfOf = includeOnBehalfOf === "true";
   }
   const onBehalfOf = text("onBehalfOf");
   if (onBehalfOf !== undefined) q.onBehalfOf = onBehalfOf;
@@ -284,7 +287,9 @@ function parseQuery(url: URL, endpoint: string, params: Record<string, string>):
     if (v === undefined) continue;
     // A date, or a date and time with `Z` or an offset: one without would be read in the server's time zone.
     const d = ISO_DATE.test(v) ? new Date(v) : new Date(Number.NaN);
-    if (Number.isNaN(d.getTime())) {
+    // JavaScript reads February 30 as March 2.
+    const day = v.slice(0, 10);
+    if (Number.isNaN(d.getTime()) || new Date(day).toISOString().slice(0, 10) !== day) {
       throw new BadRequest(`${key} must be an ISO 8601 date, such as 2026-12-01 or 2026-12-01T09:00:00Z.`);
     }
     q[key] = d;
@@ -451,17 +456,21 @@ function toScope(result: AuthorizeResult): AccessScope | undefined {
   return scope;
 }
 
-function applyScope<
-  Q extends { organizationId?: string; actor?: { id: string; type?: ActorType; includeOnBehalfOf?: boolean } },
->(q: Q, scope: AccessScope): Q {
-  let out = q;
-  if (scope.organizationId !== undefined) out = { ...out, organizationId: scope.organizationId };
-  if (scope.actor !== undefined) out = { ...out, actor: { ...scope.actor } };
+/** The query with the scope forced in. What it asks for within the scope still narrows it. */
+function applyScope(q: ScopedQuery, scope: AccessScope): ScopedQuery {
+  const out = { ...q };
+  if (scope.organizationId !== undefined) out.organizationId = scope.organizationId;
+  if (scope.actor !== undefined) {
+    out.actor = { ...scope.actor };
+    const type = scope.actor.type ?? q.actor?.type;
+    if (type !== undefined) out.actor.type = type;
+    if (q.actor?.includeOnBehalfOf === false) out.actor.includeOnBehalfOf = false;
+  }
   return out;
 }
 
-/** Whether the request asks for an organization or actor that the scope rules out. */
-function outsideScope(query: HandlerQuery, scope: AccessScope): boolean {
+/** Whether a query asks for an organization or actor that the scope rules out. */
+function outsideScope(query: Pick<ScopedQuery, "organizationId" | "actor">, scope: AccessScope): boolean {
   if (scope.organizationId !== undefined && query.organizationId !== undefined) {
     if (query.organizationId !== scope.organizationId) return true;
   }
@@ -738,6 +747,8 @@ export function createHandler(deps: HandlerDeps): Handler {
           query,
           scope,
           queryEvents: async (q) => {
+            // Nothing the reader may see matches. The scope's own events would be an answer to another question.
+            if (outsideScope(q, scope)) return { events: [] };
             const result = await deps.query(applyScope(q, scope));
             return { ...result, events: result.events.map((e) => hideFields(e, scope.hide)) };
           },
