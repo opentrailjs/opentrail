@@ -1,108 +1,146 @@
 ---
 title: Concepts
-description: The event, actions, context, redaction, querying and errors.
+description: The ideas behind Opentrail, one short section each. Events, actions, context, redaction, reading and errors.
 icon: Boxes
 ---
 
+The examples use the `audit` instance from [Installation](/docs/installation).
+
 ## The event
 
-Opentrail stores one kind of record. Events are never updated. They are only deleted by `prune()` under your [retention](/docs/retention) policy, which logs what it removed and, with checkpoints on, leaves a signed record of it.
+Opentrail stores one kind of record: an event. It says **who** did **what** to **which record**, and **when**:
 
-```ts
-interface AuditEvent {
-  id: string; // UUIDv7: sorts by time, used as the cursor
-  occurredAt: Date;
-  action: string; // "invoice.updated"
-  outcome: "success" | "failure";
-  actor: { type: "user" | "system" | "api_key" | "agent"; id: string; name?: string; onBehalfOf?: string };
-  target?: { type: string; id: string; name?: string };
-  changes?: Record<string, { before: unknown; after: unknown }>;
-  context?: {
-    ip?: string;
-    userAgent?: string;
-    requestId?: string;
-    traceId?: string;
-    source?: string;
-    contextHeader?: "verified" | "invalid" | "expired" | "wrong_audience" | "wrong_message"; // set inside audit.withHeaders
-  };
-  organizationId?: string; // the tenant: every query can be scoped by it
-  metadata?: Record<string, unknown>;
-  fields?: Record<string, string | number | boolean | Date | null | object>; // plugin columns
-  idempotencyKey?: string; // the same key is only ever logged once
-  erased?: ("actor" | "target")[]; // set when a person this event names was erased
-  schemaVersion: 1;
+```json title="One stored event"
+{
+  "id": "01a2a2a8-872b-753c-99d8-231c204451f1",
+  "occurredAt": "2026-12-23T11:28:03.371Z",
+  "action": "invoice.updated",
+  "outcome": "success",
+  "actor": { "type": "user", "id": "user_1", "name": "Abebe" },
+  "target": { "type": "invoice", "id": "inv_1", "name": "INV-001" },
+  "changes": { "amount": { "before": 100, "after": 120 } },
+  "organizationId": "org_1",
+  "context": { "ip": "203.0.113.7", "requestId": "req_9" },
+  "metadata": { "reason": "typo" },
+  "schemaVersion": 1
 }
 ```
 
-Names (`actor.name`, `target.name`) are kept as they were when the event happened, so the log still reads right after someone renames an invoice or a user changes their name.
+Only `action` is required. Opentrail fills in the id, the time and the outcome, and takes the actor from the [context](#context).
 
-- `action`, `actor.id`, `actor.onBehalfOf`, `target.type`, `target.id` and `organizationId` can be up to 255 characters. Numeric ids are stored as text.
-- `fields` holds the values of extra columns that [plugins](/docs/plugins) add.
-- `erased` is set when [personal data](/docs/personal-data) is on and a person the event names was erased. Ids stay; names, IP and user agent, or the target's details, are gone.
-- `context.contextHeader` says how a [context header](/docs/queues) from another process checked out, for events logged inside `audit.withHeaders`.
+| Field            | What it holds                                                                                       |
+| ---------------- | --------------------------------------------------------------------------------------------------- |
+| `action`         | What happened, as `resource.verb`: `invoice.updated`                                                |
+| `actor`          | Who did it: a `user`, a `system` job, an `api_key` or an `agent`. `onBehalfOf` holds the user an agent or admin acted for |
+| `target`         | The record it happened to                                                                           |
+| `changes`        | The fields that changed, each with its value before and after                                       |
+| `organizationId` | The team or tenant it belongs to. The feed is limited by it                                         |
+| `outcome`        | `success` (the default) or `failure`, such as a wrong password                                      |
+| `context`        | Where it came from: IP, user agent, request id, trace id                                            |
+| `metadata`       | Anything else worth keeping                                                                         |
+| `idempotencyKey` | Set it when the same work can run twice. See [Log once](#log-once)                                  |
+
+Two things to know:
+
+- **Events are never updated.** Only [retention](/docs/retention) deletes them, and it records what it removed.
+- **Names are kept as they were.** When someone renames the invoice next year, today's event still says INV-001.
 
 ## Actions
 
-An action is `resource.verb`, lower case, past tense: `invoice.updated`, `user.signed_in`, `report.exported`. Declare the ones you use to get autocomplete and type checks:
+An action is `resource.verb`, in lower case and past tense: `invoice.sent`, `user.signed_in`, `report.exported`. Declare yours once, and your editor completes them and checks their targets:
 
-```ts
-const actions = defineActions({
-  "invoice.sent": { target: "invoice", message: "{actor} sent invoice {target}" },
-  "report.exported": {},
+```ts title="lib/audit.ts"
+import { defineActions, opentrail } from "opentrail";
+import { drizzleAdapter } from "opentrail/drizzle";
+import { db } from "@/db";
+
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  actions: defineActions({
+    "invoice.sent": { target: "invoice", message: "{actor} sent invoice {target}" },
+    "report.exported": {},
+  }),
 });
-
-const audit = opentrail({ database, actions });
-
-audit.log({ action: "invoice.sent", target: { type: "invoice", id } }); // ok
-audit.log({ action: "invoice.sent", target: { type: "customer", id } }); // type error
 ```
 
-- `target` fixes the target type for that action.
+```ts
+await audit.log({ action: "invoice.sent", target: { type: "invoice", id: "inv_1" } }); // ok
+await audit.log({ action: "invoice.sent", target: { type: "customer", id: "c_1" } }); // type error
+```
+
+- `target` is the type of record the action happens to.
 - `message` is the sentence the feed shows. It can use `{actor}`, `{target}`, `{targetType}` and `{metadata.key}`.
-- Undeclared actions are still accepted unless you set `strictActions: true`.
-- Opentrail logs some events itself, and `strictActions` always accepts them: `audit_log.exported` for each [download](/docs/retention#let-people-download-their-own-events), `audit_log.pruned`, `legal_hold.placed` and `legal_hold.released` from [retention](/docs/retention), and `personal_data.erased` from [erasure](/docs/personal-data).
 
-## Logging
-
-```ts
-await audit.log({ action: "report.exported", metadata: { format: "csv" } });
-await audit.logMany([event1, event2]); // one insert
-```
-
-Fields you leave out come from the current context. The actor defaults to the context actor, then to `{ type: "system", id: "system" }`.
-
-Pass an `idempotencyKey` when the same work can run twice, like a queue message delivered again. The first event with a key is stored, and every later `log()` with that key returns the stored event instead of adding a second one. Keys are unique across the whole table, up to 255 characters. Reusing a key for different work (another organization, action, actor or target) throws a `VALIDATION` error, so one tenant never gets another's event back. Keys compare exactly, case included. A database that ignores case or trailing spaces, such as MySQL or SQL Server without a binary collation, may count `inv_abc` and `inv_ABC` as one key: then the second `log()` throws a `VALIDATION` error instead of returning an event that wasn't stored. See [the duplicate guard](/docs/queues#the-duplicate-guard).
-
-```ts
-await audit.log({ action: "invoice.paid", target, idempotencyKey: `payment:${payment.id}` });
-```
+Actions you didn't declare are still stored. Set `strictActions: true` to refuse them.
 
 ## Context
 
-Set the actor, organization and request details once, and every `log()` inside picks them up, including the events `withAudit` and the Better Auth plugin write:
+You don't have to pass the actor to every `log()`. Set it once for a request or a job, and every event inside gets it:
 
 ```ts
 await audit.withContext(
-  { actor: { type: "user", id: user.id, name: user.name }, organizationId: org.id, ip, requestId },
-  () => handleRequest(),
+  {
+    actor: { type: "user", id: user.id, name: user.name },
+    organizationId: user.organizationId,
+    ip: "203.0.113.7",
+  },
+  async () => {
+    await audit.log({ action: "report.exported" }); // logged as this user, in this organization
+  },
 );
 ```
 
-The callback can return a query without awaiting it, such as `() => db.update(invoices).set({ amount })` with Drizzle or `() => prisma.invoice.update(...)` with Prisma. Those run only when awaited, so `withContext` awaits them inside the context, and you get back a promise of the result.
+The [framework helpers](/docs/frameworks) do this for every request. Events recorded for you, by `withAudit`, `opentrailExtension` or the Better Auth plugin, get the same context.
 
-Context uses AsyncLocalStorage, so it follows `await` and works in Node, Bun, Deno, Next.js and Cloudflare Workers (with the `nodejs_als` or `nodejs_compat` flag). The [framework helpers](/docs/frameworks) set it for you. To carry it into a queue worker, see [Queues and jobs](/docs/queues).
+An event logged outside any context, with no `actor`, is logged as `{ type: "system", id: "system" }`.
+
+To carry the context into a queue worker, see [Queues and jobs](/docs/queues).
+
+## Transactions
+
+A log is only worth trusting if it matches what happened. Pass your transaction, and the change and its event are saved together or not at all:
+
+```ts
+await db.transaction(async (tx) => {
+  await tx.update(invoices).set({ status: "sent" }).where(eq(invoices.id, "inv_1"));
+  await audit.log({ action: "invoice.sent", target: { type: "invoice", id: "inv_1" } }, { tx });
+});
+```
+
+`withAudit` for [Drizzle](/docs/drizzle) and `opentrailExtension` for [Prisma](/docs/prisma) do this for you.
+
+Without `tx`, a failed write logs a warning and your request goes on, so an audit problem never takes your app down. Set `onError: "throw"` on `opentrail()` to make every failed write throw.
+
+## Log once
+
+When the same work can run twice, such as a queue message delivered again, pass an `idempotencyKey`. The first event is stored, and every later `log()` with that key returns the stored one:
+
+```ts
+await audit.log({
+  action: "invoice.paid",
+  target: { type: "invoice", id: "inv_1" },
+  idempotencyKey: `payment:${payment.id}`,
+});
+```
+
+A key is unique across the whole table and up to 255 characters long. Using one again for different work (another organization, action, actor or target) throws, so one customer never gets another's event back.
+
+To store many events in one insert, use `audit.logMany([event1, event2])`.
 
 ## Redaction
 
-Before any event is written, Opentrail replaces sensitive values with `"[REDACTED]"`, at any depth in `changes` and `metadata`. It always runs, after every plugin, so nothing can turn it off by accident.
-
-These keys are hidden by default: `password`, `passwd`, `pwd`, `passphrase`, `token`, `jwt`, `bearer`, `secret`, `apiKey`, `accessKey`, `privateKey`, `credential`, `authorization`, `cookie`, `sessionId`, `otp`, `pin`, `backupCode`, `recoveryCode`, `cardNumber`, `cvv`, `cvc`, `iban`, `ssn`, `connectionString`, `dsn`. A key matches when its words contain one of these, so `accessToken`, `api_key`, `X-Api-Key`, `passwordHash` and `newpassword` are all hidden, while `tokenizer` and `author` are not.
-
-Add your own keys, for every event or for one target type:
+Values under keys like `password`, `token` and `apiKey` never reach the table. Before a write, Opentrail replaces them with `"[REDACTED]"`, at any depth in `changes` and `metadata`:
 
 ```ts
-opentrail({
-  // ...
+await audit.log({ action: "report.exported", metadata: { format: "csv", apiKey: "sk_live_1" } });
+// metadata: { format: "csv", apiKey: "[REDACTED]" }
+```
+
+It always runs, and nothing can turn it off. Add your own keys, for every event or for one type of target:
+
+```ts title="lib/audit.ts"
+export const audit = opentrail({
+  database: drizzleAdapter(db),
   redact: {
     keys: ["taxId", { key: "salary", mode: "hash" }],
     tables: { customer: ["phone"] },
@@ -110,67 +148,86 @@ opentrail({
 });
 ```
 
-Your keys match the way the defaults do: `salary` also hides `baseSalary`, `salary_amount` and `basesalary`, but not `salaried`. When two of your keys match one field, `redact` wins over `hash`, and a target type's own keys come before the keys for every event.
+`mode: "hash"` stores a hash in place of the value, so the feed can show that a salary changed without showing it. Set [the secret](/docs/security#the-secret) with it: without one, the hash is plain SHA-256, and anyone who can read the log could find a short value by trying them all.
 
-`mode: "hash"` stores a hash instead of the value, so the feed can still show that a salary changed without showing it. Set [the secret](/docs/security#the-secret) so the hash is keyed: without it, the hash is plain SHA-256, and anyone with the log could guess a short value by hashing candidates.
+**Hidden by default:** `password`, `passwd`, `pwd`, `passphrase`, `token`, `jwt`, `bearer`, `secret`, `apiKey`, `accessKey`, `privateKey`, `credential`, `authorization`, `cookie`, `sessionId`, `otp`, `pin`, `backupCode`, `recoveryCode`, `cardNumber`, `cvv`, `cvc`, `iban`, `ssn`, `connectionString`, `dsn`.
 
-## Querying
+**How a key matches:** by its words, in any spelling. `accessToken`, `api_key`, `X-Api-Key` and `passwordHash` are hidden; `tokenizer` and `author` are not. Your keys work the same way: `salary` also hides `baseSalary` and `salary_amount`, but not `salaried`.
 
-```ts
-const { events, nextCursor } = await audit.query({
-  target: { type: "invoice", id },
-  organizationId: org.id,
-  action: ["invoice.updated", "invoice.sent"],
-  from: new Date("2026-01-01"),
-  limit: 50, // 1 to 100
-});
+Redaction goes by the key's name, not by what the value looks like, so don't put a secret under a harmless name like `note`.
 
-const next = await audit.query({ target: { type: "invoice", id }, cursor: nextCursor });
-const one = await audit.get(eventId);
-```
-
-Events come newest first. Filter by target, actor, whom the actor acted for, action, organization, trace, outcome, text and time. `from` is inclusive and `to` is exclusive.
-
-`audit.query()` reads every event: it doesn't run `authorize`. To read as the person making a request, in a Server Component for example, use [`audit.api.feed({ headers })`](/docs/feed#reading-on-the-server), which reads only what they may read.
+## Read events
 
 ```ts
-const steps = await audit.query({ traceId: event.context?.traceId }); // every event of one piece of work
-const failed = await audit.query({ outcome: "failure" }); // only failures
-const found = await audit.query({ search: "inv-001" }); // in the action, actor and target ids and names
-const forAbebe = await audit.query({ onBehalfOf: "u_abebe" }); // what agents and admins did for one person
-const abebe = await audit.query({ actor: { id: "u_abebe", includeOnBehalfOf: true } }); // what they did, and what was done for them
+const filters = { organizationId: "org_1", target: { type: "invoice", id: "inv_1" } };
+
+const { events, nextCursor } = await audit.query({ ...filters, limit: 50 }); // 1 to 100
+const nextPage = await audit.query({ ...filters, cursor: nextCursor });
+const one = await audit.get(events[0].id);
 ```
 
-`includeOnBehalfOf` is for a person's own history: an agent sending an invoice for them, or an admin impersonating them, is part of it. `actor.type` applies to what they did themselves. Opentrail reads it as two queries, one by `actor.id` and one by `onBehalfOf`, and pages through both together, so an adapter only filters by one column at a time.
+Events come newest first. Combine any of these filters:
 
-`search` ignores case and takes up to 100 characters. Letters beyond A to Z and accents compare as your database compares them: see [how each database compares letters](/docs/explorer#how-each-database-compares-letters).
+| Filter                                    | Finds                                                                  |
+| ----------------------------------------- | ---------------------------------------------------------------------- |
+| `organizationId: "org_1"`                 | One organization's events                                              |
+| `target: { type: "invoice", id }`         | One record's history                                                   |
+| `actor: { id }`                           | What one person did                                                    |
+| `actor: { id, includeOnBehalfOf: true }`  | What one person did, and what agents and admins did for them           |
+| `onBehalfOf: "user_1"`                    | Only what agents and admins did for one person                         |
+| `action: ["invoice.sent", "invoice.paid"]` | These actions                                                         |
+| `outcome: "failure"`                      | Only failures                                                          |
+| `traceId`                                 | Every event of one piece of work, across services                      |
+| `search: "inv-001"`                       | Text in the action, or in the actor's or target's id and name          |
+| `from`, `to`                              | A time range. `from` is included, `to` is not                          |
 
-## Errors and transactions
+`audit.query()` reads **every** event and checks no permissions: use it in jobs and admin code. To read as the signed-in person, use [`audit.api.feed({ headers })`](/docs/feed#reading-on-the-server), which returns only what they may see.
 
-An audit write should not take your app down, so by default a failed write logs a warning and the request goes on. Two ways to make it strict:
+## Errors
 
-- `onError: "throw"` on `opentrail()` makes every failed write throw.
-- `audit.log(event, { tx })` writes in your transaction. The event commits or rolls back with the change, and a failed write throws.
+Opentrail throws an `OpentrailError` with a `code`:
 
-An event that isn't valid (`VALIDATION`) or a missing option (`CONFIG`) always throws, even with the default `onError: "warn"`, because it is a bug to fix, not an outage to ride out.
+```ts
+import { OpentrailError } from "opentrail";
 
-Opentrail throws its errors as an `OpentrailError`, exported from `opentrail`, with one of these codes in `error.code`:
+try {
+  await audit.query({ cursor });
+} catch (error) {
+  if (error instanceof OpentrailError && error.code === "INVALID_CURSOR") {
+    // start again from the first page
+  } else {
+    throw error;
+  }
+}
+```
 
-| Code | Meaning |
-| --- | --- |
-| `VALIDATION` | An event, or a value given to a method, that isn't valid |
-| `CONFIG` | A missing or wrong option: a table or model name, a provider, a plugin table, a secret |
-| `WRITE_FAILED` | The database didn't take a write. Its own error is in `error.cause` |
-| `INVALID_QUERY` | A query or export that can't be run as given |
-| `INVALID_CURSOR` | A cursor that Opentrail didn't make |
-| `PLUGIN` | A plugin failed to start or in its `before` hook. Its error is in `error.cause` |
-| `NOT_FOUND` | A legal hold or other record that doesn't exist |
-| `LEGAL_HOLD` | An erasure that a [legal hold](/docs/retention) stops |
+| Code             | Meaning                                                                                  |
+| ---------------- | ---------------------------------------------------------------------------------------- |
+| `VALIDATION`     | An event, or a value given to a method, that isn't valid                                 |
+| `CONFIG`         | A missing or wrong option: a table or model name, a provider, a plugin table, a secret   |
+| `WRITE_FAILED`   | The database didn't take a write. Its own error is in `error.cause`                      |
+| `INVALID_QUERY`  | A query or export that can't be run as given                                             |
+| `INVALID_CURSOR` | A cursor that Opentrail didn't make                                                      |
+| `PLUGIN`         | A plugin failed to start or in its `before` hook. Its error is in `error.cause`          |
+| `NOT_FOUND`      | A legal hold or other record that doesn't exist                                          |
+| `LEGAL_HOLD`     | An erasure that a [legal hold](/docs/retention) stops                                    |
 
-Check `error instanceof OpentrailError` and `error.code`, not the message, which may change.
-
-If you need a complete log for compliance, write in the transaction. `withAudit` and `opentrailExtension` do this for you inside a transaction.
+`VALIDATION` and `CONFIG` always throw, whatever `onError` says: they are bugs to fix, not an outage to ride out. Check the code, not the message, which may change.
 
 ## IP addresses
 
-`ip: "truncate"` drops the last part of each address (`203.0.113.7` becomes `203.0.113.0`), and `ip: "off"` drops it entirely. The default keeps it as given.
+Opentrail keeps IP addresses as they are. To keep less, set `ip` on `opentrail()`:
+
+- `ip: "truncate"` drops the last part: `203.0.113.7` becomes `203.0.113.0`.
+- `ip: "off"` stores none.
+
+## Details
+
+- **Lengths:** `action`, `actor.id`, `actor.onBehalfOf`, `target.type`, `target.id` and `organizationId` can be up to 255 characters. Numeric ids are stored as text. `search` takes up to 100 characters.
+- **Fields you may see on an event:** `fields` holds the columns [plugins](/docs/plugins) add. `erased` says a person the event names was [erased](/docs/personal-data). `context.contextHeader` says how a [context header](/docs/queues) from another process checked out.
+- **Events Opentrail logs itself**, which `strictActions` always accepts: `audit_log.exported` for each [download](/docs/retention#let-people-download-their-own-events), `audit_log.pruned`, `legal_hold.placed` and `legal_hold.released` from [retention](/docs/retention), and `personal_data.erased` from [erasure](/docs/personal-data).
+- **Queries that run when awaited:** the `withContext` callback can return a Drizzle or Prisma query without awaiting it. `withContext` awaits it inside the context.
+- **Where context works:** it uses AsyncLocalStorage, so it follows `await` in Node, Bun, Deno, Next.js and Cloudflare Workers (with the `nodejs_als` or `nodejs_compat` flag).
+- **Idempotency keys and case:** keys compare exactly. A MySQL or SQL Server table without a binary collation may count `inv_abc` and `inv_ABC` as one key: then the second `log()` throws a `VALIDATION` error, instead of returning an event that wasn't stored. See [the duplicate guard](/docs/queues#the-duplicate-guard).
+- **When two redaction rules match one field**, `redact` wins over `hash`, and a target type's own keys come before the keys for every event.
+- **Search and accents:** search ignores case. Letters beyond A to Z compare as your database compares them. See [how each database compares letters](/docs/explorer#how-each-database-compares-letters).
