@@ -598,7 +598,7 @@ export function createHandler(deps: HandlerDeps): Handler {
       if (!warnedNoAuthorize) {
         warnedNoAuthorize = true;
         deps.logger.warn(
-          "[opentrail] audit.handler refused a request because no authorize function is set. Pass authorize to opentrail() to serve the feed.",
+          "[opentrail] audit.handler refused a request because no authorize function is set. Pass authorize to opentrail() to serve the feed. If Better Auth serves it, call auth.api.getAuditFeed() instead of audit.api.feed().",
         );
       }
       return undefined;

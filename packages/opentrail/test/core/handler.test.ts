@@ -54,6 +54,8 @@ describe("audit.handler without authorize", () => {
     const event = (await audit.query()).events[0];
     expect((await audit.handler(get(`/api/audit/events/${event?.id}`))).status).toBe(403);
     expect(logger.warn).toHaveBeenCalledTimes(1);
+    // With the Better Auth plugin there is no authorize to pass: it says what to call instead.
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("call auth.api.getAuditFeed() instead"));
   });
 
   it.each([false, null, undefined] as const)("refuses when authorize returns %s", async (result) => {

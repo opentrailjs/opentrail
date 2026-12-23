@@ -106,9 +106,18 @@ export function MyFeed() {
 ```tsx title="app/activity/page.tsx"
 import { headers } from "next/headers";
 import { formatEvent } from "opentrail";
+import { Suspense } from "react";
 import { audit } from "@/lib/audit";
 
-export default async function ActivityPage() {
+export default function ActivityPage() {
+  return (
+    <Suspense fallback={<p>Loading…</p>}>
+      <Activity />
+    </Suspense>
+  );
+}
+
+async function Activity() {
   const { events, actions } = await audit.api.feed({ headers: await headers() });
   return (
     <ul>
@@ -119,6 +128,8 @@ export default async function ActivityPage() {
   );
 }
 ```
+
+If [Better Auth serves your feed](/docs/better-auth#read-it-on-the-server), call `auth.api.getAuditFeed` instead of `audit.api.feed`.
 
 ## Traces
 
