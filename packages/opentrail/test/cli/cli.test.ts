@@ -424,6 +424,25 @@ export const audit = opentrail({ database, checkpoints: { delay: 0 } });
     expect(t.stderr.join("")).toMatch(/Couldn't load .*audit\.ts/);
   });
 
+  it("says how to add the guard with the project's own tool", async () => {
+    const next = async (id: string, provider = "pg") => {
+      const config = `export const audit = { log() {}, options: { database: { id: "${id}", tableName: "audit_event", schema: { provider: "${provider}" } } } };\n`;
+      const t = io(project({ "audit.mjs": config }));
+      expect(await run(["guard", "--config", "audit.mjs"], t)).toBe(0);
+      return t.stdout.join("");
+    };
+    const drizzle = await next("drizzle");
+    expect(drizzle).toContain("npx drizzle-kit generate --custom");
+    expect(drizzle).not.toContain("prisma");
+    const prisma = await next("prisma");
+    expect(prisma).toContain("npx prisma migrate dev --create-only");
+    expect(prisma).not.toContain("drizzle");
+    const kysely = await next("kysely");
+    expect(kysely).toContain("Kysely migrations");
+    expect(kysely).not.toMatch(/drizzle|prisma/);
+    expect(await next("kysely", "mssql")).toContain("sqlcmd");
+  });
+
   it("says how to make a Prisma client that isn't there yet", async () => {
     const load = async (from: string) => {
       const t = io(

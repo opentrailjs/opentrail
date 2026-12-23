@@ -474,11 +474,20 @@ async function guard(values: Values, io: Io): Promise<number> {
   const written = await writeOutput(source, values, "./audit-guard.sql", io);
   if (written === 1) return 1;
   if (written === null) return 0;
-  io.out(
+  const empty: Record<string, string> = {
+    drizzle: "`npx drizzle-kit generate --custom`",
+    prisma: "`npx prisma migrate dev --create-only`",
+  };
+  const tool = empty[options?.database?.id ?? ""];
+  const next =
     provider === "mssql"
-      ? `Wrote ${written}.\nNext: run it once, for example with \`sqlcmd -i ${written}\`, or add it to your migrations, split at the GO lines.\n`
-      : `Wrote ${written}.\nNext: add it as a migration of its own, for example with \`npx drizzle-kit generate --custom\` or \`npx prisma migrate dev --create-only\`, and paste the SQL in.\n`,
-  );
+      ? `run it once, for example with \`sqlcmd -i ${written}\`, or add it to your migrations, split at the GO lines.`
+      : tool
+        ? `make an empty migration with ${tool}, and paste the SQL in.`
+        : options?.database?.id === "kysely"
+          ? "run it once on your database, or add it to your Kysely migrations."
+          : `add it as a migration of its own, for example with ${empty.drizzle} or ${empty.prisma}, and paste the SQL in.`;
+  io.out(`Wrote ${written}.\nNext: ${next}\n`);
   return 0;
 }
 
