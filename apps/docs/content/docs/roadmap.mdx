@@ -1,32 +1,32 @@
 ---
 title: Roadmap
-description: What is in 0.1.0 and what comes later.
+description: What Opentrail does today, and what comes next.
 icon: Map
 ---
 
-## In 0.1.0
+## Today
 
-- **Core**: events, typed actions, redaction, request context, the feed handler and the memory adapter.
-- **Databases**: Drizzle and Prisma adapters for Postgres, MySQL and SQLite, with `withAudit` and `opentrailExtension` to record row changes, and a Kysely adapter that adds SQL Server, with `opentrail migrate`.
-- **Frameworks**: helpers for Next.js, Hono, Express, Fastify, NestJS and tRPC.
-- **Better Auth**: sign-ins, accounts, two-factor, impersonation and organization events.
-- **Plugins**: change, enrich or drop events, and add columns, tables and routes.
-- **Queues**: an encrypted context header that carries the actor and trace through Kafka, RabbitMQ or any queue.
-- **Sinks and delivery**: send events after they commit, with retries and catch-up, to a webhook, Kafka, RabbitMQ, Datadog, Splunk or S3, in OCSF or CloudEvents.
-- **Delivery health**: `audit.deliveryHealth()`, `opentrail health` and OpenTelemetry metrics.
-- **Tamper-evident checkpoints**: signed checkpoints, `opentrail verify`, and an append-only guard for Postgres, MySQL and SQLite.
-- **Retention, export and legal holds**: `audit.prune()`, `audit.export()` as CSV or NDJSON, and holds that keep the events a case needs.
-- **Per-person erasure**: each person's details locked with their own key, and `audit.erase()`, which keeps checkpoints valid.
-- **Activity feed and log explorer**: `opentrail/react` and `opentrail/explorer`, with search, filters and download.
-- **Compliance**: a page on which SOC 2, ISO 27001, HIPAA and GDPR controls these features help with.
-- **AI agents**: `opentrail/agent` records every tool call of an MCP server or an AI SDK agent, as the agent acting for the user.
+- **Events** with typed actions, redaction and request context, in Postgres, MySQL, SQLite or SQL Server.
+- **Row changes** recorded for you, with [Drizzle](/docs/drizzle) and [Prisma](/docs/prisma).
+- **[Better Auth](/docs/better-auth)** sign-ins, accounts and organizations.
+- **[Frameworks](/docs/frameworks)**: Next.js, Hono, Express, Fastify, NestJS and tRPC. **[Queues](/docs/queues)**: Kafka, RabbitMQ and others. **[AI agents](/docs/agents)**: MCP and the AI SDK.
+- **[A feed](/docs/feed)** and [a log explorer](/docs/explorer) for your users, with search and download.
+- **[Sinks](/docs/delivery)** to Datadog, Splunk, S3, Kafka, RabbitMQ or a webhook, with retries.
+- **[Proof that nobody changed the log](/docs/tamper-evident)**, [retention and legal holds](/docs/retention), and [erasing one person](/docs/personal-data).
+
+## Next
+
+- Record row changes with Kysely.
+- Import past events with their real time.
+- Hide secrets by what they look like, such as a card number in a free text field, and not only by the name of their key.
+- One worker that runs delivery, checkpoints and retention, instead of three cron jobs.
 
 ## Later
 
-- Streaming that each customer sets up for their own organization, to their own SIEM.
+- Streaming that each of your customers sets up for their own organization, to their own SIEM.
 - More SIEM sinks: Elastic, Microsoft Sentinel and Google Chronicle.
-- Export to OpenTelemetry logs.
 - A MongoDB adapter.
-- Retention set per organization.
+- Retention for each organization.
+- Export to OpenTelemetry logs.
 
-Ideas and requests are welcome in [GitHub issues](https://github.com/opentrailjs/opentrail/issues).
+What do you need? Tell us in [GitHub issues](https://github.com/opentrailjs/opentrail/issues).

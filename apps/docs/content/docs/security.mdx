@@ -1,191 +1,199 @@
 ---
 title: Security
-description: What Opentrail protects by default, what is up to you, and how to report a problem.
+description: What Opentrail protects by default, and what to do before you go live.
 icon: ShieldCheck
 ---
 
-An audit log holds who did what in your app, so it deserves the same care as the rest of your data. This page lists what Opentrail does for you and what it leaves to you.
+An audit log says who did what in your app, so protect it like the rest of your data.
 
-## Who can read the feed
+## Protected by default
 
-`audit.handler` refuses every request until you pass `authorize`. Your function sees the request and decides:
+- **Nobody can read the log** until you write [`authorize`](/docs/feed#who-can-read-what), and then only what it returns.
+- **Passwords, tokens and card numbers stay out.** They are [replaced](#secrets-in-events) before an event is stored.
+- **The feed is rate limited** in production.
+- **Other websites can't read it**, or send it anything with your users' cookies.
+- **Events are never updated**, and only [`prune()`](/docs/retention) deletes them.
+- **The React components show text only.** A customer named `<script>` shows as text.
 
-```ts
-opentrail({
-  // ...
-  authorize: async (request) => {
-    const member = await auth.api.getActiveMember({ headers: request.headers }).catch(() => null);
-    return member ? { organizationId: member.organizationId } : false;
-  },
-});
-```
+## Before you go live
 
-Check that the person still belongs to the organization, as `getActiveMember` does here, and not only that their session names it: a session outlives a membership, so someone you removed could go on reading.
-
-Return `{ organizationId }` to keep each customer inside their own organization, or `{ actorId }` to show each person only their own activity. An empty id answers 403, never "everyone". The full table is on [The feed endpoint](/docs/feed#who-can-read-what).
-
-`authorize` runs before anything else, so a refused caller gets 403 even when its query is bad. Only a plain object with an id, or `{ all: true }`, allows a read. An empty object gets 403, so `{ ...(orgId && { organizationId: orgId }) }` for a user with no active organization never reads everyone's events. Anything else, such as a session object, gets 403. Returning `true`, an object with keys other than `organizationId`, `actorId`, `actorType`, `includeOnBehalfOf`, `viewer`, `hide` and `all`, or `all: true` next to an id is a mistake in your code: the request fails with 500 and a warning is logged, so a typo never widens a read. Numeric ids are read as text.
-
-Asking for one event by id outside those limits returns 404, the same as an id that doesn't exist. Organization and actor ids compare exactly, case included, on every database: on MySQL and SQL Server, whose default collations ignore case, Opentrail checks every read again in JavaScript, so `org_a` never reads `ORG_A`'s events. Responses carry `cache-control: no-store`. The handler adds CORS headers only for origins you list in [`trustedOrigins`](#requests-from-other-sites), so other sites can't read the feed from a user's browser.
-
-Return `{ organizationId }` or `{ actorId }` for anything your customers can see. Return `{ all: true }` only where you have already checked that the user is one of your own admins.
-
-## Requests from other sites
-
-A `POST` to `audit.handler` that carries cookies, such as a [plugin endpoint](/docs/plugins) called from your app, must come from a page Opentrail trusts, as in Better Auth. Otherwise another site could make a signed-in person's browser send it. The handler reads the `Origin` header, or `Referer` without one, and answers 403 with `INVALID_ORIGIN` for an origin it doesn't trust, or `MISSING_OR_NULL_ORIGIN` for none.
-
-- The handler's own origin is always trusted, and so is a request the browser marks `Sec-Fetch-Site: same-origin`.
-- Requests without cookies, from your servers and scripts, aren't checked: `authorize` decides what they read.
-- Reads (`GET`) aren't checked either. A page on another site can't read the answers unless its origin is trusted.
-
-To let a page on another origin call the handler, such as an admin app on its own domain, list it:
-
-```ts
-opentrail({
-  // ...
-  trustedOrigins: ["https://admin.example.com", "*.example.com", "https://*.preview.example.com"],
-});
-```
-
-`*.example.com` trusts any subdomain on any protocol, and `https://*.example.com` only on https. `trustedOrigins` can also be a function of the request that returns the list; one with `"*"` in it, which would trust every site, answers 500 and logs why. A trusted origin gets CORS headers: `OPTIONS` answers its preflight, and its pages can read the answers with cookies, including the `opentrail-export-count` and `opentrail-next-cursor` headers of an export. `disableCSRFCheck: true` turns the check off, for a handler no browser can reach.
-
-## Rate limiting
-
-In production, `audit.handler` limits how often one client may call each route, as Better Auth does: 100 requests in 10 seconds, and 10 exports a minute. A client over the limit gets 429, with `Retry-After` (and Better Auth's `X-Retry-After`) saying how many seconds to wait. It is off when `NODE_ENV` isn't `production`; `enabled` turns it on or off anywhere.
-
-```ts
-opentrail({
-  // ...
-  rateLimit: {
-    window: 60, // seconds
-    max: 300,
-    customRules: {
-      "/export": { window: 3600, max: 20 },
-      "/stats/*": { window: 10, max: 30 }, // a plugin endpoint; * is one part of the path
-      "/feed": false, // no limit
-      "/actions": async (request, current) => (request.headers.has("x-internal") ? false : current),
-    },
-  },
-});
-```
-
-Counts are kept per client IP and per route, so `/events/:id` is one count whichever id is asked for. The window is fixed: it starts at a client's first request and lasts `window` seconds, so a client that stays under the limit is never stopped. IPv6 addresses count by their /64, as one home or server usually has all of it.
-
-The IP is the address the server saw when the handler is mounted with `toNodeHandler` or `toFastifyHandler` (Express's `req.ip` follows its `trust proxy` setting). Otherwise it is read from `x-forwarded-for`, one hop from the right, as the [framework helpers](/docs/frameworks#client-ip) read it; set `rateLimit.clientIp` to match your proxies. Requests with no IP share one count, and the handler warns once.
-
-Counts are kept in memory, so each server counts on its own. To count every server's requests together, keep them in your database:
-
-```ts
-rateLimit: { storage: "database" },
-```
-
-That adds an `audit_rate_limit` table (`tableName` changes its name, and `fields` its columns, as Better Auth's `rateLimit.fields`); create it with `npx opentrail generate` or `migrate`, as the events table. Each request reads its count and writes it back only if no other server changed it in between, so none is lost or counted twice. Rows whose window has ended are deleted a few at a time as requests come in. A client that sends more than about 20 requests to one route at the same instant can get 429 before reaching `max`, as its requests keep finding the count changed.
-
-Or pass a store of your own, such as Redis, which is quicker than a table:
-
-```ts
-rateLimit: {
-  customStorage: {
-    // One atomic call per request: allowed, and how many seconds until it would be.
-    consume: async (key, { window, max }) => myStore.consume(key, window, max),
-  },
-},
-```
-
-## Secrets in events
-
-Redaction always runs, after every plugin, on `changes` and `metadata` at any depth. The default keys cover passwords, tokens, secrets, API and private keys, credentials, authorization headers, cookies, session ids, one-time codes, PINs, two-factor backup codes, card and bank account numbers, social security numbers and database connection strings, in any spelling: `accessToken`, `api_key`, `X-Api-Key`, `newpassword`. See [Concepts](/docs/concepts#redaction) for the list and how to add your own.
-
-Redaction works on key names. A secret stored under an ordinary name (a `notes` field holding a password) is not hidden. Use `ignore` in `withAudit` or `opentrailExtension` for columns that should never be recorded, and add your own keys to `redact.keys`.
-
-For values that should be hidden but still show that they changed, use `{ key, mode: "hash" }`. With [the secret](#the-secret) set, the hash is keyed, so nobody can guess a short value by hashing candidates.
-
-## Text a database refuses
-
-Postgres refuses a NUL character, and half an emoji inside JSON. Opentrail stores each as `�` (U+FFFD), so nobody can keep what they did out of the log by putting one in a title.
+1. **Set `OPENTRAIL_SECRET`**, and keep it out of git and out of the database. See [The secret](#the-secret).
+2. **Look the membership up in `authorize`.** A session outlives a membership, so someone you removed could go on reading. See [The feed](/docs/feed#set-it-up).
+3. **Say how many proxies you have**, so IP addresses are right. See [IP addresses behind proxies](#ip-addresses-behind-proxies).
+4. **Log inside the transaction** when a change must never happen without its event. `withAudit` and `opentrailExtension` do. For your own events, pass `{ tx }` to [`log()`](/docs/concepts#transactions).
+5. **Limit the database role** of your app. See [below](#limit-the-database-role).
+6. **Add the [guard and checkpoints](/docs/tamper-evident)** if you have to prove that nobody changed the log.
+7. **Decide how long to keep events**, with [retention](/docs/retention).
 
 ## The secret
 
-One secret serves every feature that needs a key: `secret` in `opentrail()`, or `OPENTRAIL_SECRET` from the environment when the option isn't set. It is at least 32 characters; `opentrail secret` prints a new one. Keep it out of the database and out of git.
+One secret serves every feature that needs a key. Print one with the CLI:
 
-| Feature | What the secret does |
-| ------- | -------------------- |
-| [Checkpoints](/docs/tamper-evident) | Signs each checkpoint with HMAC-SHA256, unless you sign with an Ed25519 key pair |
-| [Personal data](/docs/personal-data) | Encrypts each person's key |
-| [Queue context headers](/docs/queues) | Encrypts the header that carries the actor to a worker |
-| [Hashed values](/docs/concepts#redaction) | Keys the hash of `mode: "hash"` fields. Without a secret, the hash is plain SHA-256 |
+<Run command="opentrail secret" />
 
-No feature uses the secret itself: each derives its own key from it with HKDF, so a key one feature gives away tells nothing about another's. A feature that needs the secret refuses to start without one. The same goes for any other secret you pass, such as a webhook's or a checkpoint key: when its environment variable is missing, your app doesn't start, instead of running with less protection.
+Put it in `OPENTRAIL_SECRET`, or pass it as `secret`. It has at least 32 characters.
 
-To rotate it, pass a list. The first secret makes new signatures, keys and headers, and every listed one is tried when reading:
+| Feature                                   | What the secret does                                       |
+| ----------------------------------------- | ---------------------------------------------------------- |
+| [Checkpoints](/docs/tamper-evident)       | Signs them, unless you use a key pair                      |
+| [Personal data](/docs/personal-data)      | Encrypts each person's key                                 |
+| [Queues](/docs/queues)                    | Encrypts the header that carries the actor to a worker     |
+| [Hashed values](/docs/concepts#redaction) | Keys the hash, so nobody can guess a short value           |
 
-```ts
-secret: [process.env.OPENTRAIL_SECRET, process.env.OPENTRAIL_SECRET_OLD],
+A feature that needs it doesn't start without it. The same goes for any other secret you pass, such as a webhook's: when its environment variable is missing, your app doesn't start, instead of running with less protection.
+
+### Change the secret
+
+Pass a list, with the new one first. New signatures and keys use the first, and reading tries them all:
+
+```ts title="lib/audit.ts"
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  secret: [process.env.OPENTRAIL_SECRET, process.env.OPENTRAIL_SECRET_OLD],
+});
 ```
 
-An old one may be gone from the environment already, but the first must be there. Drop the old one only when nothing needs it anymore:
+Take the old one out when nothing needs it:
 
-- context headers in messages still in a queue need it until they are consumed or expire (`contextMaxAge`, one day by default);
-- personal data keys need it until you run [`opentrail rewrap-keys`](/docs/personal-data#turn-it-on);
-- checkpoints signed with it need it to verify, for as long as you keep them.
+- **Queues:** after the messages sent with it are gone, or a day later, when their headers expire.
+- **Personal data:** after you run [`opentrail rewrap-keys`](/docs/personal-data#change-the-secret).
+- **Checkpoints:** never, for as long as you keep the ones it signed. This is a good reason to [sign with a key pair](/docs/tamper-evident#sign-with-a-key-pair) instead.
 
-That last one is a reason to sign checkpoints with an [Ed25519 key pair](/docs/tamper-evident#sign-with-a-key-pair): the private key is separate from the secret, and auditors verify with the public key alone. With a key pair set, a checkpoint signed with the secret isn't accepted at all, so a leaked secret can't be used to sign a changed log. Without one, a checkpoint proves nothing against someone who has the secret.
+## Limit the database role
 
-## Personal data
-
-Events hold names, IP addresses and user agents, which are personal data in many places.
-
-- `ip: "truncate"` keeps only the network part of an address, and `ip: "off"` keeps none.
-- `hide` in `authorize` keeps IP addresses, user agents, changes or metadata from readers who don't need them. See [hiding fields](/docs/feed#hiding-fields-from-some-readers).
-- Failed sign-ins for unknown emails are stored without the email.
-- Events are kept until you delete them. Set [retention](/docs/retention) to remove old ones on a schedule, and use export to give people a copy of their own events.
-- For which SOC 2, ISO 27001, HIPAA and GDPR controls these features help with, see [Compliance](/docs/compliance).
-
-## Keeping the log honest
-
-- Events are never updated. They are only deleted by `prune()` under your [retention](/docs/retention) policy, which logs what it removed and, with checkpoints on, leaves a signed record of it.
-- Give the app's database role only the rights it needs. See [the next section](#limit-the-database-role).
-- Write events in the same transaction as the change, if every change must have its event: pass `{ tx }` to `log()`, or let `withAudit` and `opentrailExtension` do it. A `log()` without `tx` that fails only logs a warning, and the change stays, unless you set `onError: "throw"`.
-- Add the [append-only guard](/docs/tamper-evident#the-append-only-guard), so the database itself refuses edits and deletes, and turn on [checkpoints](/docs/tamper-evident), so `opentrail verify` catches any change made by someone who got past it. Keep the checkpoint secret out of the database, and a copy of the newest checkpoint hash outside it.
-
-### Limit the database role
-
-Your app only adds and reads events. Where your database has roles, give the app's role no more than that, so a bug or an attacker in the app can't rewrite history:
+Your app only adds and reads events. If your database has roles, give the app's role no more than that, so a bug or an attacker in your app can't change history:
 
 ```sql
 GRANT SELECT, INSERT ON audit_event TO app;
 ```
 
-The features you turn on have tables of their own, and some need more:
+The features you turn on have tables of their own. Some need more:
 
-| Table                                                                                | The app's role needs                   |
-| ------------------------------------------------------------------------------------ | -------------------------------------- |
-| Events: `audit_event`                                                                | `SELECT`, `INSERT`                     |
-| Checkpoints and retention records: `audit_checkpoint`, `audit_retention`             | `SELECT`, `INSERT`                     |
-| Delivery: `audit_delivery`, `audit_dead_letter`                                      | `SELECT`, `INSERT`, `UPDATE`           |
-| Legal holds and personal data keys: `audit_hold`, `audit_subject_key`                | `SELECT`, `INSERT`, `UPDATE`           |
-| Rate limit counts: `audit_rate_limit`                                                | `SELECT`, `INSERT`, `UPDATE`, `DELETE` |
+| Table                                                       | The app's role needs                   |
+| ----------------------------------------------------------- | -------------------------------------- |
+| `audit_event`, `audit_checkpoint`, `audit_retention`        | `SELECT`, `INSERT`                     |
+| `audit_delivery`, `audit_dead_letter`, `audit_hold`, `audit_subject_key` | `SELECT`, `INSERT`, `UPDATE` |
+| `audit_rate_limit`                                          | `SELECT`, `INSERT`, `UPDATE`, `DELETE` |
 
-Only the role that runs [`prune()`](/docs/retention) needs `DELETE` on the event table. Keep the owner of the tables for migrations.
+Only the role that runs [`prune()`](/docs/retention) needs `DELETE` on `audit_event`. Keep the owner of the tables for migrations.
+
+## Secrets in events
+
+Values under keys such as `password`, `accessToken`, `api_key`, `cardNumber` and `ssn` become `"[REDACTED]"`, at any depth in `changes` and `metadata` and in any spelling. See [the full list](/docs/concepts#redaction).
+
+It goes by the name of the key. A password in a field called `notes` isn't hidden. So:
+
+- add your own keys with `redact: { keys: ["diagnosis"] }`;
+- leave whole columns out with `ignore`, in [`withAudit`](/docs/drizzle) or [`opentrailExtension`](/docs/prisma).
+
+## Requests from other sites
+
+If your page and the feed are on the same origin, there is nothing to do. To call the feed from another one, such as an admin app on its own domain, list it:
+
+```ts title="lib/audit.ts"
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  trustedOrigins: ["https://admin.example.com", "https://*.preview.example.com"],
+});
+```
+
+Its pages can then read the answers, with cookies. As in Better Auth, a `POST` with cookies from any other origin gets a 403.
+
+## Rate limiting
+
+In production, one client can call each route 100 times in 10 seconds, and export 10 times a minute. Over that, the answer is 429, with `Retry-After`. Change it with `rateLimit`:
+
+```ts title="lib/audit.ts"
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  rateLimit: {
+    window: 60, // seconds
+    max: 300,
+    customRules: {
+      "/export": { window: 3600, max: 20 },
+      "/feed": false, // no limit
+    },
+  },
+});
+```
+
+If you run more than one server, each counts on its own. To count together, keep the counts in your database, and run `opentrail generate` for the table:
+
+```ts
+rateLimit: { storage: "database" },
+```
+
+For Redis or another store, see [Rate limit details](#rate-limit-details).
 
 ## IP addresses behind proxies
 
-Anyone can send forwarded headers, so only the entries your own proxies add can be trusted. By default Opentrail reads `x-forwarded-for` counting from the right, one hop: the address the proxy in front of your app saw. With no `x-forwarded-for`, it reads `x-real-ip`. `cf-connecting-ip` is read only when you name it.
-
-Set `clientIp` on the [framework helpers](/docs/frameworks#client-ip) to match your setup:
+Anyone can send an `x-forwarded-for` header, so only what your own proxies added can be trusted. Opentrail expects one proxy in front of your app. If you have another setup, say so with `clientIp` on your [framework's helper](/docs/frameworks#client-ip):
 
 ```ts
-opentrailHono(audit, { clientIp: { hops: 2 } }); // behind two proxies you run
-opentrailHono(audit, { clientIp: { header: "cf-connecting-ip" } }); // behind Cloudflare
-opentrailHono(audit, { clientIp: (headers) => headers.get("fly-client-ip") }); // your own rule
+opentrailHono(audit, { clientIp: { hops: 2 } }); // two proxies
+opentrailHono(audit, { clientIp: { header: "cf-connecting-ip" } }); // Cloudflare
+opentrailHono(audit, { clientIp: (headers) => headers.get("fly-client-ip") }); // your own
 ```
 
-Express, Fastify and NestJS use the framework's `req.ip`, which follows its trust proxy setting, unless you set `clientIp`. Without a proxy you control, treat the IP as a hint.
+Express, Fastify and NestJS use `req.ip`, which follows their trust proxy setting.
 
-## Rendering events
+## Personal data
 
-The React components render text only, never HTML from events, so a customer name like `<script>` shows as text. If you write your own `messages`, keep it that way.
+Events hold names and IP addresses, which are personal data in many places.
+
+- `ip: "truncate"` stores only the network part of an address, and `ip: "off"` stores none.
+- [`hide`](/docs/feed#hiding-fields-from-some-readers) keeps details from readers who don't need them.
+- [Retention](/docs/retention) removes old events, and [export](/docs/export) gives people a copy of theirs.
+- [Personal data](/docs/personal-data) lets you erase one person.
+
+For SOC 2, ISO 27001, HIPAA and GDPR, see [Compliance](/docs/compliance).
 
 ## Reporting a problem
 
-Please report security issues privately through [GitHub's private vulnerability reporting](https://github.com/opentrailjs/opentrail/security/advisories/new), not in a public issue.
+Please report a security problem privately, through [GitHub](https://github.com/opentrailjs/opentrail/security/advisories/new), and not in a public issue.
+
+## Details
+
+You don't need these to start. They say exactly what happens in the less common cases.
+
+### Reading
+
+- Ids compare exactly, case included, on every database, so `org_a` never reads the events of `ORG_A`.
+- Answers have `cache-control: no-store`.
+- What happens when `authorize` returns something else is on [The feed endpoint](/docs/feed#what-authorize-returns).
+
+### The secret
+
+- Each feature derives its own key from it with HKDF, so one feature's key says nothing about another's.
+- In a list, a later secret may be missing from the environment. The first must be there.
+- Without a secret, `mode: "hash"` uses plain SHA-256.
+- Without a key pair, checkpoints prove nothing against someone who has the secret.
+
+### Origins
+
+- The handler's own origin is always trusted. `*.example.com` trusts every subdomain on any protocol, and `https://*.example.com` only on https.
+- `trustedOrigins` can be a function of the request that returns the list. `"*"` is refused, because it would trust every site.
+- Requests without cookies aren't checked, and neither are reads: a page can't see the answer unless its origin is trusted.
+- `disableCSRFCheck: true` turns the check off, for a handler that no browser can reach.
+
+### Rate limit details
+
+- **It is off outside production**, unless you set `enabled: true`.
+- **Counts are for each IP and route.** `/events/:id` is one route, whichever id. An IPv6 address counts by its /64 network. Requests without an IP share one count, and your logger gets a warning.
+- **The IP** comes from the server with `toNodeHandler` and `toFastifyHandler`, or else from `x-forwarded-for`. Set `rateLimit.clientIp` for your proxies, as above.
+- **A rule** can be a function: `"/actions": async (request, current) => current`. In a path, `*` is one part: `"/stats/*"`.
+- **In the database**, `tableName` and `fields` give the table other names. Old rows are deleted as requests come in. A client that sends more than about 20 requests at the same instant can get a 429 before it reaches `max`.
+- **Your own store:**
+
+  ```ts
+  rateLimit: {
+    customStorage: {
+      // One atomic step: is it allowed, and if not, in how many seconds?
+      consume: async (key, { window, max }) => myStore.consume(key, window, max),
+    },
+  },
+  ```
+
+### Text a database refuses
+
+Postgres refuses a NUL character, and half an emoji inside JSON. Opentrail stores each as `�`, so nobody can keep what they did out of the log by putting one in a title.

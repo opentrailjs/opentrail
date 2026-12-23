@@ -20,6 +20,10 @@ One `log()` call writes one row, so it takes as long as any other single insert:
 
 These are medians. The [append-only guard](/docs/tamper-evident#the-append-only-guard) makes no measurable difference, and checkpoints don't run inside `log()`.
 
+## What the feed takes to read
+
+A page of 50 events of one organization, from a log of 20,000 events, takes about 1 ms or less on each database. A later page takes no longer than the newest one, because both start from an index.
+
 ## Many events at once
 
 Events per second, in the middle run and the slowest one:

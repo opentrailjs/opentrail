@@ -1,66 +1,90 @@
 ---
 title: CLI
-description: Write or create the audit table, write the append-only guard, make and verify checkpoints, remove old events, export, and check delivery.
+description: Create the audit tables, and check, clean up and export the log from the command line.
 icon: Terminal
 ---
 
-The `opentrail` package comes with a CLI. Run it from your project, where `opentrail` is installed.
-
-## Your config
-
-Most commands load your config, the file that exports your `opentrail()` instance as `audit` or as the default export. The CLI finds it by itself: it looks for `audit.ts` in the project, `lib/`, `utils/`, `server/` and `lib/server/`, then under `src/` and `app/` (`src/lib/audit.ts`, `app/lib/audit.ts`), and also takes `.js`, `.mjs`, `.tsx` and `audit/index.ts`. Anywhere else, pass its path with `--config`.
-
-It loads TypeScript as your app does:
-
-- imports through the `paths` of your `tsconfig.json` (`@/db`), including the configs it extends and references;
-- imports without a file extension;
-- `import "server-only"`, as a Next.js app's server files have.
-
-Before loading it, the CLI reads `.env.local`, then `.env`, so `OPENTRAIL_SECRET` and your database URL are there. A variable already set in your shell wins.
-
-<Run command="opentrail generate --adapter drizzle --provider pg" />
-
-For Drizzle it writes the `audit_event` table to `./audit-schema.ts`. Then run `drizzle-kit generate` as usual.
-
-For Prisma (`--adapter prisma`) it writes an `AuditEvent` model to `./audit-model.prisma`. Copy it into your `schema.prisma`, or keep the file beside it if your schema is a folder, run `prisma migrate dev`, then `prisma generate` so the client has the model. A config whose client doesn't have the model yet still loads: the adapter checks for it when it is used. With `--provider mysql` it also prints an `ALTER TABLE` to add to that migration, so organization ids and idempotency keys compare with case: see [Prisma on MySQL](/docs/prisma#mysql-compare-keys-with-case).
-
-For [Kysely](/docs/kysely) (`--adapter kysely`) it writes the SQL that creates the tables to `./audit-schema.sql`, and `--provider` also takes `mssql` for SQL Server. With Kysely, `opentrail migrate` can create the tables for you instead.
-
-| Flag             | Default                                       | Meaning                              |
-| ---------------- | --------------------------------------------- | ------------------------------------ |
-| `--adapter`      | the adapter in your config, else `drizzle`    | `drizzle`, `prisma` or `kysely`      |
-| `--provider`     | the adapter's database in your config         | `pg` (`postgresql` works too), `mysql` or `sqlite`, and `mssql` with Kysely and for `guard`. Required without a config |
-| `--table`        | the adapter's table in your config, else `audit_event` | Table name. With a config, it must match the adapter's `tableName` |
-| `--model`        | the adapter's in your config, else from the table name | Prisma model name            |
-| `--config`       | the [config it finds](#your-config)           | File that exports your `audit`, when it isn't where the CLI looks. With a config, a flag that differs from the adapter there is an error |
-| `-o`, `--output` | `./audit-schema.ts`, `./audit-model.prisma` or `./audit-schema.sql` | File to write, or `-` for the terminal |
-| `--force`        |                                               | Overwrite an existing file           |
-
-## Plugin columns and tables
-
-Some plugins need columns or tables of their own, such as the `audit_delivery` table every [sink](/docs/delivery) uses. With [your config](#your-config), `generate` adds what your plugins need. It also writes for the adapter, database, Prisma model and table name your `database` uses, so no other flag is needed:
+The CLI comes with the `opentrail` package. Run it in your project:
 
 <Run command="opentrail generate" />
 
-Run the command again after adding a plugin, then create a migration.
+## Commands
 
-## Other commands
+**Set up**
 
-| Command                | What it does                                                             |
-| ---------------------- | ------------------------------------------------------------------------ |
-| `opentrail migrate`    | Kysely only: creates the audit tables, or adds the tables, columns and indexes that are missing. Shows the SQL and asks first. Takes `-y, --yes` to skip the question and `-o, --output` to write the SQL instead |
-| `opentrail guard`      | Writes `./audit-guard.sql`, triggers that make the audit tables append-only, on Postgres, MySQL, SQLite or SQL Server (`--provider mssql`). Takes `--provider` (or the database of the adapter in `--config`), `--table`, `--config`, `-o, --output` and `--force` |
-| `opentrail checkpoint` | Makes checkpoints over the events written since the last one |
-| `opentrail verify`     | Checks every checkpoint and the events they cover. Exits with 1 when something doesn't match or there are no checkpoints. `--expect <hash>` also checks that [a hash you kept](/docs/tamper-evident#keep-a-copy-of-the-newest-hash) is in the chain |
-| `opentrail accept-late <id...>` | Covers events `verify` reports as late, with a signed revision of their checkpoint. Needs `--reason` |
-| `opentrail prune`      | Removes events older than `retention.keep`, except those on legal hold or not yet sent to a sink, until none are left. It asks first; `-y, --yes` skips the question, and is needed without a terminal, as in a cron job. `--dry-run` shows what would be removed and removes nothing |
-| `opentrail export`     | Writes events to `./audit-export.csv`. Takes `--format csv` or `ndjson`, `--organization`, `--from`, `--to`, `-o, --output` and `--force` |
-| `opentrail health`     | Shows each sink's delivery lag, waiting events and failed tries, and exits with 1 when one is failing or behind. Takes `--behind-after` and `--json` |
-| `opentrail secret` | Prints a new secret, as `OPENTRAIL_SECRET`. See [The secret](/docs/security#the-secret) |
-| `opentrail keygen` | Prints a new Ed25519 key pair for signing checkpoints, as `OPENTRAIL_CHECKPOINT_PRIVATE_KEY` and `OPENTRAIL_CHECKPOINT_PUBLIC_KEY` |
-| `opentrail erase <id>` | Erases one person's details by deleting their key. Asks first. Takes `--reason`, `--ignore-holds` and `-y, --yes`. Needs `personalData` in the config |
-| `opentrail rewrap-keys` | Wraps every person's key with the first secret, so older secrets can be dropped. Needs `personalData` in the config |
+| Command             | What it does                                                                         |
+| ------------------- | ------------------------------------------------------------------------------------ |
+| `generate`          | Writes the audit tables for your ORM. Run it again after you turn on a feature or add a plugin |
+| `migrate`           | [Kysely](/docs/kysely) only: creates the tables, or adds what is missing. Shows the SQL and asks first |
+| `guard`             | Writes the [append-only guard](/docs/tamper-evident#the-append-only-guard)           |
+| `secret`            | Prints a new `OPENTRAIL_SECRET`                                                      |
+| `keygen`            | Prints a new [key pair](/docs/tamper-evident#sign-with-a-key-pair) for checkpoints    |
 
-`migrate`, `checkpoint`, `verify`, `accept-late`, `prune`, `export`, `health`, `erase` and `rewrap-keys` need [your config](#your-config). Without a terminal to ask in, `migrate` and `erase` need `--yes`.
+**On a schedule**
 
-`migrate` is explained on [Kysely](/docs/kysely). `guard`, `checkpoint`, `verify` and `accept-late` are explained on [Tamper-evident log](/docs/tamper-evident), `prune` and `export` on [Retention and legal hold](/docs/retention), `health` on [Delivery](/docs/delivery#delivery-health), and `erase` and `rewrap-keys` on [Personal data and erasure](/docs/personal-data). With `retention` in the config, `guard` lets old events be deleted.
+| Command             | What it does                                                                         |
+| ------------------- | ------------------------------------------------------------------------------------ |
+| `checkpoint`        | Signs the events written since the last [checkpoint](/docs/tamper-evident)           |
+| `verify`            | Checks that nobody changed the log. Exits with 1 when something doesn't match        |
+| `prune`             | Removes [old events](/docs/retention). `--dry-run` only shows what would go          |
+| `health`            | Shows how far behind each [sink](/docs/delivery#delivery-health) is. Exits with 1 when one is failing or behind |
+
+**When you need them**
+
+| Command             | What it does                                                                         |
+| ------------------- | ------------------------------------------------------------------------------------ |
+| `export`            | Writes events to a [CSV or NDJSON file](/docs/export)                                |
+| `erase <id>`        | [Erases one person's details](/docs/personal-data#erase-a-person)                    |
+| `rewrap-keys`       | Moves people's keys to a [new secret](/docs/personal-data#change-the-secret)         |
+| `accept-late <id>`  | Accepts a [late event](/docs/tamper-evident#accept-a-late-event) that `verify` reports |
+
+`opentrail --help` lists every option.
+
+## Your config
+
+The CLI reads the file that exports your `opentrail()` instance, as `audit` or as the default export. So it knows your database, ORM and plugins.
+
+It finds `audit.ts` in your project, or in `lib/`, `utils/`, `server/` or `lib/server/`, and the same under `src/` and `app/`. If yours is somewhere else, say where:
+
+<Run command="opentrail generate --config services/audit.ts" />
+
+It loads the file as your app does: TypeScript, path aliases such as `@/db`, and `import "server-only"` all work. It reads `.env.local` and `.env` first, for your secret and database URL.
+
+`generate` and `guard` also work without a config. Then say what you use:
+
+<Run command="opentrail generate --adapter drizzle --provider pg" />
+
+## What generate writes
+
+| Your ORM | File                   | Then                                                                      |
+| -------- | ---------------------- | ------------------------------------------------------------------------- |
+| Drizzle  | `audit-schema.ts`      | Add it to your schema, and run `drizzle-kit generate`                     |
+| Prisma   | `audit-model.prisma`   | Copy the model into `schema.prisma`, and run `prisma migrate dev` and `prisma generate` |
+| Kysely   | `audit-schema.sql`     | Run it as a migration, or use `opentrail migrate` instead                 |
+
+If the file is already there, pass `--force` to write it again.
+
+## Options
+
+| Option           | For                    | What it does                                                          |
+| ---------------- | ---------------------- | --------------------------------------------------------------------- |
+| `--config`       | All that read it       | Where your config is                                                  |
+| `--adapter`      | `generate`             | `drizzle`, `prisma` or `kysely`                                       |
+| `--provider`     | `generate`, `guard`    | `pg`, `mysql`, `sqlite`, or `mssql` for SQL Server                    |
+| `--table`        | `generate`, `guard`    | Name of the event table. Default: `audit_event`                       |
+| `--model`        | `generate`             | Name of the Prisma model. Default: `AuditEvent`                       |
+| `-o`, `--output` | `generate`, `guard`, `migrate`, `export` | The file to write, or `-` for the terminal          |
+| `--force`        | `generate`, `guard`, `export` | Writes over a file that is there                               |
+| `-y`, `--yes`    | `migrate`, `prune`, `erase` | Doesn't ask first. A cron job needs it                           |
+| `--dry-run`      | `prune`                | Removes nothing                                                       |
+| `--expect`       | `verify`               | A [hash you kept](/docs/tamper-evident#keep-a-copy-of-the-newest-hash) that must still be there |
+| `--reason`       | `erase`, `accept-late` | Why. It is recorded in the log                                        |
+| `--ignore-holds` | `erase`                | Erases even when a [legal hold](/docs/retention#legal-holds) covers the person |
+| `--format`       | `export`               | `csv` or `ndjson`                                                     |
+| `--organization`, `--from`, `--to` | `export` | Only these events                                                 |
+| `--behind-after` | `health`               | How old a waiting event may be, such as `5m`. Default: `1m`           |
+| `--json`         | `health`               | Prints JSON                                                           |
+
+With a config, the adapter, database and table names come from there. An option that says something else is an error.
+
+`mssql` works with Kysely and `guard`. On MySQL, Prisma needs [one more line](/docs/prisma#mysql-compare-keys-with-case) in its migration, which `generate` prints for you.
