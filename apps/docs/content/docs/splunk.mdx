@@ -1,0 +1,90 @@
+---
+title: Splunk
+description: Send events to Splunk through the HTTP Event Collector, with the field names its searches expect.
+icon: Search
+---
+
+`splunkSink` sends your events to Splunk with the field names of its Common Information Model (CIM), so Enterprise Security and your saved searches work on them. It is a [sink](/docs/delivery), so it needs the delivery table and a run that sends.
+
+## Send
+
+In Splunk, create a token under **Settings > Data inputs > HTTP Event Collector**, and allow it to write to your index. Then add the sink:
+
+```ts title="lib/audit.ts"
+import { splunkSink } from "opentrail/splunk";
+
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  plugins: [
+    splunkSink({
+      url: "https://splunk.acme.com:8088",
+      token: process.env.SPLUNK_HEC_TOKEN,
+      index: "audit",
+    }),
+  ],
+});
+```
+
+On Splunk Cloud the address is usually `https://http-inputs-<your stack>.splunkcloud.com`.
+
+## What Splunk gets
+
+```json
+{
+  "time": 1797156000.123,
+  "source": "opentrail",
+  "sourcetype": "opentrail:audit",
+  "index": "audit",
+  "event": {
+    "message": "invoice.updated by user user_1 on invoice inv_12",
+    "action": "updated",
+    "status": "success",
+    "user": "user_1",
+    "src": "192.0.2.4",
+    "object": "INV-12",
+    "object_id": "inv_12",
+    "object_category": "invoice",
+    "opentrail": { "id": "0193b1f2-7c00-7000-8000-000000000001", "action": "invoice.updated" }
+  }
+}
+```
+
+- `action` is Splunk's word for it: `created`, `read`, `updated` or `deleted`. An action such as `invoice.paid` has none, so search for `opentrail.action="invoice.paid"`.
+- `user` is the person: the user, or the user an agent or admin acted for. A system or an API key has none.
+- `opentrail` holds the whole event, shortened here.
+
+## Options
+
+| Option                         | Default                  | What it does                                                        |
+| ------------------------------ | ------------------------ | ------------------------------------------------------------------- |
+| `url`                          | Required                 | Your collector's address                                            |
+| `token`                        | Required                 | The collector's token                                               |
+| `index`                        | The token's index        | The index to write to                                               |
+| `source`, `sourcetype`, `host` | `"opentrail"`, `"opentrail:audit"`, none | The event's own. With a `format`, `sourcetype` is `"opentrail:ocsf"` or `"opentrail:cloudevents"` |
+| `fields`                       |                          | Indexed fields for fast `tstats` searches: an object, or a function of the event |
+| `format`                       | Opentrail's JSON         | [`ocsf()` or `cloudEvents()`](/docs/formats). It is then the whole `event`, without the CIM fields |
+| `startFrom`                    | `"beginning"`            | `"now"` leaves out the events stored before you added the sink      |
+| `ack`                          | Off                      | Waits until Splunk has [indexed the events](#wait-until-splunk-has-indexed-them) |
+| `batchSize`, `maxBytes`        | `1000`, `1000000`        | Events in one batch, and bytes in one request                       |
+| `onRejected`                   | `"stop"`                 | `"skip"` goes past an event that is [refused for good](/docs/delivery#refused-events) |
+
+Everything sent counts toward your Splunk license. If you have a long history, start from `"now"` and keep the rest in [S3](/docs/s3).
+
+## Wait until Splunk has indexed them
+
+By default a batch counts as sent once Splunk has received it. With `ack`, it counts only once Splunk has indexed it, so a crash inside Splunk can't lose it. Turn on **Enable indexer acknowledgement** for the token first:
+
+```ts
+splunkSink({ url, token, ack: true });
+
+// Or wait longer, and ask less often
+splunkSink({ url, token, ack: { timeout: "2m", interval: "2s" } });
+```
+
+A batch that isn't confirmed in time (1 minute by default) is sent again, so Splunk may get it twice. Behind a load balancer of your own, turn on sticky sessions with a cookie: only the indexer that took a request can confirm it.
+
+## Details
+
+- **Your own certificate:** Splunk Enterprise uses one that Node doesn't trust. Set `NODE_EXTRA_CA_CERTS=/path/to/splunk-ca.pem`, or pass your own `fetch`. Don't turn off certificate checks: the token travels with every request.
+- **Errors** repeat what Splunk said, such as `Invalid token (code 4)` or `Incorrect index (code 7)`.
+- **Tested** against a stand-in for the HTTP Event Collector, not yet against Splunk itself.

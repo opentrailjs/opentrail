@@ -1,0 +1,99 @@
+---
+title: S3 archive
+description: Keep events for years in a bucket where nobody can change or delete them.
+icon: Archive
+---
+
+`s3Sink` writes your events to an S3 bucket, as files with one event per line. It is the cheapest place to keep them for years. With Object Lock on, nobody can change or delete them there, not even a database admin. It is a [sink](/docs/delivery), so it needs the delivery table and a run that sends.
+
+## Send
+
+```ts title="lib/audit.ts"
+import { s3Sink } from "opentrail/s3";
+
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  plugins: [
+    s3Sink({
+      bucket: "acme-audit-archive",
+      region: "eu-west-1",
+      credentials: {
+        accessKeyId: process.env.AWS_ACCESS_KEY_ID,
+        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
+      },
+      objectLock: { mode: "COMPLIANCE", retain: "400d" },
+    }),
+  ],
+});
+```
+
+You don't need the AWS SDK. Files are named by the day of their first event: `opentrail/events/2026/12/23/<first id>_<last id>.ndjson`.
+
+### Other S3 services
+
+```ts
+// Cloudflare R2
+s3Sink({
+  bucket,
+  region: "auto",
+  endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
+  credentials,
+});
+
+// MinIO
+s3Sink({ bucket, region: "us-east-1", endpoint: "http://localhost:9000", credentials });
+```
+
+## Object Lock
+
+Turn on Object Lock for the bucket first. Each file is then locked until `retain` has passed:
+
+- `COMPLIANCE`: nobody can change or delete it before then, not even the account's root user. Use it for logs you must keep.
+- `GOVERNANCE`: someone with the `s3:BypassGovernanceRetention` permission can. Use it while you test.
+
+Match `retain` to your [retention](/docs/retention) setting. `audit.prune()` removes old events from your database, and the archive keeps them as long as you need.
+
+## Checkpoints in S3
+
+With [checkpoints](/docs/tamper-evident) on, copy each new one to the same locked bucket. Someone who can rewrite both your events and your checkpoints still can't rewrite this copy:
+
+```ts title="jobs/checkpoint.ts"
+import { archiveCheckpoints } from "opentrail/s3";
+
+const { created } = await audit.checkpoint();
+await archiveCheckpoints(created, {
+  bucket: "acme-audit-archive",
+  region: "eu-west-1",
+  credentials,
+  objectLock: { mode: "COMPLIANCE", retain: "400d" },
+});
+```
+
+To check your log against the bucket, take the hash from the newest file's name, `opentrail/checkpoints/<number>_<hash>.json`, and pass it to `verify`:
+
+<Run command="opentrail verify --expect 3q2-7wX..." />
+
+It fails when your database no longer has that checkpoint, so a log that was changed and signed again doesn't pass.
+
+## Options
+
+| Option           | Default                | What it does                                                             |
+| ---------------- | ---------------------- | ------------------------------------------------------------------------ |
+| `bucket`         | Required               | The bucket                                                               |
+| `region`         | Required               | Its region. `"auto"` for R2                                              |
+| `credentials`    | Required               | Access keys, or a function that returns them, for keys that expire       |
+| `objectLock`     |                        | `{ mode, retain }`: locks each file for this long                        |
+| `endpoint`       | Amazon S3              | Another service that speaks S3                                           |
+| `forcePathStyle` | `true` with `endpoint` | Puts the bucket in the path instead of the host name                     |
+| `prefix`         | `"opentrail/"`         | Put before every file name                                               |
+| `format`         | Opentrail's JSON       | [`ocsf()` or `cloudEvents()`](/docs/formats)                             |
+| `batchSize`      | `1000`                 | Events in one file                                                       |
+| `maxWait`        | `"5m"`                 | Holds a smaller batch until its oldest event is this old, so a quiet time doesn't make many tiny files. `0` writes at once |
+
+## Details
+
+- **A batch sent again** goes to the same name with the same events. One that [committed late](/docs/delivery#at-least-once) goes in the next file.
+- **Every upload has a SHA-256 checksum,** so S3 refuses one that arrived changed.
+- **It runs** in Node, Bun, Deno and Cloudflare Workers, and in Amazon's China regions.
+- **`archiveCheckpoints`** writes each checkpoint once. One with the same number and another hash gets a file of its own beside it.
+- **Tested** against MinIO with Object Lock, including that a locked file can't be deleted.

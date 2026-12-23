@@ -1,0 +1,83 @@
+---
+title: Webhook
+description: Send events to any URL, signed so the receiver can check they are yours.
+icon: Webhook
+---
+
+`webhookSink` sends your events to a URL as JSON. It is a [sink](/docs/delivery), so it needs the delivery table and a run that sends.
+
+## Send
+
+Make a secret, and put it in the environment of both sides as `OPENTRAIL_WEBHOOK_SECRET`:
+
+```ts
+import { generateWebhookSecret } from "opentrail/webhook";
+
+console.log(generateWebhookSecret()); // whsec_...
+```
+
+```ts title="lib/audit.ts"
+import { webhookSink } from "opentrail/webhook";
+
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  plugins: [
+    webhookSink({
+      url: "https://siem.example.com/opentrail",
+      secret: process.env.OPENTRAIL_WEBHOOK_SECRET,
+    }),
+  ],
+});
+```
+
+Each request is a POST with `{ "events": [...] }`, oldest first. Any answer other than 2xx is a failure, and the batch is [sent again](/docs/delivery#when-a-receiver-is-down).
+
+## Receive
+
+`verifyWebhook` checks the signature. Give it the body as text, before you parse it:
+
+```ts title="receiver.ts"
+import { verifyWebhook } from "opentrail/webhook";
+
+export async function POST(request: Request) {
+  const payload = await verifyWebhook(await request.text(), request.headers, {
+    secret: process.env.OPENTRAIL_WEBHOOK_SECRET,
+  });
+  if (!payload) return new Response("Bad signature", { status: 401 });
+
+  for (const event of payload.events) {
+    if (await alreadyStored(event.id)) continue; // an event can arrive twice
+    await store(event);
+  }
+  return new Response(null, { status: 204 });
+}
+```
+
+It gives `null` for a wrong signature, and for a request signed more than 5 minutes ago or ahead. The requests follow [Standard Webhooks](https://www.standardwebhooks.com), so a receiver in another language can use any library for it.
+
+## Change the secret
+
+1. Give the sink both, the old one first: `secret: [old, new]`. It signs with each.
+2. Move every receiver to the new one.
+3. Take the old one off the sink.
+
+## Options
+
+| Option       | Default       | What it does                                                             |
+| ------------ | ------------- | ------------------------------------------------------------------------ |
+| `url`        | Required      | Where to send                                                            |
+| `secret`     |               | Signs each request. `whsec_` and at least 24 bytes in base64, or a list  |
+| `id`         | `"webhook"`   | The sink's name. Give each webhook its own                               |
+| `headers`    |               | Extra headers, or a function that returns them                           |
+| `batchSize`  | `100`         | Events in one request                                                    |
+| `timeout`    | `"10s"`       | Gives up on a request after this long                                    |
+| `startFrom`  | `"beginning"` | `"now"` leaves out the events stored before you added the sink           |
+| `format`     | Opentrail's JSON | [`ocsf()` or `cloudEvents()`](/docs/formats)                          |
+| `retry`      | `1s` to `5m`  | Waits between tries: `{ base, max }`                                     |
+| `onRejected` | `"stop"`      | `"skip"` goes past an event that is [refused for good](/docs/delivery#refused-events) |
+
+## Details
+
+- **Headers:** `webhook-id` stays the same when a batch is sent again. `webhook-timestamp` and `webhook-signature` are the signature's, and `opentrail-attempt` is the number of the try. Your own `headers` can't replace these.
+- **With `cloudEvents()`**, the body is a bare JSON array sent as `application/cloudevents-batch+json`, as Azure Event Grid and Knative take it. `verifyWebhook` reads both.
+- **`verifyWebhook` returns** `{ id, events }`, where `id` is the `webhook-id`. In Node, pass `req.headers`.
