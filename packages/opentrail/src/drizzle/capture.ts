@@ -59,7 +59,7 @@ export interface WithAuditOptions {
   /**
    * Outside `db.transaction()`, Opentrail runs each update, delete and upsert
    * it records in a transaction of its own. It locks the rows before reading
-   * them (`FOR UPDATE` on Postgres and MySQL), so the event shows that
+   * them (as the statement does, on Postgres and MySQL), so the event shows that
    * statement and nothing else, and the event commits or rolls back with it.
    * Default true. `false` turns it off: the rows aren't locked, and the event
    * is written after the change. Synchronous SQLite drivers (better-sqlite3,
@@ -435,31 +435,46 @@ function* emit(info: TableInfo, events: LogInput<AnyDrizzle, string>[]): Capture
   if (events.length > 0) yield { info, events };
 }
 
+type Lock = "update" | "no key update";
+
+/**
+ * The lock for rows a statement is about to change: the one the statement
+ * takes itself, never more. On Postgres an update that leaves a row's keys
+ * alone lets other transactions add rows that point at it. `FOR UPDATE` would
+ * hold those back, and two transactions that each add a row and then update
+ * its parent would deadlock. MySQL has only `FOR UPDATE`.
+ */
+function lockFor(
+  shared: Shared,
+  table: Pick<TableInfo, "pk" | "unique">,
+  verb: Verb,
+  changed: Iterable<string>,
+  refs: Reference[] = [],
+): Lock {
+  if (shared.provider !== "pg" || verb === "deleted" || refs.length > 0) return "update";
+  const keys = new Set([table.pk, ...table.unique].flat().map((c) => c.key));
+  return [...changed].some((key) => keys.has(key)) ? "update" : "no key update";
+}
+
 function* selectRows(
   shared: Shared,
   scope: Scope,
   table: Table,
   where: SQL | undefined,
-  opts: { limit?: number; orderBy?: unknown[]; lock?: boolean } = {},
+  opts: { limit?: number; orderBy?: unknown[]; lock?: Lock | undefined } = {},
 ): Capture<Row[]> {
   let q = scope.raw.select().from(table);
   if (where) q = q.where(where);
   if (opts.orderBy && opts.orderBy.length > 0) q = q.orderBy(...opts.orderBy);
   if (opts.limit !== undefined) q = q.limit(opts.limit);
-  if (opts.lock && scope.inTx && shared.provider !== "sqlite") q = q.for("update");
+  if (opts.lock && scope.inTx && shared.provider !== "sqlite") q = q.for(opts.lock);
   return (yield { read: q }) as Row[];
 }
 
-function* rowsByPk(
-  shared: Shared,
-  scope: Scope,
-  info: TableInfo,
-  keys: unknown[][],
-  lock = false,
-): Capture<Map<string, Row>> {
+function* rowsByPk(shared: Shared, scope: Scope, info: TableInfo, keys: unknown[][]): Capture<Map<string, Row>> {
   const map = new Map<string, Row>();
   if (keys.length === 0) return map;
-  const rows = yield* selectRows(shared, scope, info.table, pkFilter(info, keys), { lock });
+  const rows = yield* selectRows(shared, scope, info.table, pkFilter(info, keys));
   for (const row of rows) map.set(pkString(pkValues(info, row)), row);
   return map;
 }
@@ -643,7 +658,13 @@ function* readCascade(
         const keys = distinctKeys(parents, ref.referenced);
         if (keys.length === 0) continue;
         const where = keyFilter(ref.columns, keys);
-        const found = yield* selectRows(shared, scope, ref.table, where, { limit: shared.maxRows + 1, lock: true });
+        const lock = lockFor(
+          shared,
+          child ?? keyColumns(shared, ref.table),
+          verb,
+          ref.columns.map((c) => c.key),
+        );
+        const found = yield* selectRows(shared, scope, ref.table, where, { limit: shared.maxRows + 1, lock });
         if (found.length > shared.maxRows) {
           if (child) {
             const [counted] = (yield { read: scope.raw.select({ n: count() }).from(ref.table).where(where) }) as {
@@ -756,7 +777,8 @@ function* captureChange(
     return yield* sumUp("uses a join or a WITH clause");
   }
   const limit = Math.min(typeof cfg.limit === "number" ? cfg.limit : Number.POSITIVE_INFINITY, shared.maxRows + 1);
-  const before = yield* selectRows(shared, scope, info.table, where, { limit, orderBy: cfg.orderBy, lock: true });
+  const lock = lockFor(shared, info, verb, Object.keys(cfg.set ?? {}), refs);
+  const before = yield* selectRows(shared, scope, info.table, where, { limit, orderBy: cfg.orderBy, lock });
   if (before.length > shared.maxRows) return yield* sumUp(`more than ${shared.maxRows} rows`);
   const cascade =
     before.length > 0 && refs.length > 0 ? yield* readCascade(shared, scope, kind, before, refs) : undefined;
@@ -1024,8 +1046,10 @@ function* captureInsert(shared: Shared, scope: Scope, info: TableInfo, builder: 
         if (given.every((g) => g.known)) matches.push(and(...given.map((g) => eq(g.column, g.value))) as SQL);
       }
     }
-    const beforeRows =
-      matches.length > 0 ? yield* selectRows(shared, scope, info.table, or(...matches), { lock: true }) : [];
+    // An insert that leaves the rows it conflicts with alone (`onConflictDoNothing`, `ignore`) locks none of them.
+    const set: Set<string> | undefined = cfg[UPSERT_SET];
+    const lock = set && lockFor(shared, info, "updated", set, refs);
+    const beforeRows = matches.length > 0 ? yield* selectRows(shared, scope, info.table, or(...matches), { lock }) : [];
     const before = new Map(beforeRows.map((r) => [pkString(pkValues(info, r)), r]));
     const cascade =
       beforeRows.length > 0 && refs.length > 0
@@ -1498,7 +1522,7 @@ function wrapWith(shared: Shared, holder: object, scope: Scope): object {
  * change and the event share a transaction, so they commit or roll back
  * together: the app's `db.transaction()`, or outside one, a transaction
  * Opentrail opens (see `transaction`). On Postgres and MySQL the rows are
- * locked with `FOR UPDATE` as they are read.
+ * locked as they are read, as the statement itself locks them.
  *
  * Prepared statements are recorded too: each run reads the rows with the
  * placeholder values it was given.

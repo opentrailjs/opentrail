@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { generatePrismaModel, modelNameFor } from "../../src/prisma/generate";
-import { backField, readModelKeys, readRelationFields, readRelations } from "../../src/prisma/schema";
+import { backField, readKeyFields, readModelKeys, readRelationFields, readRelations } from "../../src/prisma/schema";
 
 // The generated model is also the one the adapter tests run against: test/setup/prepare.ts
 // puts it in each test schema and creates the tables from it with `prisma migrate diff`.
@@ -72,6 +72,16 @@ model Loose {
     expect(readModelKeys(schema, "Customer")).toEqual({ id: ["email"], table: "Customer" });
     expect(readModelKeys(schema, "Pair")).toEqual({ id: ["a", "b"], table: "Pair" });
     expect(readModelKeys(schema, "Loose")).toEqual({ id: [], table: "Loose" });
+  });
+
+  it("finds every field that is in a key", () => {
+    expect([...readKeyFields(schema, "Invoice")]).toEqual(["id", "number"]);
+    expect([...readKeyFields(schema, "LineItem")]).toEqual(["invoiceId", "lineNo"]);
+    expect([...readKeyFields(schema, "Pair")]).toEqual(["a", "b"]);
+    expect([...readKeyFields(schema, "Loose")]).toEqual([]);
+    const named =
+      'model Seat {\n  id Int @id\n  row Int\n  no Int\n  @@unique(name: "place", fields: [row, no(sort: Desc)])\n}';
+    expect([...readKeyFields(named, "Seat")]).toEqual(["id", "row", "no"]);
   });
 
   it("ignores models in comments and missing models", () => {

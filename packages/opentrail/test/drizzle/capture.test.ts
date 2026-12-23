@@ -835,6 +835,7 @@ for (const target of testDatabases) {
       let rdb: RacingDb | undefined;
       beforeAll(async () => {
         rdb = await racingDb(target.name);
+        if (rdb && provider === "pg") await tdb.createTables(cascadeSchema("pg"));
       });
       afterAll(async () => {
         await rdb?.close();
@@ -910,6 +911,79 @@ for (const target of testDatabases) {
           expect(events[1]?.metadata).toMatchObject({ summary: true, rows: 1 });
         });
       }
+
+      describe.skipIf(provider !== "pg")("rows that point at the row", () => {
+        const c = cascadeSchema("pg") as Any;
+        const teams = { teams: true, members: true } as const;
+        const t1 = eq(c.teams.id, "t1");
+        const addMember = (db: Any, id: string) => db.insert(c.members).values({ id, teamId: "t1", name: "Sara" });
+        const captured = (r: RacingDb) => withAudit(r.db, audit, { tables: teams, schema: c });
+        const readyTeams = async (skip: () => void): Promise<RacingDb> => {
+          if (!rdb) skip();
+          await tdb.truncate(Object.values(c));
+          await raw.insert(c.teams).values({ id: "t1", code: "red", name: "Red" });
+          return rdb as RacingDb;
+        };
+
+        it("doesn't deadlock two transactions that each add a row and then update its parent", async ({ skip }) => {
+          const cdb = captured(await readyTeams(skip));
+          let added = 0;
+          let bothAdded = () => {};
+          const both = new Promise<void>((resolve) => (bothAdded = resolve));
+          const join = (id: string) =>
+            cdb.transaction(async (tx: Any) => {
+              await addMember(tx, id);
+              if (++added === 2) bothAdded();
+              await both;
+              await tx
+                .update(c.teams)
+                .set({ name: `Red, joined by ${id}` })
+                .where(t1);
+            });
+          await Promise.all([join("m1"), join("m2")]);
+          expect((await all()).map((e) => `${e.action} ${e.target?.id}`).sort()).toEqual([
+            "member.created m1",
+            "member.created m2",
+            "team.updated t1",
+            "team.updated t1",
+          ]);
+        });
+
+        it("lets another transaction add one while the row's name changes, and an upsert's", async ({ skip }) => {
+          const r = await readyTeams(skip);
+          const cdb = captured(r);
+          const update = r.arm("teams", () => addMember(raw, "m1"));
+          await cdb.update(c.teams).set({ name: "Crimson" }).where(t1);
+          expect(update.blocked).toBe(false);
+          const upsert = r.arm("teams", () => addMember(raw, "m2"));
+          await cdb
+            .insert(c.teams)
+            .values({ id: "t1", code: "red", name: "Scarlet" })
+            .onConflictDoUpdate({ target: c.teams.id, set: { name: "Scarlet" } });
+          expect(upsert.blocked).toBe(false);
+        });
+
+        it("holds them back while the row's key changes or it is deleted", async ({ skip }) => {
+          const r = await readyTeams(skip);
+          const cdb = captured(r);
+          const update = r.arm("teams", () => addMember(raw, "m1"));
+          await cdb.update(c.teams).set({ code: "crimson" }).where(t1);
+          expect(await update.other).toBe("done");
+          expect(update.blocked).toBe(true);
+          const remove = r.arm("teams", () => addMember(raw, "m2"));
+          await cdb.delete(c.teams).where(t1);
+          expect(await remove.other).toBeInstanceOf(Error);
+          expect(remove.blocked).toBe(true);
+        });
+
+        it("locks nothing for an insert that leaves existing rows alone", async ({ skip }) => {
+          const r = await readyTeams(skip);
+          const race = r.arm("teams", () => raw.update(c.teams).set({ name: "Crimson" }).where(t1));
+          await captured(r).insert(c.teams).values({ id: "t1", code: "red", name: "Red" }).onConflictDoNothing();
+          expect(await race.other).toBe("done");
+          expect(race.blocked).toBe(false);
+        });
+      });
 
       it("locks the row a prepared update reads, outside a transaction", async ({ skip }) => {
         const r = await ready(skip);
