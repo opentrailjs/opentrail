@@ -139,13 +139,19 @@ A hold counts at once, also for a `prune()` that is running: it reads the holds 
 
 A hold also stops [`erase()`](/docs/personal-data) for a person whose events it covers.
 
-Placing and releasing a hold logs `legal_hold.placed` and `legal_hold.released` events, with the actor from the current context. A released hold stays in the table, with who released it and when. These actions work with `strictActions` without being declared.
+Placing and releasing a hold logs `legal_hold.placed` and `legal_hold.released` events, with the actor from the current context and what the hold covers. A released hold stays in the table, with who released it and when. These actions work with `strictActions` without being declared.
+
+### When someone edits the hold table
+
+The log is the record of every hold, so nobody can end one quietly in the database. Before `prune()` or `erase()` removes anything, it compares the hold table with the `legal_hold.placed` and `legal_hold.released` events. When a hold was deleted, changed or ended without a release in the log, `prune()` removes nothing and returns `problem.kind: "hold"` with the hold's id, and `erase()` throws `LEGAL_HOLD`.
+
+Find out what happened. If the hold still counts, place it again. Then call `release()` with the old id, which logs who ended it, and the next run goes on.
 
 ## With checkpoints and the guard
 
 Retention and the tamper-evident log are built to work together:
 
-- **The guard** lets `DELETE` through only for events older than `keep`. Newer events, `UPDATE` and `TRUNCATE` stay blocked. This works on Postgres, MySQL, SQLite and SQL Server. Write the guard again after turning on retention, and again whenever you change `keep`:
+- **The guard** lets `DELETE` through only for events older than `keep`. Newer events, `UPDATE` and `TRUNCATE` stay blocked. A legal hold can be released, but not changed or deleted. This works on Postgres, MySQL, SQLite and SQL Server. Write the guard again after turning on retention, and again whenever you change `keep`:
 
   <Run command="opentrail guard" />
 
@@ -158,7 +164,7 @@ Verified 42 checkpoints and 23,666 events.
 
 `audit.verify()` also returns `removed`, the number of events retention removed. A changed or forged record fails with `problem.kind: "retention"`.
 
-The guard doesn't know about legal holds, so someone with database access could still delete a held event. `opentrail verify` catches that, because the signed record says the event was kept.
+The guard lets any event older than `keep` go, a held one too, so someone with database access could still delete it. `opentrail verify` catches that, because the signed record says the event was kept.
 
 ## Export
 

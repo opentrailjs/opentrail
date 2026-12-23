@@ -1494,9 +1494,21 @@ async function runInSyncTransaction<T>(
 }
 
 /**
+ * Whether an error says the driver has no transactions, as Drizzle's HTTP and
+ * proxy drivers and D1 do: "No transactions support in neon-http driver". A
+ * busy pool or a lost connection says something else. The message of a
+ * failed query holds its SQL, so its cause is read instead.
+ */
+function hasNoTransactions(error: unknown): boolean {
+  const { query, cause } = (error ?? {}) as { query?: unknown; cause?: unknown };
+  const reason = query !== undefined && cause !== undefined ? cause : error;
+  return /transaction/i.test(String((reason as { message?: unknown } | null)?.message ?? ""));
+}
+
+/**
  * Runs `fn` in a transaction of its own. A driver without interactive
- * transactions throws before `fn` starts: then `fallback` runs, as before,
- * with one warning.
+ * transactions says so before `fn` starts: then `fallback` runs, with one
+ * warning. Any other error is thrown, and nothing was changed.
  */
 async function inOwnTransaction<T>(
   shared: Shared,
@@ -1515,7 +1527,7 @@ async function inOwnTransaction<T>(
       shared.provider === "mysql" ? { isolationLevel: "read committed" } : undefined,
     );
   } catch (error) {
-    if (started) throw error;
+    if (started || !hasNoTransactions(error)) throw error;
     if (!shared.warnedNoTransaction) {
       shared.warnedNoTransaction = true;
       (shared.audit.options.logger ?? console).warn(
@@ -1592,6 +1604,16 @@ function wrapBuilder(
       const value = Reflect.get(target, prop, target);
       const built = typeof target === "object" && "config" in target;
       if (built && typeof value === "function") {
+        // Another query asks for this one's SQL, to run it as a part of itself: db.$with("x").as(write), or sql`${write}`.
+        if (prop === "getSQL" && records(target)) {
+          return () => {
+            throw new OpentrailError(
+              "CONFIG",
+              `A change to "${info.name}" inside another query, such as db.$with(), can't be recorded. ` +
+                "Run it on its own, with the other query in the same db.transaction().",
+            );
+          };
+        }
         if (prop === "then") {
           return (onFulfilled?: AnyDrizzle, onRejected?: AnyDrizzle) =>
             capture(target, () => new Promise((resolve, reject) => value.call(target, resolve, reject))).then(
@@ -1741,8 +1763,9 @@ function wrapWith(shared: Shared, holder: object, scope: Scope): object {
  * tables (`ON DELETE CASCADE`, `SET NULL`, `ON UPDATE CASCADE`) are recorded
  * as well, with `metadata.cascadeFrom` naming the table the statement was on.
  *
- * Not recorded: raw SQL (`db.execute`), `db.batch()`, migrations and
- * changes made outside the app.
+ * Not recorded: raw SQL (`db.execute`), migrations and changes made outside
+ * the app. A captured write in `db.batch()`, or inside another query
+ * (`db.$with()`), throws.
  */
 export function withAudit<TDb extends object>(db: TDb, audit: Opentrail<AnyDrizzle>, options: WithAuditOptions): TDb {
   const maxRows = options.maxRows ?? 100;

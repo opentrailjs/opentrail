@@ -1,4 +1,4 @@
-import { eq, inArray, sql } from "drizzle-orm";
+import { DrizzleQueryError, eq, inArray, sql } from "drizzle-orm";
 import * as pg from "drizzle-orm/pg-core";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { drizzleAdapter, withAudit } from "../../src/drizzle/index";
@@ -514,6 +514,41 @@ for (const target of testDatabases) {
         expect(warn.mock.calls.filter(([m]) => String(m).includes("no transactions"))).toHaveLength(1);
       });
 
+      it("throws when a transaction can't start, instead of going on without one", async ({ skip }) => {
+        if (tdb.syncTransactions) skip();
+        await raw.insert(schema.invoices).values({ id: "inv_a", ...newInvoice() });
+        const failing = (error: Error) =>
+          new Proxy(raw, {
+            get(t, prop) {
+              if (prop === "transaction") return async () => Promise.reject(error);
+              const value = Reflect.get(t, prop, t);
+              return typeof value === "function" ? value.bind(t) : value;
+            },
+          });
+        const byId = eq(schema.invoices.id, "inv_a");
+        const set = { amount: 110 };
+        // A busy pool. Drizzle's own message holds the query, which says "transaction" on MySQL.
+        const busy = new DrizzleQueryError(
+          "start transaction",
+          [],
+          new Error("timeout exceeded when trying to connect"),
+        );
+        const cdb = withAudit(failing(busy), audit, { tables: { invoices: true } });
+        await expect(cdb.update(schema.invoices).set(set).where(byId)).rejects.toBe(busy);
+        expect((await raw.select().from(schema.invoices))[0]).toMatchObject({ amount: 100 });
+        expect(await all()).toHaveLength(0);
+        expect(warn).not.toHaveBeenCalled();
+        // As Cloudflare D1 refuses it.
+        const d1 = new DrizzleQueryError(
+          "begin",
+          [],
+          new Error("D1_ERROR: To execute a transaction, please use the API"),
+        );
+        const ddb = withAudit(failing(d1), audit, { tables: { invoices: true } });
+        await ddb.update(schema.invoices).set(set).where(byId);
+        expect((await all()).map((e) => e.changes?.amount)).toEqual([{ before: 100, after: 110 }]);
+      });
+
       it("captures writes in nested transactions", async ({ skip }) => {
         if (tdb.syncTransactions) skip();
         await db.transaction(async (tx: Any) => {
@@ -523,6 +558,20 @@ for (const target of testDatabases) {
         });
         expect((await all()).map((e) => e.action)).toEqual(["invoice.created"]);
       });
+    });
+
+    it("refuses a write inside another query, which it can't record", async () => {
+      await raw.insert(schema.invoices).values({ id: "inv_a", ...newInvoice() });
+      const byId = eq(schema.invoices.id, "inv_a");
+      const update = () => db.update(schema.invoices).set({ amount: 999 }).where(byId);
+      const refused = /change to "invoices" inside another query/;
+      expect(() => db.$with("changed").as(update())).toThrow(refused);
+      expect(() => sql`explain ${update()}`.getSQL().toQuery(raw.dialect)).toThrow(refused);
+      expect(await raw.select().from(schema.invoices)).toMatchObject([{ amount: 100 }]);
+      // Its SQL can still be read, and other queries go in as before.
+      expect(update().toSQL().sql).toMatch(/update/i);
+      const cheap = db.$with("cheap").as(raw.select().from(schema.invoices));
+      expect(await db.with(cheap).select().from(cheap)).toHaveLength(1);
     });
 
     it("warns instead of throwing when the event write fails outside a transaction", async () => {

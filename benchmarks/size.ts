@@ -14,10 +14,10 @@ const dist = join(dirname(fileURLToPath(import.meta.url)), "../packages/opentrai
  * fails the check: raise the budget in the same change, with the reason.
  */
 const BUDGETS: Record<string, number> = {
-  index: 43,
-  drizzle: 64,
-  prisma: 64,
-  "better-auth": 55,
+  index: 47,
+  drizzle: 70,
+  prisma: 70,
+  "better-auth": 58,
   "better-auth-client": 1,
   client: 4,
   react: 10,
@@ -30,7 +30,7 @@ const BUDGETS: Record<string, number> = {
   datadog: 5,
   metrics: 2,
   splunk: 6,
-  kysely: 50,
+  kysely: 54,
   express: 6,
   node: 5,
   fastify: 11,
