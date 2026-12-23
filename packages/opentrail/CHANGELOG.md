@@ -1,5 +1,12 @@
 # opentrail
 
+## 0.1.1
+
+### Patch Changes
+
+- 96af41c: `withAudit` records in a Drizzle transaction it wraps. Wrapping a transaction the app opened, `withAudit(tx, audit, options)`, wrote each event on another connection: a rolled-back change kept its event, and on a database with one connection, such as PGlite or SQLite, the write waited on the transaction's lock or was lost. The events now go in that transaction and roll back with it, as they do in `auditedDb.transaction()`.
+- a651c44: `withContext` keeps the context for a query the callback returns without awaiting it, such as `() => db.update(...)` with Drizzle or `() => prisma.invoice.update(...)` with Prisma. Those queries run only when awaited, which happened after `withContext` had returned, so their events were recorded without the actor or organization. They are now awaited inside the context, and `withContext` returns a promise of their result.
+
 ## 0.1.0
 
 ### Minor Changes
