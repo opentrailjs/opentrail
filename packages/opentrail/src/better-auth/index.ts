@@ -1,6 +1,7 @@
 import type { BetterAuthPlugin } from "better-auth";
 import { createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { type Actor, type Authorize, defineActions, headersContext, OpentrailError, parseTraceparent } from "../index";
+import { type NodeHeaders, nodeHeaders } from "../node-headers";
 import { cleanIp, inIpRange, ipBytes, ipRange } from "../request";
 import {
   checkRoles,
@@ -1224,8 +1225,8 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
   } satisfies BetterAuthPlugin;
 }
 
-/** Anything that carries the request: a `Request`, or a Hono context. */
-type RequestSource = Request | { req: { raw: Request } };
+/** Anything that carries the request: a `Request`, a Hono context, or the request of Express, Fastify or Node. */
+type RequestSource = Request | { req: { raw: Request } } | { headers: NodeHeaders };
 
 /** The part of a Better Auth instance `betterAuthContext` uses. */
 export interface SessionReader {
@@ -1237,23 +1238,23 @@ export interface SessionReader {
 
 /**
  * Fills the Opentrail actor and organization from the Better Auth session, for
- * the rest of the app. Spread it into the Next.js or Hono helper:
+ * the rest of the app. Pass it to your framework's helper:
  *
  * ```ts
- * export const POST = withOpentrail(audit, handler, betterAuthContext(auth));
- * app.use(opentrailHono(audit, betterAuthContext(auth)));
+ * export const POST = withOpentrail(audit, handler, betterAuthContext(auth)); // Next.js
+ * app.use(opentrailHono(audit, betterAuthContext(auth))); // and Express, Fastify and NestJS
  * ```
  *
  * The session is read once per request.
  */
 export function betterAuthContext(auth: SessionReader) {
-  const cache = new WeakMap<Request, Promise<SessionLike | null>>();
+  const cache = new WeakMap<object, Promise<SessionLike | null>>();
   function read(input: RequestSource): Promise<SessionLike | null> {
-    const request = input instanceof Request ? input : input.req.raw;
+    const request = "headers" in input ? input : input.req.raw;
     let pendingSession = cache.get(request);
     if (!pendingSession) {
       pendingSession = auth.api
-        .getSession({ headers: request.headers })
+        .getSession({ headers: request.headers instanceof Headers ? request.headers : nodeHeaders(request.headers) })
         .then((s: SessionLike | null) => (s?.user ? s : null));
       cache.set(request, pendingSession);
     }

@@ -1,7 +1,11 @@
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
 import { type BetterAuthOptions, betterAuth } from "better-auth";
 import { memoryAdapter as authMemoryAdapter } from "better-auth/adapters/memory";
 import { organization, twoFactor } from "better-auth/plugins";
 import { getTestInstance } from "better-auth/test";
+import express from "express";
+import Fastify from "fastify";
 import { describe, expect, it, vi } from "vitest";
 import {
   type AuthAction,
@@ -12,6 +16,8 @@ import {
   opentrailAudit,
   ownActivity,
 } from "../../src/better-auth";
+import { opentrailExpress } from "../../src/express";
+import { opentrailFastify } from "../../src/fastify";
 import { type AuditEvent, defineActions, memoryAdapter, opentrail } from "../../src/index";
 
 const PASSWORD = "correct horse battery staple";
@@ -564,6 +570,35 @@ describe("betterAuthContext", () => {
     const anonymous = new Request("https://app.example/api/invoices");
     expect(await helpers.getActor(anonymous)).toBeUndefined();
     expect(await helpers.getOrganizationId(anonymous)).toBeUndefined();
+  });
+
+  it("reads the session in Express and Fastify too", async () => {
+    const t = await setup();
+    await t.signUp("abebe@example.com", "Abebe");
+    const { user, headers } = await t.signIn("abebe@example.com");
+    const org = await t.auth.api.createOrganization({ body: { name: "Acme", slug: "acme" }, headers });
+    await t.auth.api.setActiveOrganization({ body: { organizationId: org?.id }, headers });
+    const audit = opentrail({ database: memoryAdapter() });
+    const getSession = vi.spyOn(t.auth.api, "getSession");
+    const cookie = headers.get("cookie") as string;
+    const expected = { actor: { type: "user", id: user.id, name: "Abebe" }, organizationId: org?.id };
+
+    const app = express();
+    app.use(opentrailExpress(audit, betterAuthContext(t.auth)));
+    app.get("/", async (_req, res) => void res.json(await audit.log({ action: "invoice.updated" })));
+    const server = app.listen(0);
+    await once(server, "listening");
+    const res = await fetch(`http://localhost:${(server.address() as AddressInfo).port}/`, { headers: { cookie } });
+    expect(await res.json()).toMatchObject(expected);
+    expect(getSession).toHaveBeenCalledTimes(1);
+    server.close();
+
+    const fast = Fastify();
+    await fast.register(opentrailFastify(audit, betterAuthContext(t.auth)));
+    fast.get("/", () => audit.log({ action: "invoice.updated" }));
+    expect((await fast.inject({ url: "/", headers: { cookie } })).json()).toMatchObject(expected);
+    expect(getSession).toHaveBeenCalledTimes(2);
+    await fast.close();
   });
 
   it("works with withContext, so app events get the signed-in actor", async () => {
