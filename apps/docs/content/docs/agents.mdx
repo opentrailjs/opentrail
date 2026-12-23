@@ -58,7 +58,7 @@ const result = await generateText({
 });
 ```
 
-The AI SDK's `toolCallId` is stored as `metadata.callId`. A tool written as `async function*` keeps streaming, and is logged when its stream ends. Any other record of tools with an `execute(input, options)` function works the same way.
+The AI SDK's `toolCallId` is stored as `metadata.callId`. A tool written as `async function*` keeps streaming, and is logged when its stream ends. A plain function that returns a stream, such as `(input) => report(input)`, gives the model the stream's last value, without the steps before it: write it as `async function*` to show those too. Any other record of tools with an `execute(input, options)` function works the same way.
 
 ## Any other framework
 

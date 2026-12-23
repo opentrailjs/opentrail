@@ -355,6 +355,21 @@ async function* streamToolCall<Extra>(
   }
 }
 
+/**
+ * The result of a tool that isn't an `async function*`. When it returned a
+ * stream anyway, such as `(input) => report(input)`, reads it to the end and
+ * gives its last value, which is what the AI SDK takes as the result. The call
+ * already answered with a promise by then, so the framework would send the
+ * stream itself to the model, as `{}`.
+ */
+async function lastValue(result: unknown): Promise<unknown> {
+  const value = await result;
+  if (typeof (value as AsyncIterable<unknown> | null | undefined)?.[Symbol.asyncIterator] !== "function") return value;
+  let last: unknown;
+  for await (const next of value as AsyncIterable<unknown>) last = next;
+  return last;
+}
+
 function isAsyncGeneratorFunction(fn: unknown): boolean {
   return typeof fn === "function" && fn.constructor?.name === "AsyncGeneratorFunction";
 }
@@ -432,7 +447,7 @@ export function opentrailTools<T extends Record<string, { execute?: AnyExecute }
         const run = () => execute.call(tool, input, opts);
         return streams
           ? streamToolCall(audit, call, agentOptions, hooks, run as () => AsyncIterable<unknown>)
-          : runToolCall(audit, call, agentOptions, hooks, run);
+          : runToolCall(audit, call, agentOptions, hooks, () => lastValue(run()));
       },
     };
   }
