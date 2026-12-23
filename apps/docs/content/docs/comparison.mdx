@@ -1,40 +1,46 @@
 ---
 title: Comparison
-description: How Opentrail differs from WorkOS Audit Logs, Bemi, Retraced and building it yourself.
+description: When to use Opentrail, and when WorkOS Audit Logs, Bemi, Retraced or your own table fits better.
 icon: Scale
 ---
 
-Each of these is a good choice for some teams. This page says what each one is, so you can pick.
+**Opentrail fits** when your app is in TypeScript, you want the events in your own database, and your users should be able to read them.
 
-|                        | Opentrail                                   | WorkOS Audit Logs        | Bemi                                 | Retraced                         | Build it yourself |
-| ---------------------- | ------------------------------------------- | ------------------------ | ------------------------------------ | -------------------------------- | ----------------- |
-| What it is             | A TypeScript library                        | A hosted API             | Change capture from the Postgres log | A self-hosted audit log service  | Your own code     |
-| Where events live      | Your database                               | WorkOS                   | A table in Postgres                  | Its own storage you run          | Your database     |
-| Databases              | Postgres, MySQL, SQLite, SQL Server         | Any (you send events)    | Postgres                             | Any (you send events)            | Yours             |
-| Row before and after   | Yes, through Drizzle or Prisma. With Kysely you send them | You send them | Yes, from the database log  | You send them                    | You write it      |
-| Sign-ins and teams     | Better Auth plugin                          | You send them            | No                                   | You send them                    | You write it      |
-| Feed for your users    | React feed and a log explorer               | Hosted viewer            | No                                   | Embeddable viewer                | You build it      |
-| SIEM streaming         | Datadog, Splunk, webhook, Kafka, RabbitMQ and S3, set up by you | Yes, set up by each customer | No           | No                               | You build it      |
-| License or price       | MIT, free                                   | Paid by usage            | SSPL, or Bemi Cloud                  | Apache-2.0, free                 | Your time         |
+**Something else fits better** when:
+
+- your apps are in several languages and should share one audit log: use Retraced or WorkOS;
+- each of your customers must connect their own SIEM today: use WorkOS;
+- people change the database outside your app, and you need those changes too: use Bemi.
+
+|                      | Opentrail                           | WorkOS Audit Logs     | Bemi                    | Retraced                  | Your own table |
+| -------------------- | ----------------------------------- | --------------------- | ----------------------- | ------------------------- | -------------- |
+| What it is           | A TypeScript library                | A hosted API          | Change capture from the Postgres log | A service you run | Your own code |
+| Where events live    | Your database                       | WorkOS                | A table in Postgres     | Its own storage           | Your database  |
+| Databases            | Postgres, MySQL, SQLite, SQL Server | Any (you send events) | Postgres                | Any (you send events)     | Yours          |
+| Row before and after | Yes, with Drizzle or Prisma         | You send them         | Yes, from the database log | You send them          | You write it   |
+| Sign-ins and teams   | With Better Auth                    | You send them         | No                      | You send them             | You write it   |
+| For your users       | A React feed and a log explorer     | A hosted viewer       | No                      | A viewer to embed         | You build it   |
+| To a SIEM            | Yes, set up by you                  | Yes, set up by each customer | No               | No                        | You build it   |
+| Price                | Free, MIT                           | Paid by usage         | SSPL, or Bemi Cloud     | Free, Apache-2.0          | Your time      |
 
 ## WorkOS Audit Logs
 
-A hosted API: your app sends events to WorkOS, which stores them, shows them in a viewer your customers can open, exports CSV and streams to your customers' SIEM. It has SDKs in many languages. Choose it if you sell to large companies that expect SIEM streaming today, and you're fine with events living outside your database.
+A hosted API. Your app sends events to WorkOS, which stores them, shows them in a viewer your customers can open, and streams them to your customers' SIEM. It has SDKs in many languages.
 
-Opentrail keeps events in your own database and costs nothing per event. It sends events to Datadog, Splunk, a webhook, Kafka, RabbitMQ or S3, in OCSF or CloudEvents if you like, but you set up each sink: letting each customer connect their own SIEM is on the [roadmap](/docs/roadmap). The [log explorer](/docs/explorer) lets each customer search and download their own organization's events.
+With Opentrail, the events stay in your database, next to the data they are about, and an event can be written in the same transaction as the change. It costs nothing per event. You set up each [sink](/docs/delivery) yourself: letting your customers do it is on the [roadmap](/docs/roadmap).
 
 ## Bemi
 
-Reads every change from the Postgres write-ahead log, so it catches changes made outside your app too, such as a manual SQL fix. It needs logical replication and runs extra services (Debezium, NATS and a worker), or Bemi Cloud. Its ORM packages add the user and request to each change. Postgres only.
+It reads every change from the Postgres write-ahead log, so it also sees changes made outside your app, such as a manual SQL fix. It needs logical replication and services beside your app, or Bemi Cloud.
 
-Opentrail works at the app level: no extra services and four databases, but changes made outside the app aren't recorded. It also records actions that aren't row changes, like sign-ins and exports, and ships the feed your users read.
+Opentrail works inside your app. There is nothing to run beside it, and it works on four databases, but it doesn't see changes made outside your app. It also records what isn't a row change, such as a sign-in or a download.
 
 ## Retraced
 
-An open-source audit log service you deploy yourself (Docker or Kubernetes), with Go and JavaScript clients and an embeddable viewer. Choose it if you want a separate audit service shared by apps in several languages.
+An open-source audit log service that you deploy with Docker or Kubernetes, with clients for Go and JavaScript and a viewer to embed. It fits when apps in several languages share one audit log.
 
-Opentrail runs inside your TypeScript app, with nothing to deploy.
+Opentrail is a library in your app, with nothing to deploy.
 
-## Build it yourself
+## Your own table
 
-An `audit_log` table and an insert is a good start. What usually comes next: before and after values for every write, keeping secrets out, request context, cursor paging, scoping reads to a customer, and a feed people can read. Opentrail is that work, tested on Postgres, MySQL, SQLite and SQL Server.
+An `audit_log` table and an insert are a good start, and for some apps they are enough. Then people ask for more: values before and after, who did it when a job made the change, no passwords in the log, a page for customers that shows only their own events, and proof that nobody edited it. Opentrail is that work, done and tested.

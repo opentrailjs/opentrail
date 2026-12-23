@@ -4,95 +4,70 @@ description: Open-source audit logs for TypeScript apps. Runs inside your app, s
 icon: BookOpen
 ---
 
+Opentrail is an audit log for TypeScript apps. It answers one question: **who changed what, when, and from where?**
+
+It is a library, not a service. You add it to your app, and it writes events to a table in the database you already have. You get a typed audit log, a "recent activity" feed your users can read, and the history of any record.
+
+## Try it in a minute
+
+You need Node 22 or later, and no database:
+
 <Install packages="opentrail" />
 
-Opentrail answers one question well: **who changed what, when, and from where.**
-
-It is a library, not a service. You add it to your app, it writes events to a table in the database you already have, and it gives you back a typed audit log, a "recent activity" feed and the history of any record.
-
-## Quick start
-
-Five minutes, no database needed to begin. You need Node 22 or later.
-
-<Steps>
-
-<Step>
-
-### Log and query in memory
-
-Save this as `audit-demo.mjs` and run `node audit-demo.mjs`:
+Save this as `audit-demo.mjs`:
 
 ```ts title="audit-demo.mjs"
-import { defineActions, memoryAdapter, opentrail } from "opentrail";
+import { memoryAdapter, opentrail } from "opentrail";
 
-const audit = opentrail({
-  database: memoryAdapter(),
-  actions: defineActions({
-    "invoice.updated": { target: "invoice", message: "{actor} updated invoice {target}" },
-  }),
-});
+const audit = opentrail({ database: memoryAdapter() });
 
 await audit.log({
   action: "invoice.updated",
   actor: { type: "user", id: "user_1", name: "Abebe" },
   target: { type: "invoice", id: "inv_1", name: "INV-001" },
-  changes: { amount: { before: 100, after: 120 }, password: { before: "old", after: "new" } },
+  changes: {
+    amount: { before: 100, after: 120 },
+    password: { before: "old", after: "new" },
+  },
 });
 
 const { events } = await audit.query({ target: { type: "invoice", id: "inv_1" } });
-console.log(events[0].changes);
-// { amount: { before: 100, after: 120 }, password: { before: "[REDACTED]", after: "[REDACTED]" } }
+console.log(events[0].actor.name, events[0].action, events[0].changes);
 ```
 
-</Step>
+Run it with `node audit-demo.mjs`. The amount is there, and the password never got into the log:
 
-<Step>
-
-### Add the table to your database
-
-With Drizzle:
-
-<Run command="opentrail generate --adapter drizzle --provider pg" />
-
-This writes the table to `./audit-schema.ts`. Add it to your Drizzle schema and create a migration as usual. Use `--provider mysql` or `sqlite` for those databases, `--adapter prisma` for a Prisma model, or `--adapter kysely` for plain SQL.
-
-</Step>
-
-<Step>
-
-### Swap in the real adapter
-
-```ts title="lib/audit.ts"
-import { defineActions, opentrail } from "opentrail";
-import { drizzleAdapter } from "opentrail/drizzle";
-
-export const audit = opentrail({
-  database: drizzleAdapter(db), // was memoryAdapter()
-  actions: defineActions({ "invoice.updated": { target: "invoice" } }),
-});
+```txt
+Abebe invoice.updated {
+  amount: { before: 100, after: 120 },
+  password: { before: '[REDACTED]', after: '[REDACTED]' }
+}
 ```
 
-Everything else stays the same. With Prisma use `prismaAdapter(prisma)` from `opentrail/prisma`, and with Kysely `kyselyAdapter(db)` from `opentrail/kysely`.
-
-</Step>
-
-</Steps>
-
-Next, [Installation](/docs/installation) sets it up in your app, step by step.
+To set it up in your app, with your database, go to [Installation](/docs/installation).
 
 ## What you get
 
-- **Events in your database.** Postgres, MySQL or SQLite through Drizzle, Prisma or Kysely, and SQL Server through Kysely. No separate service, no per-event bill, nothing sent anywhere unless you add a sink.
-- **Before and after values without writing them.** `withAudit` for Drizzle and `opentrailExtension` for Prisma record inserts, updates and deletes with the fields that changed.
-- **Sign-ins and team changes.** The Better Auth plugin records sign-ups, sign-ins (failed ones too), password and email changes, two-factor, sessions, passkeys, API keys, linked accounts, impersonation, bans and roles, and organizations with their members and invitations.
-- **A feed your users can read.** `audit.handler` serves it, refusing every request until you say who may read what. `opentrail/react` renders it ("Abebe changed amount from 100 to 120"), and `opentrail/explorer` lets people search, filter and download.
-- **Secrets stay out.** Keys like `password`, `token`, `apiKey` and `cardNumber` become `"[REDACTED]"` at any depth, always.
-- **Typed.** Declared actions autocomplete, and an action logged with the wrong target fails to compile.
-- **For security teams.** Send events to Datadog, Splunk, S3, a webhook, Kafka or RabbitMQ, prove nobody edited the log with signed checkpoints, remove old events on a schedule, and erase one person's details.
+- **Events in your own database.** Postgres, MySQL, SQLite or SQL Server, through [Drizzle](/docs/drizzle), [Prisma](/docs/prisma) or [Kysely](/docs/kysely). Nothing is sent anywhere unless you ask for it.
+- **Changes recorded for you.** Wrap your Drizzle or Prisma client once, and every insert, update and delete on the tables you choose is logged, with the values before and after.
+- **Sign-ins and teams.** With [Better Auth](/docs/better-auth), one plugin records sign-ins, password changes, members, roles and more.
+- **A feed your users can read.** [React components](/docs/react) show "Abebe changed amount from 100 to 120", and a [log explorer](/docs/explorer) lets people search, filter and download. Each person sees only what you allow.
+- **No secrets in the log.** Passwords, tokens and card numbers are [replaced](/docs/concepts#redaction) before an event is stored.
+- **Typed actions.** Your editor completes them, and a wrong one doesn't compile.
+- **What security teams ask for.** [Proof that nobody edited the log](/docs/tamper-evident), [retention and legal holds](/docs/retention), [erasing one person](/docs/personal-data), and [sinks](/docs/delivery) to Datadog, Splunk, S3 and others.
+
+## Next
+
+- [Installation](/docs/installation): set it up in your app, step by step.
+- [Basic usage](/docs/basic-usage): log events, record changes and show the feed.
+- [Concepts](/docs/concepts): what is in an event, and how it is written.
+- [Comparison](/docs/comparison): when something else fits better.
+
+Using an AI assistant? Give it [llms.txt](https://opentrail.dev/llms.txt), or press **Copy Markdown** on any page.
 
 ## One package
 
-Everything ships in `opentrail`. Import what you use, and the rest stays out of your bundle. The ORMs, Better Auth, React and the framework libraries are optional peer dependencies, so you only install the ones you have. The Kafka and RabbitMQ helpers work with the client you already have.
+Everything is in `opentrail`. Import what you use, and the rest stays out of your bundle:
 
 | Import                  | What it gives you                                                                       |
 | ----------------------- | --------------------------------------------------------------------------------------- |
@@ -123,11 +98,4 @@ Everything ships in `opentrail`. Import what you use, and the rest stays out of 
 | `opentrail/agent`       | `opentrailMcp`, `opentrailTools` and `auditTool` for AI agent tool calls                 |
 | `opentrail/test-utils`  | `runAdapterTests`, the shared suite every adapter passes                                 |
 
-The package also ships the `opentrail` [CLI](/docs/cli), which writes the audit table for your schema and checks, prunes and exports the log.
-
-## Where to go next
-
-- [Installation](/docs/installation): from `npm i opentrail` to a feed your users can read.
-- [Basic usage](/docs/basic-usage): record events, say who did them, and show the feed.
-- [Concepts](/docs/concepts): the event, actions, context and redaction.
-- [Security](/docs/security): what Opentrail protects by default and what is up to you.
+The package also has a [CLI](/docs/cli), which creates the tables and checks, cleans up and exports the log.

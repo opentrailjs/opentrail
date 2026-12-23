@@ -1,92 +1,95 @@
 ---
 title: Plugins
-description: Change, enrich or drop events before they are written, and react after.
+description: Change events before they are written, react after, and add columns and routes.
 icon: Plug
 ---
 
-For the Better Auth plugin, see [Better Auth](/docs/better-auth).
+A plugin can change or drop an event before it is written, do something after, add a column, or add a route. The [sinks](/docs/delivery) are plugins too. To record sign-ins, see [Better Auth](/docs/better-auth).
 
 ## Writing a plugin
 
-A plugin is a plain object with an `id` and optional hooks. Plugins run in the order they are listed. `definePlugin` returns the object unchanged and gives you autocomplete and type checks on every field.
+This one adds the server's region to every event:
 
-```ts
+```ts title="lib/region.ts"
 import { definePlugin } from "opentrail";
 
-export const region = (name: string) => definePlugin({
-  id: "region",
-  hooks: {
-    // Change, enrich or drop an event before it is written. Return null to drop it.
-    before: (event) => ({ ...event, metadata: { ...event.metadata, region: name } }),
-    // React after the write, for example to forward events. Errors here are logged, never thrown.
-    after: async (events) => {
-      await forward(events);
+export const region = (name: string) =>
+  definePlugin({
+    id: "region",
+    hooks: {
+      before: (event) => ({ ...event, metadata: { ...event.metadata, region: name } }),
+    },
+  });
+```
+
+```ts title="lib/audit.ts"
+export const audit = opentrail({
+  database: drizzleAdapter(db),
+  plugins: [region("eu-west")],
+});
+```
+
+## Hooks
+
+| Hook     | When it runs                       | What you can do                                                  |
+| -------- | ---------------------------------- | ---------------------------------------------------------------- |
+| `init`   | Once, before the first event       | Set things up                                                    |
+| `before` | Before each event is written       | Return a changed event, or `null` to drop it                     |
+| `after`  | After the write, with the stored events | React. An error here is logged and never reaches your app    |
+
+They run in the order of your `plugins` list. [Redaction](/docs/concepts#redaction) runs after every `before`, so a plugin can't put a secret back.
+
+To send events to another system, don't use `after`: when that system is down, the event is lost. Write a [sink](/docs/delivery#your-own-sink), which tries again.
+
+## Columns and tables
+
+`schema` adds a column to the event table, to use in your own SQL and reports. Set its value in `fields`:
+
+```ts title="lib/region.ts"
+export const region = (name: string) =>
+  definePlugin({
+    id: "region",
+    schema: { region: { type: "string", required: true, index: true } },
+    hooks: {
+      before: (event) => ({ ...event, fields: { ...event.fields, region: name } }),
+    },
+  });
+```
+
+Then create the column:
+
+<Run command="opentrail generate" />
+
+Types are `string`, `number`, `boolean`, `date` and `json`. `tables` adds whole tables in the same way.
+
+## Routes
+
+`endpoints` adds routes to [the feed](/docs/feed). Each one passes your `authorize` first, and `queryEvents` reads only what that person may see:
+
+```ts title="lib/stats.ts"
+import { definePlugin } from "opentrail";
+
+export const stats = definePlugin({
+  id: "stats",
+  endpoints: {
+    counts: {
+      path: "/stats/counts",
+      handler: async ({ queryEvents }) => {
+        const { events } = await queryEvents({ limit: 100 });
+        return { count: events.length };
+      },
     },
   },
 });
-
-opentrail({ database, plugins: [region("eu-west")] });
 ```
 
-| Field          | What it does                                                                    |
-| -------------- | ------------------------------------------------------------------------------- |
-| `init(ctx)`    | Runs once, before the first event is written                                    |
-| `hooks.before` | Runs before the write, in list order. Return a changed event, or `null` to drop it. Returning nothing keeps it |
-| `hooks.after`  | Runs after the write with the stored events                                     |
-| `endpoints`    | Extra routes served by `audit.handler`. Each one passes `authorize` first, and its `queryEvents` leaves out what `authorize` [hides](/docs/feed#hiding-fields-from-some-readers). A `path` such as `/counts/:action` matches segment by segment: `:action` takes one segment that isn't empty, so `//counts/x` and `/counts//x` don't match. `opentrail()` refuses an endpoint that would never answer, because a built-in route (`/feed`, `/export`, `/actions`, `/events/:id`) or an earlier endpoint with the same method takes its path, and one named like a built-in route (`feed`, `export`, `actions`, `event`) or another endpoint, since `authorize` tells them apart by name. Endpoints can share a path with different methods |
-| `schema`       | Extra columns on the event table. Set them in `event.fields`                    |
-| `tables`       | Tables of the plugin's own, created by the CLI                                  |
-| `sink`         | Sends events somewhere after they commit. See [Sinks and delivery](/docs/delivery) |
-| `rateLimit`    | [Rate limit](/docs/security#rate-limiting) rules for the plugin's paths. See [Requests and responses](#requests-and-responses) |
-| `onRequest`    | Runs on each request to `audit.handler`, and can answer it or change it. See [Requests and responses](#requests-and-responses) |
-| `onResponse`   | Runs on each answer of `audit.handler`, and can change it                       |
-| `$ERROR_CODES` | The plugin's error codes, from `defineErrorCodes`. See [Errors](#errors)         |
-| `options`      | The plugin's own settings, read with `ctx.getPlugin(id)`. See [Options and types](#options-and-types) |
-| `$Infer`       | Types the plugin adds to `audit.$Infer`                                         |
+It answers at `/api/audit/stats/counts`. In the browser, call it with [`$fetch`](/docs/client#plugin-endpoints), and on the server with [`audit.api.counts()`](/docs/feed#reading-on-the-server). Both are typed.
 
-Redaction runs after every `before` hook, so a plugin can't put a secret back into an event.
+### Errors
 
-A route that reads events some other way than `queryEvents` should pass each one through `hideFields(event, scope.hide)`, exported from `opentrail`, before it sends them.
+Throw an `APIError` to answer with an error. Declare your codes, so clients can check them:
 
-## Requests and responses
-
-As in Better Auth, a plugin can step into every request `audit.handler` serves, and set the rate limit for its own paths:
-
-```ts
-export const stats = definePlugin({
-  id: "stats",
-  endpoints: { counts: { path: "/stats/counts", handler: ({ queryEvents }) => countEvents(queryEvents) } },
-  // The rate limit for the paths it matches, relative to basePath.
-  rateLimit: [{ pathMatcher: (path) => path.startsWith("/stats/"), window: 60, max: 20 }],
-  async onRequest(request) {
-    if (maintenance) return { response: Response.json({ error: "down" }, { status: 503 }) };
-    // Or change the request for the plugins after this one and the route:
-    // return { request: new Request(request, { headers }) };
-  },
-  async onResponse(response) {
-    const headers = new Headers(response.headers);
-    headers.set("x-served-by", "stats");
-    return { response: new Response(response.body, { status: response.status, headers }) };
-  },
-});
-```
-
-A request goes through, in order:
-
-1. The [rate limit](/docs/security#rate-limiting). A client over it gets 429 and goes no further.
-2. Each plugin's `onRequest`, in plugin order. `{ response }` answers the request, and the plugins after it don't run; `{ request }` passes a changed request on; nothing passes it on as it is.
-3. The [origin check](/docs/security#requests-from-other-sites), then the route, with `authorize`.
-4. Each plugin's `onResponse`, in plugin order, on the answer of step 3, errors included. `{ response }` changes it for the plugins after it. A 429 and an answer from `onRequest` don't come here.
-
-A plugin's rate limit rule applies to the paths its `pathMatcher` takes. When several plugins have a rule for a path, the first plugin's wins. Plugin rules come over the built-in rule for `/export` and under the app's `rateLimit.customRules`, so the app always has the last word.
-
-An error thrown in `onRequest` or `onResponse` answers 500 and is logged, unless it is an `APIError`.
-
-## Errors
-
-A plugin's routes, `onRequest` and `onResponse` answer with an error by throwing an `APIError`, as in Better Auth. Declare the plugin's codes with `defineErrorCodes`, in UPPER_SNAKE_CASE, and list them in `$ERROR_CODES`:
-
-```ts
+```ts title="lib/stats.ts"
 import { APIError, defineErrorCodes, definePlugin } from "opentrail";
 
 export const STATS_ERRORS = defineErrorCodes({
@@ -100,28 +103,67 @@ export const stats = definePlugin({
     counts: {
       path: "/stats/counts",
       handler: ({ scope }) => {
-        if (!statsEnabled(scope)) throw new APIError("FORBIDDEN", STATS_ERRORS.STATS_DISABLED);
-        return countEvents();
+        if (!statsEnabled(scope)) {
+          throw new APIError("FORBIDDEN", STATS_ERRORS.STATS_DISABLED);
+        }
+        return countEvents(scope);
       },
     },
   },
 });
 ```
 
-The handler answers `403 { "error": { "code": "STATS_DISABLED", "message": "Stats are off for this team." } }`, the same shape as its own errors, and doesn't log it as a failure. `APIError` takes a status by name (`"BAD_REQUEST"`, `"UNAUTHORIZED"`, `"NOT_FOUND"`, `"CONFLICT"`, `"TOO_MANY_REQUESTS"`, `"SERVICE_UNAVAILABLE"` and the others) or as a number from 400 to 599, and `{ headers }` as a third argument.
+The answer is `403` with `{ "error": { "code": "STATS_DISABLED", "message": "..." } }`, like Opentrail's own errors. Every code is in `audit.$ERROR_CODES`, typed.
 
-`audit.$ERROR_CODES` has every code the handler can answer with, typed: its own (see [the feed](/docs/feed#errors)) and every plugin's. When a plugin uses one of the handler's names, such as `FORBIDDEN`, the handler's wins, as in Better Auth.
+### Requests and responses
 
-In the browser, the [client](/docs/client) calls a plugin's endpoints with `$fetch`, typed from the server. A plugin's package can also ship a [client plugin](/docs/client#client-plugins), which adds methods to the client and brings the plugin's codes to `client.$ERROR_CODES`. Keep the codes in a file the client plugin can import without the server plugin.
-
-## Options and types
-
-A plugin keeps its own settings in `options`. Other plugins and your code find it with `getPlugin` on the context every hook gets, and `hasPlugin` tells whether it is there:
+As in Better Auth, a plugin can answer or change any request to the handler, change the answer, and set a rate limit for its own paths:
 
 ```ts
-export const stats = (options: { window: number }) => definePlugin({ id: "stats", options /* ... */ });
+export const stats = definePlugin({
+  id: "stats",
+  rateLimit: [
+    { pathMatcher: (path) => path.startsWith("/stats/"), window: 60, max: 20 },
+  ],
+  async onRequest(request) {
+    if (maintenance) {
+      return { response: Response.json({ error: "down" }, { status: 503 }) };
+    }
+    // Or go on with another request: return { request: changed }
+  },
+  async onResponse(response) {
+    const headers = new Headers(response.headers);
+    headers.set("x-served-by", "stats");
+    return { response: new Response(response.body, { status: response.status, headers }) };
+  },
+});
+```
 
-const exporter = definePlugin({
+## Every field
+
+| Field                     | What it does                                                             |
+| ------------------------- | ------------------------------------------------------------------------ |
+| `id`                      | The plugin's name. Required                                              |
+| `init`, `hooks`           | See [Hooks](#hooks)                                                      |
+| `schema`, `tables`        | See [Columns and tables](#columns-and-tables)                            |
+| `endpoints`               | See [Routes](#routes)                                                    |
+| `sink`                    | Sends events somewhere. See [Your own sink](/docs/delivery#your-own-sink) |
+| `onRequest`, `onResponse`, `rateLimit` | See [Requests and responses](#requests-and-responses)       |
+| `$ERROR_CODES`            | See [Errors](#errors)                                                    |
+| `options`, `$Infer`       | See [Options and types](#options-and-types)                              |
+
+## Details
+
+You don't need these to start. They say exactly what happens in the less common cases.
+
+### Options and types
+
+Keep a plugin's settings in `options`. Other plugins read them with `getPlugin`, on the context that `init` and the hooks get, and `hasPlugin` says whether a plugin is there:
+
+```ts
+export const stats = (options: { window: number }) => definePlugin({ id: "stats", options });
+
+export const exporter = definePlugin({
   id: "exporter",
   init(ctx) {
     const window = ctx.getPlugin<ReturnType<typeof stats>>("stats")?.options.window;
@@ -129,7 +171,7 @@ const exporter = definePlugin({
 });
 ```
 
-A plugin's package can type `getPlugin` for everyone, as Better Auth's plugin registry does:
+If you publish a plugin, type `getPlugin` for everyone:
 
 ```ts
 declare module "opentrail" {
@@ -139,24 +181,25 @@ declare module "opentrail" {
 }
 ```
 
-`$Infer` adds types to `audit.$Infer`, next to `Event` and `Action`. It is read for types only:
+`$Infer` adds types to `audit.$Infer`: with `$Infer: { Counts: {} as { count: number } }`, `typeof audit.$Infer.Counts` is that type.
 
-```ts
-export const stats = definePlugin({ id: "stats", $Infer: { Counts: {} as { action: string; count: number } } });
+### Columns
 
-type Counts = typeof audit.$Infer.Counts;
-```
+- Names are camelCase in your code and snake_case in the database. `columnName` sets another one: `{ type: "date", columnName: "checked_on" }`. An app can also [rename them](/docs/adapters#table-and-column-names).
+- `log()` can set `fields` too. Values are checked against their type.
 
-## Columns and tables
+### Endpoints
 
-A plugin's `schema` adds columns to the event table. Field names are camelCase, and columns get the snake_case name unless the field sets `columnName`, as Better Auth's `fieldName`: `{ type: "date", columnName: "checked_on" }`. The same goes for the fields of a plugin's `tables`. An app can rename the plugin's event columns too, with the adapter's `fields`; see [Table and column names](/docs/adapters#table-and-column-names). Values go in `event.fields`, from a `before` hook or from `log()`, and they are checked against their type:
+- **A path** such as `/counts/:action` takes one part of the URL for `:action`, and it can't be empty.
+- **Two endpoints** can share a path with different methods. `opentrail()` refuses one that could never answer, because another has its path, and one named `feed`, `export`, `actions` or `event`.
+- **`queryEvents`** leaves out what `authorize` [hides](/docs/feed#hiding-fields-from-some-readers). If you read events another way, pass each through `hideFields(event, scope.hide)` from `opentrail`.
+- **`APIError`** takes a status by name, such as `"NOT_FOUND"`, or a number from 400 to 599, and `{ headers }` as its third argument. It isn't logged as a failure. Any other error answers 500 and is logged.
 
-```ts
-const region = definePlugin({
-  id: "region",
-  schema: { region: { type: "string", required: true, index: true } },
-  hooks: { before: (event) => ({ ...event, fields: { ...event.fields, region: "eu-west" } }) },
-});
-```
+### The order of a request
 
-Types are `string`, `number`, `boolean`, `date` and `json`. Run `opentrail generate` after adding a plugin with columns or tables, so the CLI writes them too, then create a migration. See [CLI](/docs/cli).
+1. The [rate limit](/docs/security#rate-limiting). Over it, the answer is 429 and nothing else runs.
+2. Each plugin's `onRequest`. With `{ response }`, that is the answer, and nothing else runs.
+3. The [origin check](/docs/security#requests-from-other-sites), then `authorize`, then the route.
+4. Each plugin's `onResponse`, also for errors from step 3.
+
+When two plugins have a `rateLimit` for the same path, the first one counts. The app's own `rateLimit.customRules` count before any plugin's.
