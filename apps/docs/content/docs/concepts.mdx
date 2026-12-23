@@ -153,7 +153,7 @@ export const audit = opentrail({
 });
 ```
 
-`mode: "hash"` stores a hash in place of the value, so the feed can show that a salary changed without showing it. Set [the secret](/docs/security#the-secret) with it: without one, the hash is plain SHA-256, and anyone who can read the log could find a short value by trying them all.
+`mode: "hash"` stores a hash in place of the value, so the feed can show that a salary changed without showing it. It needs [the secret](/docs/security#the-secret), so that nobody who reads the log can find a salary by trying them all.
 
 **Hidden by default:**
 

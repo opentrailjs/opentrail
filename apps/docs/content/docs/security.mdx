@@ -172,7 +172,6 @@ You don't need these to start. They say exactly what happens in the less common 
 
 - Each feature derives its own key from it with HKDF, so one feature's key says nothing about another's.
 - In a list, a later secret may be missing from the environment. The first must be there.
-- Without a secret, `mode: "hash"` uses plain SHA-256.
 - Without a key pair, checkpoints prove nothing against someone who has the secret.
 
 ### Origins

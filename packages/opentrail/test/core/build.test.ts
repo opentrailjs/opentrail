@@ -67,6 +67,17 @@ describe("an option whose environment variable is missing", () => {
     expect(() => opentrail({ database: memoryAdapter(), secret: "too-short" })).toThrow("at least 32 characters");
   });
 
+  it("doesn't stop next build for a redaction that hashes, and stores nothing without the hash", async () => {
+    const database = memoryAdapter();
+    const make = () =>
+      opentrail({ database, onError: "throw", redact: { tables: { user: [{ key: "salary", mode: "hash" }] } } });
+    expect(make).toThrow('redact with mode "hash" needs the secret option or OPENTRAIL_SECRET');
+    vi.stubEnv("NEXT_PHASE", "phase-production-build");
+    const audit = make();
+    await expect(audit.log({ action: "user.updated", metadata: { salary: 1 } })).rejects.toThrow("OPENTRAIL_SECRET");
+    expect((await database.query({ limit: 10 })).events).toEqual([]);
+  });
+
   it("leaves a writer for S3 that says why it can't write", async () => {
     vi.stubEnv("NEXT_PHASE", "phase-production-build");
     const writer = s3Writer({ bucket: missing, region: "eu-west-1", credentials });
