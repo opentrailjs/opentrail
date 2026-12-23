@@ -571,12 +571,12 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
       const later = ids
         .slice(at + 1)
         .find((id): id is string => typeof id === "string" && Object.hasOwn(DECIDES_SIGN_IN, id));
-      // Access by role reads the member, which only the organization() plugin keeps.
+      // Both read the member, which only the organization() plugin keeps.
       const feed = typeof options.feed === "object" ? options.feed : undefined;
-      if (typeof feed?.access === "object" && !ids.includes("organization")) {
+      if ((feed?.access === "organization" || typeof feed?.access === "object") && !ids.includes("organization")) {
         throw new OpentrailError(
           "CONFIG",
-          "opentrailAudit({ feed: { access: { roles } } }) reads each person's role: add Better Auth's organization() plugin.",
+          "opentrailAudit({ feed: { access } }) looks up the person's place in the organization: add Better Auth's organization() plugin.",
         );
       }
       if (at !== -1 && later) {
@@ -1222,6 +1222,21 @@ export interface MemberRoleReader {
 }
 
 /**
+ * The person's member row in the organization, or null when they aren't in it.
+ * The session alone doesn't say: it keeps the organization after someone else
+ * removes the person from it.
+ */
+async function memberOf(auth: MemberRoleReader, headers: Headers, userId: string, organizationId: string) {
+  const member = await auth.api.getActiveMember?.({ headers }).catch((error: unknown) => {
+    // Not a member: Better Auth answers 400. Anything else, such as the database being down, is a failure.
+    const status = (error as { statusCode?: unknown } | null)?.statusCode;
+    if (typeof status === "number" && status < 500) return null;
+    throw error;
+  });
+  return member && member.userId === userId && member.organizationId === organizationId ? member : null;
+}
+
+/**
  * An `authorize` that reads by the person's role in their active
  * organization, for a feed served by `audit.handler` on a route of your own.
  * Each role reads everything in the organization or only their own activity
@@ -1233,8 +1248,7 @@ export interface MemberRoleReader {
  * ```
  */
 export function accessByRole(auth: MemberRoleReader, access: RolesAccess): Authorize {
-  const getActiveMember = auth.api.getActiveMember;
-  if (typeof getActiveMember !== "function") {
+  if (typeof auth.api.getActiveMember !== "function") {
     throw new OpentrailError(
       "CONFIG",
       "accessByRole reads each person's role through auth.api.getActiveMember: add Better Auth's organization() plugin.",
@@ -1246,13 +1260,8 @@ export function accessByRole(auth: MemberRoleReader, access: RolesAccess): Autho
     if (!session?.user?.id) return false;
     const organizationId = session.session?.activeOrganizationId;
     if (!organizationId) return false;
-    const member = await getActiveMember.call(auth.api, { headers: request.headers }).catch((error: unknown) => {
-      // Not a member: Better Auth answers 400. Anything else, such as the database being down, is a failure.
-      const status = (error as { statusCode?: unknown } | null)?.statusCode;
-      if (typeof status === "number" && status < 500) return null;
-      throw error;
-    });
-    if (!member || member.userId !== session.user.id || member.organizationId !== organizationId) return false;
+    const member = await memberOf(auth, request.headers, session.user.id, organizationId);
+    if (!member) return false;
     const viewer = sessionActor({ ...session, session: session.session ?? {} } as SessionLike);
     return roleScope(reachOf(member.role, access), session.user.id, organizationId, viewer as never);
   };
@@ -1263,27 +1272,28 @@ export function accessByRole(auth: MemberRoleReader, access: RolesAccess): Autho
  * every feed read is limited to events the signed-in user did, or that an
  * agent or an admin impersonating them did for them, and a signed-out
  * request gets 403. Pass `{ organization: true }` to also keep the
- * reads inside the user's active organization. The signed-in user is the
+ * reads inside the user's active organization, while they are a member of it.
+ * The signed-in user is the
  * `viewer`: the actor of the `audit_log.exported` event each download logs.
  *
  * ```ts
  * export const audit = opentrail({ database, actions, authorize: ownActivity(auth) });
  * ```
  */
-export function ownActivity(auth: SessionReader, options: { organization?: boolean } = {}): Authorize {
+export function ownActivity(auth: MemberRoleReader, options: { organization?: boolean } = {}): Authorize {
   return async (request) => {
     const session = (await auth.api.getSession({ headers: request.headers }).catch(() => null)) as SessionLike | null;
     if (!session?.user?.id) return false;
     // An admin impersonating the user reads the user's events, and is the one who did.
     const viewer = sessionActor({ ...session, session: session.session ?? {} } as SessionLike);
     if (options.organization) {
-      return {
-        actorId: session.user.id,
-        actorType: "user",
-        includeOnBehalfOf: true,
-        organizationId: session.session?.activeOrganizationId,
-        viewer,
-      };
+      const organizationId = session.session?.activeOrganizationId;
+      if (!organizationId) return false;
+      // Without the organization() plugin the app keeps the organization itself, and there is no member to look up.
+      if (auth.api.getActiveMember && !(await memberOf(auth, request.headers, session.user.id, organizationId))) {
+        return false;
+      }
+      return { actorId: session.user.id, actorType: "user", includeOnBehalfOf: true, organizationId, viewer };
     }
     return { actorId: session.user.id, actorType: "user", includeOnBehalfOf: true, viewer };
   };

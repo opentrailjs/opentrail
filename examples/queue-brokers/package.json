@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "start": "node index.ts",
-    "example": "node index.ts"
+    "example": "node index.ts",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "amqplib": "^2.4.4",

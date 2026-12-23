@@ -6,6 +6,7 @@ import { idTimestamp, maxIdAt, minIdAt } from "./id";
 import type { Duration, Logger, OpentrailPlugin, OpentrailSink } from "./plugin";
 import type { ColumnNames, DeadLetterField, DeliveryField } from "./schema";
 import { fromStoredEvent } from "./stored";
+import { storableText } from "./text";
 import { SPAN_STATUS_ERROR, type SpanLike, type TracerLike } from "./tracing";
 import type { AuditEvent, OpentrailAdapter, StoredEvent } from "./types";
 
@@ -264,7 +265,8 @@ export function settledUntil(now: number, window: number): string {
 
 function errorText(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
-  return text.length > MAX_ERROR_LENGTH ? `${text.slice(0, MAX_ERROR_LENGTH - 1)}…` : text;
+  // Kept on the mark and on dead letters: text a database refuses would stop the sink for good.
+  return storableText(text.length > MAX_ERROR_LENGTH ? `${text.slice(0, MAX_ERROR_LENGTH - 1)}…` : text);
 }
 
 /**

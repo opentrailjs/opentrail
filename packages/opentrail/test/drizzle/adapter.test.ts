@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { pluginTable } from "../../src/drizzle/fields";
 import { drizzleAdapter } from "../../src/drizzle/index";
 import { auditTable } from "../../src/drizzle/schema";
@@ -133,6 +133,55 @@ for (const target of testDatabases) {
       const ids = new Set(results.map((e) => e?.id));
       expect(ids.size).toBe(1);
       expect(await drizzleAdapter(db).getByIdempotencyKeys?.(["race:charged"])).toHaveLength(1);
+    });
+
+    // Postgres refuses a NUL character, and half an emoji in jsonb. A user who puts one in a title,
+    // or an app that cuts text inside an emoji, must not lose the event.
+    it("stores and finds events with text the database would refuse", async () => {
+      const { db } = await ready();
+      const logger = { warn: vi.fn() };
+      const audit = opentrail({ database: drizzleAdapter(db, { provider: target.provider }), logger });
+      const nul = "a\u0000b";
+      const half = "hi 😀".slice(0, 4);
+      const logged = await audit.logMany([
+        { action: "doc.viewed", target: { type: "doc", id: "plain" } },
+        {
+          action: "doc.updated",
+          actor: { type: "user", id: `user_${nul}`, name: half },
+          target: { type: "doc", id: `doc_${nul}`, name: nul },
+          organizationId: `org_${half}`,
+          changes: { title: { before: "hello 😀", after: half }, [nul]: { before: nul, after: [half] } },
+          metadata: { nested: { [half]: nul } },
+          context: { userAgent: nul, source: half },
+          idempotencyKey: `key_${nul}`,
+        },
+      ]);
+      expect(logger.warn).not.toHaveBeenCalled();
+      expect(logged).toHaveLength(2);
+      const stored = await audit.get(logged[1]?.id as string);
+      expect(stored).toEqual(logged[1]);
+      expect(stored).toMatchObject({
+        actor: { id: "user_a\uFFFDb", name: "hi \uFFFD" },
+        target: { id: "doc_a\uFFFDb", name: "a\uFFFDb" },
+        organizationId: "org_hi \uFFFD",
+        changes: {
+          title: { before: "hello 😀", after: "hi \uFFFD" },
+          "a\uFFFDb": { before: "a\uFFFDb", after: ["hi \uFFFD"] },
+        },
+        metadata: { nested: { "hi \uFFFD": "a\uFFFDb" } },
+        context: { userAgent: "a\uFFFDb", source: "hi \uFFFD" },
+      });
+      // The same text in a filter finds it, and never makes the query fail.
+      for (const query of [
+        { actor: { id: `user_${nul}` } },
+        { target: { type: "doc", id: `doc_${nul}` } },
+        { organizationId: `org_${half}` },
+        { organizationId: `org_${half}`, search: nul },
+      ]) {
+        expect((await audit.query(query)).events.map((e) => e.id)).toEqual([stored?.id]);
+      }
+      const none = { action: nul, onBehalfOf: nul, traceId: half };
+      expect((await audit.query(none)).events).toEqual([]);
     });
 
     it("uses a custom table name", async () => {

@@ -129,9 +129,8 @@ export const { GET, POST, PATCH, PUT, DELETE, OPTIONS } = toNextJsHandler(audit)
 opentrail({
   // ...
   authorize: async (request) => {
-    const session = await auth.api.getSession({ headers: request.headers });
-    const organizationId = session?.session.activeOrganizationId;
-    return organizationId ? { organizationId } : false; // every read stays in that organization
+    const member = await auth.api.getActiveMember({ headers: request.headers }).catch(() => null);
+    return member ? { organizationId: member.organizationId } : false; // every read stays in that organization
   },
 });
 ```

@@ -14,12 +14,13 @@ An audit log holds who did what in your app, so it deserves the same care as the
 opentrail({
   // ...
   authorize: async (request) => {
-    const session = await auth.api.getSession({ headers: request.headers });
-    const organizationId = session?.session.activeOrganizationId;
-    return organizationId ? { organizationId } : false;
+    const member = await auth.api.getActiveMember({ headers: request.headers }).catch(() => null);
+    return member ? { organizationId: member.organizationId } : false;
   },
 });
 ```
+
+Check that the person still belongs to the organization, as `getActiveMember` does here, and not only that their session names it: a session outlives a membership, so someone you removed could go on reading.
 
 Return `{ organizationId }` to keep each customer inside their own organization, or `{ actorId }` to show each person only their own activity. An empty id answers 403, never "everyone". The full table is on [The feed endpoint](/docs/feed#who-can-read-what).
 
@@ -98,6 +99,10 @@ Redaction always runs, after every plugin, on `changes` and `metadata` at any de
 Redaction works on key names. A secret stored under an ordinary name (a `notes` field holding a password) is not hidden. Use `ignore` in `withAudit` or `opentrailExtension` for columns that should never be recorded, and add your own keys to `redact.keys`.
 
 For values that should be hidden but still show that they changed, use `{ key, mode: "hash" }`. With [the secret](#the-secret) set, the hash is keyed, so nobody can guess a short value by hashing candidates.
+
+## Text a database refuses
+
+Postgres refuses a NUL character, and half an emoji inside JSON. Opentrail stores each as `�` (U+FFFD), so nobody can keep what they did out of the log by putting one in a title.
 
 ## The secret
 

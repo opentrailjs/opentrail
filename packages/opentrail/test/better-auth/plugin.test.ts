@@ -687,6 +687,16 @@ describe("ownActivity", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { events: { organizationId?: string }[] };
     expect(body.events.every((e) => e.organizationId === org?.id)).toBe(true);
+
+    // Someone removed from the organization has it in their session still, and reads nothing there.
+    await t.signUp("sara@example.com", "Sara");
+    const sara = await t.signIn("sara@example.com");
+    const orgId = org?.id as string;
+    await t.auth.api.addMember({ body: { userId: sara.user.id, organizationId: orgId, role: "member" } });
+    await t.auth.api.setActiveOrganization({ body: { organizationId: orgId }, headers: sara.headers });
+    expect((await feed.handler(new Request(url, { headers: sara.headers }))).status).toBe(200);
+    await t.auth.api.removeMember({ body: { memberIdOrEmail: "sara@example.com", organizationId: orgId }, headers });
+    expect((await feed.handler(new Request(url, { headers: sara.headers }))).status).toBe(403);
   });
 
   it("names the signed-in user as the one who downloaded", async () => {
