@@ -1,5 +1,6 @@
 import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
+import { givenSecrets, notSet } from "../given";
 import { answered, httpError, NO_REDIRECT } from "../http-sink";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import type { AuditEvent, JsonObject } from "../types";
@@ -55,9 +56,11 @@ export interface WebhookSinkOptions {
    * header, so the receiver can check it came from you with `verifyWebhook`
    * or any Standard Webhooks library. `whsec_` and at least 24 bytes in
    * base64: make one with `generateWebhookSecret()`. Pass a list to sign with
-   * each while you change the secret.
+   * each while you change the secret. Leave it out to send without a
+   * signature: passing `undefined`, as from an environment variable that
+   * isn't set, is an error.
    */
-  secret?: string | readonly string[];
+  secret?: string | readonly (string | undefined)[];
   /** Extra headers, such as an API key for the receiver. */
   headers?: Record<string, string> | (() => Record<string, string> | Promise<Record<string, string>>);
   /** Events per request. Default 100. */
@@ -102,7 +105,7 @@ export interface SignWebhookInput {
   /** The body, exactly as it is sent. */
   body: string;
   /** The secret, or a list to sign with each. */
-  secret: string | readonly string[];
+  secret: string | readonly (string | undefined)[] | undefined;
   /** When it is signed. Default now. */
   at?: Date;
 }
@@ -143,8 +146,13 @@ function secretKey(secret: unknown, where: string): Uint8Array<ArrayBuffer> {
   return key;
 }
 
-function secretKeys(secret: string | readonly string[], where: string): Uint8Array<ArrayBuffer>[] {
-  const list: unknown[] = typeof secret === "string" ? [secret] : Array.isArray(secret) ? secret : [];
+function secretKeys(
+  secret: string | readonly (string | undefined)[] | undefined,
+  where: string,
+): Uint8Array<ArrayBuffer>[] {
+  if (secret === undefined) throw notSet(`${where} secret`);
+  const list: unknown[] =
+    typeof secret === "string" ? [secret] : Array.isArray(secret) ? givenSecrets(secret, where) : [];
   if (list.length === 0) throw new OpentrailError("CONFIG", `${where} needs a secret.`);
   return list.map((s) => secretKey(s, where));
 }
@@ -223,7 +231,7 @@ function toWire(event: AuditEvent): WebhookEvent {
 export function webhookSink(options: WebhookSinkOptions): OpentrailPlugin {
   const url = String(options.url);
   if (!/^https?:\/\//.test(url)) throw new OpentrailError("CONFIG", `webhookSink() needs an http or https URL.`);
-  const keys = options.secret === undefined ? undefined : secretKeys(options.secret, "webhookSink()");
+  const keys = "secret" in options ? secretKeys(options.secret, "webhookSink()") : undefined;
   const timeout = parseDuration(options.timeout ?? "10s", "timeout");
   const send = options.fetch ?? globalThis.fetch;
   if (typeof send !== "function") throw new OpentrailError("CONFIG", "webhookSink() needs fetch. Pass `fetch`.");
@@ -275,8 +283,8 @@ export function webhookSink(options: WebhookSinkOptions): OpentrailPlugin {
 }
 
 export interface VerifyWebhookOptions {
-  /** The secret, or a list while you change it (any one may match). */
-  secret: string | readonly string[];
+  /** The secret, or a list while you change it (any one may match). An error when it is `undefined`. */
+  secret: string | readonly (string | undefined)[] | undefined;
   /** Refuses requests signed longer ago than this, or as far ahead, against replays. Default `"5m"`. */
   tolerance?: Duration;
   /** The time to check against. Default now. */

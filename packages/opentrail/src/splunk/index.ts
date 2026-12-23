@@ -1,5 +1,6 @@
 import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
+import { notSet } from "../given";
 import { answered, httpError, isRedirect, NO_REDIRECT } from "../http-sink";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import type { AuditEvent } from "../types";
@@ -13,7 +14,7 @@ export type SplunkFields = Record<string, string | string[]>;
 
 export interface SplunkSinkOptions {
   /** An HTTP Event Collector (HEC) token. */
-  token: string;
+  token: string | undefined;
   /**
    * Your HTTP Event Collector's address, such as
    * `"https://splunk.acme.com:8088"` or, on Splunk Cloud,
@@ -268,12 +269,13 @@ async function refusal(response: Response, events: boolean): Promise<Error> {
  * ```ts
  * const audit = opentrail({
  *   database: drizzleAdapter(db),
- *   plugins: [splunkSink({ url: "https://splunk.acme.com:8088", token: process.env.SPLUNK_HEC_TOKEN!, index: "audit" })],
+ *   plugins: [splunkSink({ url: "https://splunk.acme.com:8088", token: process.env.SPLUNK_HEC_TOKEN, index: "audit" })],
  * });
  * audit.startDelivery();
  * ```
  */
 export function splunkSink(options: SplunkSinkOptions): OpentrailPlugin {
+  if ("token" in options && options.token === undefined) throw notSet("splunkSink() token");
   if (typeof options.token !== "string" || options.token.length === 0) {
     throw new OpentrailError("CONFIG", "splunkSink() needs a token, from an HTTP Event Collector input.");
   }

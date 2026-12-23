@@ -416,6 +416,14 @@ describe("checkpoints", () => {
       }: { secret?: string; privateKey?: string; publicKey?: string | string[]; secretUntil?: string },
     ) => opentrail({ database, secret, plugins: [region], checkpoints: { delay: 0, maxEvents: 2, ...checkpoints } });
 
+    it("refuses a key that isn't set, instead of signing with the secret", () => {
+      const unset: string | undefined = undefined;
+      const options = { database: memoryAdapter(), secret: SECRET };
+      expect(() => opentrail({ ...options, checkpoints: { privateKey: unset } })).toThrow(/privateKey isn't set/);
+      expect(() => opentrail({ ...options, checkpoints: { publicKey: unset } })).toThrow(/publicKey isn't set/);
+      expect(() => opentrail({ ...options, checkpoints: {} })).not.toThrow();
+    });
+
     it("signs with the private key, and verifies with the public key alone", async () => {
       const { privateKey, publicKey } = await keyPair();
       const database = memoryAdapter();

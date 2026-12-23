@@ -6,6 +6,7 @@
 
 import { parseDuration } from "./duration";
 import { OpentrailError } from "./errors";
+import { givenSecrets, notSet } from "./given";
 import type { Duration } from "./plugin";
 import type { ColumnNames } from "./schema";
 import { missingSecret } from "./secret";
@@ -34,7 +35,7 @@ export interface CheckpointOptions {
    * private key's own public key is accepted without it. Pass a list to
    * rotate. With only `publicKey`, the instance verifies but can't make checkpoints.
    */
-  publicKey?: string | readonly string[];
+  publicKey?: string | readonly (string | undefined)[];
   /**
    * For a log that `secret` signed before you set a key pair: the hash of the
    * last checkpoint it signed. `verify()` takes `secret`'s signature up to
@@ -130,9 +131,14 @@ export function resolveCheckpointOptions(
 ): CheckpointConfig {
   const secrets = secret ?? [];
   const privateKey = options.privateKey === undefined ? undefined : keyOption(options.privateKey, "privateKey");
-  const publicKeys = (typeof options.publicKey === "string" ? [options.publicKey] : [...(options.publicKey ?? [])]).map(
-    (k) => keyOption(k, "publicKey"),
-  );
+  // A key that was meant to be there: going on with only the secret would sign, or accept, less than was asked for.
+  for (const name of ["privateKey", "publicKey"] as const) {
+    if (name in options && options[name] === undefined) throw notSet(`checkpoints.${name}`);
+  }
+  const { publicKey = [] } = options;
+  const publicKeys = (
+    typeof publicKey === "string" ? [publicKey] : givenSecrets(publicKey, "checkpoints.publicKey")
+  ).map((k) => keyOption(k, "publicKey"));
   if (secrets.length === 0 && !privateKey && publicKeys.length === 0) {
     throw missingSecret("checkpoints, without a privateKey or publicKey,");
   }

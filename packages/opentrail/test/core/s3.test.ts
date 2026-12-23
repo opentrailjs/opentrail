@@ -202,6 +202,36 @@ describe("s3Sink", () => {
     ).toThrow(/GOVERNANCE or COMPLIANCE/);
   });
 
+  it("refuses access keys that aren't set, instead of signing with them", async () => {
+    const unset: string | undefined = undefined;
+    const bucket = { bucket: "audit-archive", region: "eu-west-1" };
+    expect(() => s3Sink({ ...bucket, credentials: { accessKeyId: unset, secretAccessKey: "key" } })).toThrow(
+      /credentials.accessKeyId isn't set/,
+    );
+    expect(() => s3Sink({ ...bucket, credentials: { accessKeyId: "id", secretAccessKey: unset } })).toThrow(
+      /credentials.secretAccessKey isn't set/,
+    );
+    // Keys from a function are only known when a batch goes.
+    const { endpoint, puts } = await fakeS3();
+    const warnings: string[] = [];
+    const audit = opentrail({
+      database: memoryAdapter(),
+      plugins: [
+        s3Sink({
+          ...bucket,
+          endpoint,
+          maxWait: 0,
+          credentials: () => ({ accessKeyId: unset, secretAccessKey: "key" }),
+        }),
+      ],
+      logger: { warn: (m, error) => void warnings.push(`${m} ${error}`) },
+    });
+    await audit.log({ action: "invoice.created" });
+    expect((await audit.deliver()).sinks[0]).toMatchObject({ sent: 0 });
+    expect(puts).toEqual([]);
+    expect(warnings.join()).toMatch(/credentials.accessKeyId isn't set/);
+  });
+
   it("uses the amazonaws.com.cn host names in the AWS China regions", async () => {
     const urls: string[] = [];
     for (const region of ["cn-north-1", "cn-northwest-1"]) {

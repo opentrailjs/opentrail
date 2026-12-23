@@ -3,8 +3,8 @@
 // https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html
 
 export interface S3Credentials {
-  accessKeyId: string;
-  secretAccessKey: string;
+  accessKeyId: string | undefined;
+  secretAccessKey: string | undefined;
   /** For temporary credentials, such as from an IAM role. */
   sessionToken?: string;
 }

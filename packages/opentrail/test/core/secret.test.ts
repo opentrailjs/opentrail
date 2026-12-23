@@ -107,6 +107,17 @@ describe("one secret", () => {
     expect((await app(database, SECRET).query()).events.map((x) => x.target?.name)).toContain("Alice Doe");
   });
 
+  it("takes a list with an old secret that isn't set any more, but not without the first", async () => {
+    const unset: string | undefined = undefined;
+    const database = memoryAdapter();
+    const checkpoints = { delay: 0 };
+    const audit = opentrail({ database, checkpoints, secret: [SECRET, unset] });
+    await audit.log({ action: "invoice.created" });
+    await audit.checkpoint();
+    expect((await opentrail({ database, checkpoints, secret: SECRET }).verify()).ok).toBe(true);
+    expect(() => opentrail({ database, checkpoints, secret: [unset, SECRET] })).toThrow(/first secret isn't set/);
+  });
+
   it("needs a secret, from the option or OPENTRAIL_SECRET, for the features that use one", async () => {
     const database = memoryAdapter();
     expect(() => opentrail({ database, personalData: {} })).toThrow(/secret option or OPENTRAIL_SECRET/);

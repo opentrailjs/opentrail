@@ -105,6 +105,21 @@ describe("webhookSink", () => {
     expect(received[0]?.headers["webhook-signature"]).toBeUndefined();
   });
 
+  it("refuses a secret that isn't set, instead of sending without a signature", () => {
+    const unset: string | undefined = undefined;
+    expect(() => webhookSink({ url: "https://siem.example.com", secret: unset })).toThrow(/secret isn't set/);
+    expect(() => webhookSink({ url: "https://siem.example.com", secret: [unset, SECRET] })).toThrow(
+      /first secret isn't set/,
+    );
+    // One you are done with may be gone.
+    expect(() => webhookSink({ url: "https://siem.example.com", secret: [SECRET, unset] })).not.toThrow();
+  });
+
+  it("refuses to check a signature with a secret that isn't set", async () => {
+    const unset: string | undefined = undefined;
+    await expect(verifyWebhook("{}", {}, { secret: unset })).rejects.toThrow(/secret isn't set/);
+  });
+
   it("sends one value for each of its own headers, whatever case the user's headers use", async () => {
     const { url, received } = await receiver();
     const audit = setup(url, {

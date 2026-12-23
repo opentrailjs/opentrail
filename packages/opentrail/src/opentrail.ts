@@ -154,7 +154,7 @@ export interface OpentrailOptions {
    * the first one makes new keys, signatures and headers, and all of them
    * read old ones. Make one with `npx opentrail secret`.
    */
-  secret?: string | readonly string[];
+  secret?: string | readonly (string | undefined)[];
   /** How long a context header stays valid, e.g. `"7d"`. Default `"1d"`. */
   contextMaxAge?: Duration;
   /**
