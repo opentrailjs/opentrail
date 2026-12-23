@@ -24,6 +24,14 @@ export function modelName(name: string, models?: readonly string[]): string {
   return models.find((m) => delegateName(m) === name) ?? name;
 }
 
+/**
+ * The client that writes, when `client` has Prisma's read replicas extension:
+ * a row just written, or one about to change, may not be on a replica yet.
+ */
+export function primaryOf(client: AnyPrisma): AnyPrisma {
+  return typeof client?.$primary === "function" ? client.$primary() : client;
+}
+
 const PROVIDERS: Record<string, GenerateProvider> = {
   postgresql: "pg",
   postgres: "pg",

@@ -14,7 +14,7 @@ import {
   SEARCH_FIELDS,
   type TableDef,
 } from "../index";
-import { type AnyPrisma, delegateName, readProvider } from "./client";
+import { type AnyPrisma, delegateName, primaryOf, readProvider } from "./client";
 import { type GenerateProvider, generatePrismaModel, MODEL_NAME_PATTERN, modelNameFor } from "./generate";
 
 export interface PrismaAdapterOptions extends AdapterOptions {
@@ -120,7 +120,8 @@ function prismaProvider(prisma: AnyPrisma, given: GenerateProvider | undefined):
  * export const audit = opentrail({ database: prismaAdapter(prisma) });
  * ```
  */
-export function prismaAdapter(prisma: AnyPrisma, options: PrismaAdapterOptions = {}): OpentrailAdapter {
+export function prismaAdapter(client: AnyPrisma, options: PrismaAdapterOptions = {}): OpentrailAdapter {
+  const prisma = primaryOf(client);
   const model = options.model ?? (options.tableName ? modelNameFor(options.tableName) : "AuditEvent");
   if (!MODEL_NAME_PATTERN.test(model)) {
     throw new OpentrailError("CONFIG", `Invalid model name "${model}".`);

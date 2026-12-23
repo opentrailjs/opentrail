@@ -1,5 +1,7 @@
 import { eq, inArray, sql } from "drizzle-orm";
+import { withReplicas as mysqlReplicas } from "drizzle-orm/mysql-core";
 import * as pg from "drizzle-orm/pg-core";
+import { withReplicas as sqliteReplicas } from "drizzle-orm/sqlite-core";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { drizzleAdapter, withAudit } from "../../src/drizzle/index";
 import { auditTable } from "../../src/drizzle/schema";
@@ -512,6 +514,48 @@ for (const target of testDatabases) {
           { before: 110, after: 120 },
         ]);
         expect(warn.mock.calls.filter(([m]) => String(m).includes("no transactions"))).toHaveLength(1);
+      });
+
+      it("reads from the primary of a db with replicas, which may lag behind", async () => {
+        const withReplicas = { pg: pg.withReplicas, mysql: mysqlReplicas, sqlite: sqliteReplicas }[target.provider] as (
+          primary: Any,
+          replicas: [Any],
+        ) => Any;
+        const replica = new Proxy(raw, {
+          get(t, prop) {
+            if (prop === "select") {
+              return () => {
+                throw new Error("read from a replica");
+              };
+            }
+            const value = Reflect.get(t, prop, t);
+            return typeof value === "function" ? value.bind(t) : value;
+          },
+        });
+        const spread = withReplicas(raw, [replica]);
+        const own = makeAudit({ database: drizzleAdapter(spread) });
+        const byId = eq(schema.invoices.id, "inv_a");
+        for (const transaction of [undefined, false] as const) {
+          const cdb = withAudit(spread, own, {
+            tables: { invoices: true },
+            ...(transaction === false && { transaction }),
+          });
+          await cdb.insert(schema.invoices).values({ id: "inv_a", ...newInvoice() });
+          await cdb.update(schema.invoices).set({ amount: 110 }).where(byId);
+          // The app's way to read or write on the primary is recorded too.
+          await cdb.$primary.update(schema.invoices).set({ amount: 120 }).where(byId);
+          await cdb.delete(schema.invoices).where(byId);
+          // The app's own reads still go to a replica.
+          expect(() => cdb.select()).toThrow("read from a replica");
+          const recorded = (await own.query({ limit: 100 })).events.reverse();
+          expect(recorded.map((e) => [e.action, e.changes?.amount])).toEqual([
+            ["invoice.created", { before: null, after: 100 }],
+            ["invoice.updated", { before: 100, after: 110 }],
+            ["invoice.updated", { before: 110, after: 120 }],
+            ["invoice.deleted", { before: 120, after: null }],
+          ]);
+          await tdb.truncate([events]);
+        }
       });
 
       it("captures writes in nested transactions", async ({ skip }) => {

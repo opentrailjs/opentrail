@@ -83,6 +83,7 @@ Not recorded: raw SQL (`db.execute`, `sql`), `db.batch`, migrations and changes 
 
 ## Driver notes
 
+- **Read replicas:** with a db made by `withReplicas()`, Opentrail reads and writes on the primary, because a replica may not have the newest rows yet. Your own reads still go to the replicas, and writes on `auditedDb.$primary` are recorded too.
 - **Postgres with a serial id:** add `.returning()` to inserts or set the id, so the event can name the row. Otherwise Opentrail warns and records a summary.
 - **MySQL:** long text fields that aren't indexed, such as the actor and target names, are `TEXT` columns.
 - **MySQL keys compare with case.** MySQL's default collation ignores case, which would make `org_a` and `ORG_A` one organization. The generated schema declares its key columns (ids, action, actor, target, organization, trace and idempotency key) with an `opentrailKey` column type, `VARCHAR` with the `utf8mb4_bin` collation, since Drizzle has no collation option. Search still ignores case. On a table made another way, Opentrail checks every read again in JavaScript, so results stay exact.

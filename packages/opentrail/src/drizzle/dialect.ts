@@ -12,6 +12,14 @@ import type { DrizzleProvider } from "./schema";
 // biome-ignore lint/suspicious/noExplicitAny: Drizzle's db types differ per dialect and driver.
 export type AnyDrizzle = any;
 
+/**
+ * The db that writes, when `db` was made with Drizzle's `withReplicas()`: a
+ * row just written, or one about to change, may not be on a replica yet.
+ */
+export function primaryOf(db: AnyDrizzle): AnyDrizzle {
+  return db?.$primary ?? db;
+}
+
 /** Reads the dialect from a Drizzle database or transaction. */
 export function detectProvider(db: AnyDrizzle, given?: DrizzleProvider): DrizzleProvider {
   const dialect = db?.dialect;
