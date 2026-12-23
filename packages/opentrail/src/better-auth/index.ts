@@ -1304,18 +1304,21 @@ export interface MemberRoleReader {
   };
 }
 
+/** For what Better Auth refuses, with a 4xx: nothing. Any other error, such as the database being down, is thrown on. */
+function refused(error: unknown): null {
+  const status = (error as { statusCode?: unknown } | null)?.statusCode;
+  if (typeof status === "number" && status < 500) return null;
+  throw error;
+}
+
 /**
  * The person's member row in the organization, or null when they aren't in it.
  * The session alone doesn't say: it keeps the organization after someone else
  * removes the person from it.
  */
 async function memberOf(auth: MemberRoleReader, headers: Headers, userId: string, organizationId: string) {
-  const member = await auth.api.getActiveMember?.({ headers }).catch((error: unknown) => {
-    // Not a member: Better Auth answers 400. Anything else, such as the database being down, is a failure.
-    const status = (error as { statusCode?: unknown } | null)?.statusCode;
-    if (typeof status === "number" && status < 500) return null;
-    throw error;
-  });
+  // Not a member: Better Auth answers 400.
+  const member = await auth.api.getActiveMember?.({ headers }).catch(refused);
   return member && member.userId === userId && member.organizationId === organizationId ? member : null;
 }
 
@@ -1339,7 +1342,7 @@ export function accessByRole(auth: MemberRoleReader, access: RolesAccess): Autho
   }
   checkRoles(access, "accessByRole");
   return async (request) => {
-    const session = (await auth.api.getSession({ headers: request.headers }).catch(() => null)) as SessionLike | null;
+    const session = (await auth.api.getSession({ headers: request.headers }).catch(refused)) as SessionLike | null;
     if (!session?.user?.id) return false;
     const organizationId = session.session?.activeOrganizationId;
     if (!organizationId) return false;
@@ -1365,7 +1368,7 @@ export function accessByRole(auth: MemberRoleReader, access: RolesAccess): Autho
  */
 export function ownActivity(auth: MemberRoleReader, options: { organization?: boolean } = {}): Authorize {
   return async (request) => {
-    const session = (await auth.api.getSession({ headers: request.headers }).catch(() => null)) as SessionLike | null;
+    const session = (await auth.api.getSession({ headers: request.headers }).catch(refused)) as SessionLike | null;
     if (!session?.user?.id) return false;
     // An admin impersonating the user reads the user's events, and is the one who did.
     const viewer = sessionActor({ ...session, session: session.session ?? {} } as SessionLike);
