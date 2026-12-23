@@ -29,7 +29,8 @@ const audit = opentrail({
     // Their row among the members of their active organization, or an error when they aren't one.
     const member = await auth.api.getActiveMember({ headers: request.headers }).catch(() => null);
     // Members read their own organization's log and nothing else.
-    return member ? { organizationId: member.organizationId } : false;
+    if (!member) return false;
+    return { organizationId: member.organizationId, viewer: { id: member.userId, name: member.user.name } };
   },
 });
 

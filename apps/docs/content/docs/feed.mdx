@@ -31,7 +31,11 @@ export const audit = opentrail({
     const member = await auth.api
       .getActiveMember({ headers: request.headers })
       .catch(() => null);
-    return member ? { organizationId: member.organizationId } : false;
+    if (!member) return false;
+    return {
+      organizationId: member.organizationId,
+      viewer: { id: member.userId, name: member.user.name },
+    };
   },
 });
 ```
@@ -52,13 +56,15 @@ export const audit = opentrail({
   authorize: async (request) => {
     const user = await getUser(request);
     if (!user || !(await isMember(user.id, user.organizationId))) return false;
-    return { organizationId: user.organizationId };
+    return { organizationId: user.organizationId, viewer: { id: user.id, name: user.name } };
   },
 });
 ```
 
 </Tab>
 </Tabs>
+
+`viewer` says who is reading. It limits nothing: it is the name on the record when that person [downloads the log](/docs/export#each-download-is-logged).
 
 <Callout type="warn" title="Look the membership up">
 A session outlives a membership. If you trust the organization in the session alone, someone you removed from the team can go on reading.
@@ -133,7 +139,8 @@ To show each person their own history:
 authorize: async (request) => {
   const session = await auth.api.getSession({ headers: request.headers });
   if (!session) return false;
-  return { actorId: session.user.id, actorType: "user", includeOnBehalfOf: true };
+  const { id, name } = session.user;
+  return { actorId: id, actorType: "user", includeOnBehalfOf: true, viewer: { id, name } };
 },
 ```
 

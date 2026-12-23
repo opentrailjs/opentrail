@@ -1137,6 +1137,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
 
   // The feed endpoints load on the first request, so apps that only log don't carry them.
   let handler: Promise<Handler> | undefined;
+  let warnedNoViewer = false;
   const loadHandler = () =>
     (handler ??= import("./handler").then((m) =>
       m.createHandler({
@@ -1154,7 +1155,13 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
         get: async (id) => audit.get(id),
         recordExport: async (request, scope, { format, count, cut, filters, hidden }) => {
           // What the app's own middleware found out about the request comes first, as for any event in it.
-          const { ip, userAgent, requestId, traceId } = store.get() ?? {};
+          const { actor, ip, userAgent, requestId, traceId } = store.get() ?? {};
+          if (!scope.viewer && !actor && !warnedNoViewer) {
+            warnedNoViewer = true;
+            logger.warn(
+              '[opentrail] Someone downloaded the log, and it was recorded as "system" because authorize doesn\'t say who is reading. Return the person from authorize too, as in { organizationId, viewer: { id: user.id, name: user.name } }.',
+            );
+          }
           const seen = requestContext(request, { clientIp: options.rateLimit?.clientIp });
           await audit.log({
             action: EXPORT_ACTION,

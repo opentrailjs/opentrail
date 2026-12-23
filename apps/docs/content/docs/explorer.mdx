@@ -50,7 +50,8 @@ export const adminAudit = opentrail({
   basePath: "/api/admin/audit",
   authorize: async (request) => {
     const session = await auth.api.getSession({ headers: request.headers });
-    return session?.user.role === "admin" ? { all: true } : false;
+    if (session?.user.role !== "admin") return false;
+    return { all: true, viewer: { id: session.user.id, name: session.user.name } };
   },
 });
 ```

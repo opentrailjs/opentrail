@@ -770,6 +770,19 @@ describe("export record", () => {
     expect(record?.organizationId).toBeUndefined();
   });
 
+  it("warns once when a download can't say who took it", async () => {
+    const logger = { warn: vi.fn() };
+    const { audit } = setup({ authorize: () => ({ organizationId: "org_a" }), logger });
+    await audit.withContext({ actor: abebe }, () => audit.handler(get("/api/audit/export")));
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect((await audit.handler(get("/api/audit/export"))).status).toBe(200);
+    expect((await audit.handler(get("/api/audit/export"))).status).toBe(200);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn.mock.calls[0]?.[0]).toMatch(/download.*"system".*viewer: \{ id/s);
+    const actors = (await audit.query({ action: "audit_log.exported" })).events.map((e) => e.actor.id);
+    expect(actors).toEqual(["system", "system", "u_abebe"]);
+  });
+
   it("records the IP and trace the app's middleware set, and reads the IP as the rate limit does", async () => {
     const headers = { "x-forwarded-for": "203.0.113.7", "cf-connecting-ip": "198.51.100.2", "user-agent": "Firefox" };
     const setups = {
