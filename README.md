@@ -163,7 +163,7 @@ const producer = kafkaProducer(audit, kafka.producer());
 await consumer.run({ eachMessage: kafkaSource(audit, ({ message }) => payInvoice(message)) });
 ```
 
-A failed write logs a warning and the request goes on. Write inside your transaction with `audit.log(event, { tx })`, or pass `onError: "throw"`, and a failed write fails the operation instead.
+A failed write logs a warning and the request goes on. Write inside your transaction with `audit.log(event, { tx })`, or pass `onError: "throw"`, and a failed write fails the operation instead. The changes `withAudit` and `opentrailExtension` record always commit together with their events.
 
 ## Entry points
 

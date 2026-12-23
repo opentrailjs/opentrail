@@ -63,10 +63,10 @@ export interface WithAuditOptions {
    */
   schema?: Record<string, unknown>;
   /**
-   * Outside `db.transaction()`, Opentrail runs each update, delete and upsert
-   * it records in a transaction of its own. It locks the rows before reading
-   * them (as the statement does, on Postgres and MySQL), so the event shows that
-   * statement and nothing else, and the event commits or rolls back with it.
+   * Outside `db.transaction()`, Opentrail runs each write it records in a
+   * transaction of its own, so the event commits or rolls back with it. It
+   * locks the rows before reading them (as the statement does, on Postgres and
+   * MySQL), so the event shows that statement and nothing else.
    * Default true. `false` turns it off: the rows aren't locked, and the event
    * is written after the change. Synchronous SQLite drivers (better-sqlite3,
    * bun:sqlite, Durable Objects, Expo SQLite, sql.js) can't wait for the event
@@ -1435,19 +1435,13 @@ function isUpsert(shared: Shared, cfg: AnyDrizzle): boolean {
 }
 
 /**
- * Whether Opentrail runs this statement in a transaction of its own: an
- * update, delete or upsert outside `db.transaction()`, on a driver whose
- * transactions can wait for the reads and the event.
+ * Whether Opentrail runs a write it records in a transaction of its own: one
+ * outside `db.transaction()`, on a driver whose transactions can wait for the
+ * reads and the event.
  */
-function ownsTransaction(
-  shared: Shared,
-  scope: Scope,
-  kind: "insert" | "update" | "delete",
-  target: AnyDrizzle,
-): boolean {
+function ownsTransaction(shared: Shared, scope: Scope): boolean {
   if (scope.inTx || shared.options.transaction === false) return false;
-  if (scope.raw.resultKind === "sync" || typeof scope.raw.transaction !== "function") return false;
-  return kind !== "insert" || isUpsert(shared, target.config ?? {});
+  return scope.raw.resultKind !== "sync" && typeof scope.raw.transaction === "function";
 }
 
 /** The same query builder, on `tx`: Drizzle binds a builder to the session it was made on. */
@@ -1585,8 +1579,8 @@ async function inOwnTransaction<T>(
     if (!shared.warnedNoTransaction) {
       shared.warnedNoTransaction = true;
       (shared.audit.options.logger ?? console).warn(
-        "[opentrail] This Drizzle driver has no transactions withAudit can open, so it records updates and deletes " +
-          "without locking their rows, and writes their events after the change. Pass transaction: false to " +
+        "[opentrail] This Drizzle driver has no transactions withAudit can open, so it records changes " +
+          "without locking their rows, and writes their events after them. Pass transaction: false to " +
           "withAudit to stop it trying.",
         error,
       );
@@ -1641,7 +1635,7 @@ function wrapBuilder(
     }
     const awaited = (s: Scope, t: AnyDrizzle, statement: () => Promise<unknown>) =>
       runAwaited(shared, s, steps(s, t), statement);
-    if (!ownsTransaction(shared, scope, kind, target)) return awaited(scope, target, go);
+    if (!ownsTransaction(shared, scope)) return awaited(scope, target, go);
     return inOwnTransaction(
       shared,
       scope,
