@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../src/adapters/memory";
 import { toNextJsHandler } from "../../src/next";
 import { type OpentrailOptions, opentrail } from "../../src/opentrail";
@@ -82,6 +82,17 @@ describe("the CSRF check", () => {
     expect(await status(audit, post(cookie))).toBe(403);
   });
 
+  it("checks what the function returns as it checks a list", async () => {
+    const warn = vi.fn();
+    for (const pattern of ["*", "https://*", "https://a.test/path"]) {
+      const audit = setup({ trustedOrigins: () => [pattern], logger: { warn } });
+      const res = await audit.handler(post({ cookie: "session=1", origin: "https://evil.test" }));
+      expect(res.status).toBe(500);
+      expect(res.headers.get("access-control-allow-origin")).toBeNull();
+      expect(String(warn.mock.lastCall)).toContain(`trustedOrigins has "${pattern}"`);
+    }
+  });
+
   it("is off with disableCSRFCheck", async () => {
     const audit = setup({ disableCSRFCheck: true });
     expect(await status(audit, post({ cookie: "session=1", origin: "https://evil.test" }))).toBe(200);
@@ -132,6 +143,29 @@ describe("OPTIONS and CORS", () => {
     // Its own origin needs no CORS headers.
     const same = await audit.handler(new Request(`${APP}/api/audit/feed`, { headers: { origin: APP } }));
     expect(same.headers.get("access-control-allow-origin")).toBeNull();
+  });
+
+  it("keeps the headers a route exposes, the export's count and a plugin's own", async () => {
+    const exposes = {
+      id: "stats",
+      endpoints: {
+        stats: {
+          path: "/stats",
+          handler: () =>
+            new Response("ok", { headers: { "access-control-expose-headers": "x-stats-total, Retry-After" } }),
+        },
+      },
+    };
+    const audit = setup({ plugins: [exposes] });
+    const exposed = async (path: string) => {
+      const headers = { origin: "https://admin.example.com" };
+      const res = await audit.handler(new Request(`${APP}/api/audit${path}`, { headers }));
+      expect(res.status).toBe(200);
+      return res.headers.get("access-control-expose-headers")?.split(", ") ?? [];
+    };
+    const always = ["opentrail-next-cursor", "content-disposition", "retry-after", "x-retry-after"];
+    expect((await exposed("/export?format=csv")).sort()).toEqual([...always, "opentrail-export-count"].sort());
+    expect((await exposed("/stats")).sort()).toEqual([...always, "x-stats-total"].sort());
   });
 
   it("is served by toNextJsHandler's OPTIONS", async () => {

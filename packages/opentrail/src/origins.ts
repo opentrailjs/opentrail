@@ -1,5 +1,5 @@
 import { BASE_ERROR_CODES } from "./error-codes";
-import type { TrustedOrigins } from "./origins-config";
+import { checkTrustedOrigins, type TrustedOrigins } from "./origins-config";
 
 /** A pattern's host part as a regular expression: `*` is one or more labels. */
 function hostPattern(host: string): RegExp {
@@ -32,7 +32,7 @@ function refused(code: string, message: string): Response {
 }
 
 /** Headers a page on another trusted origin may read from an answer. */
-const EXPOSED = "opentrail-next-cursor, content-disposition, retry-after, x-retry-after";
+const EXPOSED = ["opentrail-next-cursor", "content-disposition", "retry-after", "x-retry-after"];
 
 export interface OriginGuard {
   /** The other origin a page may read this answer from, when it is trusted. */
@@ -50,7 +50,9 @@ export function createOriginGuard(trusted: TrustedOrigins | undefined, disableCS
     // the request's URL can say http while the page is on https.
     if (origin.host.toLowerCase() === new URL(request.url).host.toLowerCase()) return true;
     const list = typeof trusted === "function" ? await trusted(request) : (trusted ?? []);
-    return list.some((pattern) => typeof pattern === "string" && matches(origin, pattern));
+    // A list given to opentrail() was checked at startup. A function's is checked as it comes.
+    if (typeof trusted === "function") checkTrustedOrigins(list);
+    return list.some((pattern) => matches(origin, pattern));
   }
 
   return {
@@ -100,7 +102,12 @@ export function withCors(response: Response, origin: string): Response {
   const set = (r: Response) => {
     r.headers.set("access-control-allow-origin", origin);
     r.headers.set("access-control-allow-credentials", "true");
-    if (r.status !== 204) r.headers.set("access-control-expose-headers", EXPOSED);
+    if (r.status !== 204) {
+      // Added to the ones the route exposes itself, such as an export's count.
+      const own = (r.headers.get("access-control-expose-headers") ?? "").toLowerCase().split(",");
+      const names = new Set([...EXPOSED, ...own.map((h) => h.trim()).filter(Boolean)]);
+      r.headers.set("access-control-expose-headers", [...names].join(", "));
+    }
     const vary = r.headers.get("vary");
     if (!vary?.split(",").some((v) => v.trim().toLowerCase() === "origin")) {
       r.headers.set("vary", vary ? `${vary}, Origin` : "Origin");
