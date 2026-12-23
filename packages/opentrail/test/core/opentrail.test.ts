@@ -58,6 +58,7 @@ describe("log", () => {
     const audit = opentrail({ database: memoryAdapter() });
     // Runs only when awaited, after withContext has returned, as a Drizzle or Prisma query does.
     const lazy: PromiseLike<Awaited<ReturnType<typeof audit.log>>> = {
+      // biome-ignore lint/suspicious/noThenProperty: a lazy query is a thenable, as Drizzle's and Prisma's are.
       then: (resolve, reject) => audit.log({ action: "invoice.paid" }).then(resolve, reject),
     };
     const event = await audit.withContext({ actor: { type: "user", id: "u_1" }, organizationId: "org_a" }, () => lazy);
