@@ -134,11 +134,17 @@ Delivery sends every event at least once. Now and then an event can arrive twice
 
 Events go out oldest first, but not always in strict id order. An event's id comes from the clock of the server that wrote it, and a transaction can commit a little after a later one, so an event can appear below ids a sink has already sent. Delivery is built for that: each sink remembers the events it sent in the last `window`, 30 seconds by default, and every run sends any event in that window it hasn't sent yet. Such a late event arrives after the newer ones, so order by id or `occurredAt` on the receiving side when order matters.
 
-The window has to cover your longest transaction plus the clock difference between your servers. An event that commits more than `window` after its id was made is not sent. Make the window longer if your transactions run longer:
+<Callout type="warn" title="Transactions longer than the window">
+An event that commits more than `window` after it was logged is not sent, and nothing reports it: `deliveryHealth()` and `prune()` count it as sent.
+</Callout>
+
+An event gets its id when you call `log()`. So in a long transaction, such as an import, log at the end of it. If that isn't enough, make the window longer than your longest transaction plus the clock difference between your servers:
 
 ```ts
 opentrail({ database, plugins, delivery: { window: "2m" } });
 ```
+
+If one was missed, send it with [`redeliver()`](#dead-letters). It takes any event's id.
 
 A sink remembers up to 2000 events from inside the window. Above that, about 67 events a second with the default window, newer events wait until they are older than the window before they go: a busy sink then runs up to `window` behind, and nothing is skipped. Keep your servers in sync with NTP: when an event arrives from a server whose clock is ahead by more than the window, delivery logs a warning.
 
