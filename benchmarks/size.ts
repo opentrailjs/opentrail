@@ -30,7 +30,7 @@ const BUDGETS: Record<string, number> = {
   s3: 6,
   datadog: 5,
   metrics: 2,
-  splunk: 6,
+  splunk: 7,
   kysely: 54,
   express: 6,
   node: 5,

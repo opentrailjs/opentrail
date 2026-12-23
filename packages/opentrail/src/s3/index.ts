@@ -1,6 +1,7 @@
 import type { Checkpoint } from "../checkpoint";
 import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
+import { notSet } from "../given";
 import { httpError, isRedirect, NO_REDIRECT } from "../http-sink";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import type { AuditEvent } from "../types";
@@ -91,6 +92,14 @@ function base64(bytes: ArrayBuffer): string {
   return btoa(String.fromCharCode(...new Uint8Array(bytes)));
 }
 
+/** Refuses access keys that aren't set, which S3 would answer with a 403 that says nothing of it. */
+function checked(credentials: S3Credentials): S3Credentials {
+  for (const name of ["accessKeyId", "secretAccessKey"] as const) {
+    if (!credentials[name]) throw notSet(`S3 credentials.${name}`);
+  }
+  return credentials;
+}
+
 /** Makes a writer for one bucket. `s3Sink` and `archiveCheckpoints` use it; you can too. */
 export function s3Writer(options: S3Options): S3Writer {
   if (typeof options.bucket !== "string" || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(options.bucket)) {
@@ -100,6 +109,7 @@ export function s3Writer(options: S3Options): S3Writer {
     throw new OpentrailError("CONFIG", "S3 needs a region, such as us-east-1 (or auto for Cloudflare R2).");
   }
   if (!options.credentials) throw new OpentrailError("CONFIG", "S3 needs credentials.");
+  if (typeof options.credentials !== "function") checked(options.credentials);
   const endpoint = new URL(options.endpoint ?? `https://${amazonHost(options.region)}`);
   if (endpoint.protocol !== "https:" && endpoint.protocol !== "http:") {
     throw new OpentrailError("CONFIG", "The S3 endpoint must be an http or https URL.");
@@ -124,7 +134,8 @@ export function s3Writer(options: S3Options): S3Writer {
   return {
     key: (name) => `${prefix}${name}`,
     async put(key, body, contentType, opts = {}) {
-      const credentials = typeof options.credentials === "function" ? await options.credentials() : options.credentials;
+      const credentials =
+        typeof options.credentials === "function" ? checked(await options.credentials()) : options.credentials;
       const bytes = new TextEncoder().encode(body);
       const digest = await sha256(bytes);
       const headers: Record<string, string> = {
@@ -195,7 +206,7 @@ function day(date: Date): string {
  *     s3Sink({
  *       bucket: "acme-audit-archive",
  *       region: "eu-west-1",
- *       credentials: { accessKeyId: process.env.AWS_ACCESS_KEY_ID!, secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY! },
+ *       credentials: { accessKeyId: process.env.AWS_ACCESS_KEY_ID, secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY },
  *       objectLock: { mode: "COMPLIANCE", retain: "400d" },
  *     }),
  *   ],

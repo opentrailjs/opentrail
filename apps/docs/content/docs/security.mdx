@@ -115,7 +115,7 @@ One secret serves every feature that needs a key: `secret` in `opentrail()`, or 
 | [Queue context headers](/docs/queues) | Encrypts the header that carries the actor to a worker |
 | [Hashed values](/docs/concepts#redaction) | Keys the hash of `mode: "hash"` fields. Without a secret, the hash is plain SHA-256 |
 
-No feature uses the secret itself: each derives its own key from it with HKDF, so a key one feature gives away tells nothing about another's. A feature that needs the secret refuses to start without one.
+No feature uses the secret itself: each derives its own key from it with HKDF, so a key one feature gives away tells nothing about another's. A feature that needs the secret refuses to start without one. The same goes for any other secret you pass, such as a webhook's or a checkpoint key: when its environment variable is missing, your app doesn't start, instead of running with less protection.
 
 To rotate it, pass a list. The first secret makes new signatures, keys and headers, and every listed one is tried when reading:
 
@@ -123,7 +123,7 @@ To rotate it, pass a list. The first secret makes new signatures, keys and heade
 secret: [process.env.OPENTRAIL_SECRET, process.env.OPENTRAIL_SECRET_OLD],
 ```
 
-Drop the old one only when nothing needs it anymore:
+An old one may be gone from the environment already, but the first must be there. Drop the old one only when nothing needs it anymore:
 
 - context headers in messages still in a queue need it until they are consumed or expire (`contextMaxAge`, one day by default);
 - personal data keys need it until you run [`opentrail rewrap-keys`](/docs/personal-data#turn-it-on);
