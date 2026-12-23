@@ -333,6 +333,16 @@ function sessionActor(session: SessionLike): Actor {
   return userActor(session.user);
 }
 
+/**
+ * Who did something with their own account, and in which organization: the one
+ * active in their session, when there is one. Without a session, `user` did it.
+ */
+function actedBy(session: SessionLike | null, user?: UserLike): { actor: Actor; organizationId?: string } {
+  if (!session) return { actor: userActor(user as UserLike) };
+  const organizationId = session.session.activeOrganizationId;
+  return organizationId ? { actor: sessionActor(session), organizationId } : { actor: sessionActor(session) };
+}
+
 function userTarget(user: UserLike): { type: "user"; id: string; name?: string } {
   const target: { type: "user"; id: string; name?: string } = { type: "user", id: user.id };
   if (user.name) target.name = user.name;
@@ -406,7 +416,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
       /** The API key an update or delete is about, as it was before. */
       apiKey?: ApiKeyLike;
       /** The sessions a revoke ends, counted before it runs, and who ends them. */
-      sessions?: { userId: string; count: number; actor: Actor };
+      sessions?: { userId: string; count: number; by: ReturnType<typeof actedBy> };
     }
   >();
   // Requests that started a session. Better Auth's own paths are known; SSO, device sign-in and any
@@ -546,7 +556,8 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
     const adapter = ctx.context.internalAdapter;
     const caller = await resolveSession(ctx);
     if (!caller) return undefined;
-    const actor = sessionActor(caller);
+    // An admin's own organization has nothing to do with whose sessions they end.
+    const by = ctx.path.startsWith("/admin/") ? { actor: sessionActor(caller) } : actedBy(caller);
     const body = (ctx.body ?? {}) as { token?: unknown; sessionToken?: unknown; userId?: unknown };
     const active = async (userId: string) =>
       ((await adapter.listSessions(userId).catch(() => [])) as { token: string; expiresAt: Date | string }[]).filter(
@@ -562,18 +573,18 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
         if (typeof userId !== "string") return undefined;
         // A person may only end their own: Better Auth ignores anyone else's token.
         if (ctx.path === "/revoke-session" && userId !== caller.user.id) return undefined;
-        return { userId, count: 1, actor };
+        return { userId, count: 1, by };
       }
       case "/revoke-other-sessions": {
         const others = (await active(caller.user.id)).filter((s) => s.token !== caller.session.token);
-        return { userId: caller.user.id, count: others.length, actor };
+        return { userId: caller.user.id, count: others.length, by };
       }
       case "/revoke-sessions":
-        return { userId: caller.user.id, count: (await active(caller.user.id)).length, actor };
+        return { userId: caller.user.id, count: (await active(caller.user.id)).length, by };
       case "/admin/revoke-user-sessions": {
         if (typeof body.userId !== "string" && typeof body.userId !== "number") return undefined;
         const userId = String(body.userId);
-        return { userId, count: (await active(userId)).length, actor };
+        return { userId, count: (await active(userId)).length, by };
       }
       default:
         return undefined;
@@ -646,7 +657,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
                   const user = (await findUser(ctx, userId)) ?? { id: userId };
                   const session = await resolveSession(ctx);
                   await record(ctx, "user.account_linked", {
-                    actor: session ? sessionActor(session) : userActor(user),
+                    ...actedBy(session, user),
                     target: userTarget(user),
                     metadata: { provider: account.providerId },
                   });
@@ -659,7 +670,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
                   const user = (await findUser(ctx, account.userId)) ?? { id: account.userId };
                   const session = await resolveSession(ctx);
                   await record(ctx, "user.account_unlinked", {
-                    actor: session ? sessionActor(session) : userActor(user),
+                    ...actedBy(session, user),
                     target: userTarget(user),
                     metadata: { provider: account.providerId },
                   });
@@ -681,7 +692,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
                     createdUsers.set(ctx.context, (createdUsers.get(ctx.context) ?? new Set()).add(user.id));
                   const session = ctx ? currentSession(ctx) : null;
                   await record(ctx, "user.signed_up", {
-                    actor: session ? sessionActor(session) : userActor(user),
+                    ...actedBy(session, user),
                     target: userTarget(user),
                     metadata: { method: methodOf(ctx) },
                   });
@@ -695,7 +706,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
                   if (from && from.userId === user.id && user.email && user.email !== from.before) {
                     const session = currentSession(ctx);
                     await record(ctx, "user.email_changed", {
-                      actor: session ? sessionActor(session) : userActor(user),
+                      ...actedBy(session, user),
                       target: userTarget(user),
                       changes: { email: { before: from.before, after: user.email } },
                     });
@@ -705,7 +716,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
                   if (String(ctx.path).startsWith("/two-factor/") && typeof user.twoFactorEnabled === "boolean") {
                     const session = await resolveSession(ctx);
                     await record(ctx, user.twoFactorEnabled ? "user.two_factor_enabled" : "user.two_factor_disabled", {
-                      actor: session ? sessionActor(session) : userActor(user),
+                      ...actedBy(session, user),
                       target: userTarget(user),
                     });
                     return;
@@ -719,7 +730,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
                 async after(user: UserLike, ctx: Ctx | null) {
                   const session = ctx ? currentSession(ctx) : null;
                   await record(ctx, "user.deleted", {
-                    actor: session ? sessionActor(session) : userActor(user),
+                    ...actedBy(session, user),
                     target: userTarget(user),
                   });
                 },
@@ -792,7 +803,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
               () => null,
             )) as SessionLike | null;
             if (!session) return;
-            await record(ctx, "user.signed_out", { actor: sessionActor(session), target: userTarget(session.user) });
+            await record(ctx, "user.signed_out", { ...actedBy(session), target: userTarget(session.user) });
           }),
         },
         {
@@ -881,7 +892,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
               // Someone already signed in who confirms an email or turns two-factor on gets a renewed session, not a sign-in.
               if (before?.signedInAs === newSession.user.id) return;
               await record(ctx, "user.signed_in", {
-                actor: sessionActor(newSession),
+                ...actedBy(newSession),
                 target: userTarget(newSession.user),
                 metadata: { method },
               });
@@ -922,7 +933,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
             if ((await resolveSession(ctx))?.user.id === newSession.user.id) return;
             const provider: unknown = ctx.params?.providerId;
             await record(ctx, "user.signed_in", {
-              actor: sessionActor(newSession),
+              ...actedBy(newSession),
               target: userTarget(newSession.user),
               metadata: { method: methodOf(ctx), provider: typeof provider === "string" ? provider : undefined },
             });
@@ -935,7 +946,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
             const session = await resolveSession(ctx);
             if (!session) return;
             await record(ctx, "user.password_changed", {
-              actor: sessionActor(session),
+              ...actedBy(session),
               target: userTarget(session.user),
             });
           }),
@@ -1002,7 +1013,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
               await record(ctx, "user.password_set", { actor: sessionActor(session), target: userTarget(user) });
               return;
             }
-            await record(ctx, "user.password_set", { actor: sessionActor(session), target: userTarget(session.user) });
+            await record(ctx, "user.password_set", { ...actedBy(session), target: userTarget(session.user) });
           }),
         },
         {
@@ -1014,7 +1025,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
             if (!succeeded(ctx) || !ended || out?.status === false || out?.success === false) return;
             const user = (await findUser(ctx, ended.userId)) ?? { id: ended.userId };
             await record(ctx, "user.session_revoked", {
-              actor: ended.actor,
+              ...ended.by,
               target: userTarget(user),
               metadata: { sessions: SESSION_REVOKE_PATHS[ctx.path], count: ended.count },
             });
@@ -1031,7 +1042,7 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
             const user = (await findUser(ctx, key.userId)) ?? { id: key.userId };
             const session = await resolveSession(ctx);
             await record(ctx, added ? "user.passkey_added" : "user.passkey_removed", {
-              actor: session ? sessionActor(session) : userActor(user),
+              ...actedBy(session, user),
               target: userTarget(user),
               metadata: { passkeyId: key.id, name: key.name ?? undefined, deviceType: key.deviceType },
             });

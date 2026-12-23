@@ -6,7 +6,7 @@ import { defineActions, memoryAdapter, opentrail } from "../../src/index";
 
 const PASSWORD = "correct horse battery staple";
 
-async function setup() {
+async function setup(activeOrganizationId?: () => string | undefined) {
   // strictActions proves every event the plugin writes is one it declares.
   const audit = opentrail({
     database: memoryAdapter(),
@@ -15,7 +15,19 @@ async function setup() {
     logger: { warn: vi.fn() },
   });
   const t = await getTestInstance(
-    { emailAndPassword: { enabled: true }, plugins: [organization(), opentrailAudit({ audit })] },
+    {
+      emailAndPassword: { enabled: true },
+      user: { deleteUser: { enabled: true } },
+      // As Better Auth's docs show, for a session that starts in an organization.
+      databaseHooks: {
+        session: {
+          create: {
+            before: async (session) => ({ data: { ...session, activeOrganizationId: activeOrganizationId?.() } }),
+          },
+        },
+      },
+      plugins: [organization(), opentrailAudit({ audit })],
+    },
     { disableTestUser: true },
   );
   async function person(email: string, name: string) {
@@ -63,6 +75,34 @@ describe("organization events", () => {
     expect(await t.all("organization.deleted")).toMatchObject([
       { actor: { id: abebe.id }, target: { ...target, name: "Acme Inc" }, organizationId: orgId },
     ]);
+  });
+
+  it("puts what people do with their account in their active organization", async () => {
+    let active: string | undefined;
+    const t = await setup(() => active);
+    const abebe = await t.person("abebe@example.com", "Abebe");
+    // A session without an active organization: the events have none.
+    for (const action of ["user.signed_up", "user.signed_in"] as const) {
+      expect((await t.all(action))[0]?.organizationId, action).toBeUndefined();
+    }
+    const org = await t.auth.api.createOrganization({ headers: abebe.headers, body: { name: "Acme", slug: "acme" } });
+    active = org?.id as string;
+    const { headers } = await t.signInWithUser("abebe@example.com", PASSWORD);
+    const next = "another long password";
+    await t.auth.api.changePassword({ headers, body: { currentPassword: PASSWORD, newPassword: next } });
+    await t.auth.api.revokeOtherSessions({ headers });
+    const again = await t.signInWithUser("abebe@example.com", next);
+    await t.auth.api.signOut({ headers });
+    await t.auth.api.deleteUser({ headers: again.headers, body: { password: next } });
+    for (const action of [
+      "user.signed_in",
+      "user.password_changed",
+      "user.session_revoked",
+      "user.signed_out",
+      "user.deleted",
+    ] as const) {
+      expect((await t.all(action))[0], action).toMatchObject({ actor: { id: abebe.id }, organizationId: active });
+    }
   });
 
   it("records an organization made on the server for someone as the system's doing", async () => {
