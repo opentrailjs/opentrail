@@ -384,6 +384,9 @@ importers:
       fastify:
         specifier: ^5.12.10
         version: 5.12.10
+      hono:
+        specifier: ^5.0.3
+        version: 5.0.3
       jsdom:
         specifier: ~31.2.0
         version: 31.2.0(@noble/hashes@2.5.1)
