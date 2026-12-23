@@ -46,6 +46,7 @@ export const BASE_ERROR_CODES = defineErrorCodes({
   FORBIDDEN: "Not allowed to read these audit events.",
   NOT_FOUND: "Not found.",
   METHOD_NOT_ALLOWED: "Method not allowed.",
+  PAYLOAD_TOO_LARGE: "The request body is too large.",
   TOO_MANY_REQUESTS: "Too many requests. Please try again later.",
   INVALID_ORIGIN: "This origin may not send requests with cookies here.",
   MISSING_OR_NULL_ORIGIN: "A request with cookies needs an Origin or Referer header.",

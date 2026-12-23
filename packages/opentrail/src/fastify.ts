@@ -62,7 +62,7 @@ export function toFastifyHandler(
     let response: Response;
     try {
       response = await handle(
-        await nodeToRequest(request.raw, controller.signal, { body: request.body, url: request.url, ip: request.ip }),
+        nodeToRequest(request.raw, controller.signal, { body: request.body, url: request.url, ip: request.ip }),
       );
     } catch (error) {
       logger.warn("[opentrail] The audit handler failed.", error);
