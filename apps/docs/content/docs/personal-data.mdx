@@ -90,7 +90,7 @@ Events logged for the person after erasure are stored without their details too.
 
 ### Legal holds
 
-With [retention](/docs/retention) on, `erase()` refuses with the code `LEGAL_HOLD` while an active hold names the person, or covers any event with them as the actor or target, such as a hold over their whole organization or a time range. The hold means their data must be kept. Release the hold first, or pass `{ ignoreHolds: true }` (`--ignore-holds` on the command line), which is recorded in the erasure event. Events whose person `subjects` takes from somewhere else, such as `onBehalfOf`, aren't found this way.
+With [retention](/docs/retention) on, `erase()` refuses with the code `LEGAL_HOLD` while an active hold names the person, or covers any event they did, that is about them, or that an agent did on their behalf. A hold over their whole organization or a time range counts too. The hold means their data must be kept. Release the hold first, or pass `{ ignoreHolds: true }` (`--ignore-holds` on the command line), which is recorded in the erasure event. Events whose person your own `subjects` takes from somewhere else, such as `metadata`, aren't found this way.
 
 ## With checkpoints and the guard
 

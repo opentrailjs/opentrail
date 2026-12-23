@@ -285,9 +285,27 @@ describe("erase()", () => {
     await expect(audit.erase("user_alice")).rejects.toMatchObject({ code: "LEGAL_HOLD" });
     await audit.holds.release(onBob.id);
 
+    // So does one that covers what an agent did for Alice.
+    await audit.log({
+      action: "invoice.approved",
+      organizationId: "org_4",
+      actor: { type: "agent", id: "agent_1", name: "Alice's assistant", onBehalfOf: "user_alice" },
+      target: { type: "invoice", id: "inv_1" },
+    });
+    for (const scope of [
+      { organizationId: "org_4" },
+      { actor: { id: "agent_1" } },
+      { target: { type: "invoice", id: "inv_1" } },
+    ]) {
+      const hold = await audit.holds.place({ reason: "Agent case", ...scope });
+      await expect(audit.erase("user_alice"), JSON.stringify(scope)).rejects.toThrow(/Agent case/);
+      await audit.holds.release(hold.id);
+    }
+
     // Holds that cover none of Alice's events don't stop the erasure.
     await audit.holds.place({ reason: "Other org", organizationId: "org_3" });
-    await audit.holds.place({ reason: "Invoices", target: { type: "invoice" } });
+    await audit.holds.place({ reason: "Documents", target: { type: "document" } });
+    await audit.holds.place({ reason: "Another agent", actor: { id: "agent_2" } });
     await audit.holds.place({ reason: "Old", to: new Date(Date.now() - 86_400_000) });
     await audit.holds.place({
       reason: "Someone else",
