@@ -79,7 +79,7 @@ await auditedDb.update(invoices).set({ amount: 120, status: "sent" }).where(eq(i
 - Rows that foreign keys delete or change are recorded too: `ON DELETE CASCADE`, `SET NULL`, `SET DEFAULT` and `ON UPDATE CASCADE`, at every level and through tables you don't capture: a row a foreign key deletes or changes sets off the foreign keys that point at it in turn. Deleting a customer then records `invoice.deleted` for each of their invoices, with `metadata.cascadeFrom: "customers"`. Opentrail reads those rows before the statement, at most `maxRows` per table, and records a summary above that. It needs the schema: pass `schema`, or make the db with `drizzle(client, { schema })`. Without one it warns once.
 - Prepared statements (`.prepare()`) are recorded like any other write. Each run reads the rows with the placeholder values it was given.
 
-Not recorded: raw SQL (`db.execute`, `sql`), `db.batch`, migrations and changes made outside the app. `UPDATE ... FROM` and joins record a summary.
+Not recorded: raw SQL (`db.execute`, `sql`), migrations and changes made outside the app. A captured write in `db.batch()`, or inside another query with `db.$with()`, throws, so none goes missing: run it on its own. `UPDATE ... FROM` and joins record a summary.
 
 ## Driver notes
 
