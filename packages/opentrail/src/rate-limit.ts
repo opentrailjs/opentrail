@@ -224,7 +224,7 @@ export function createRateLimiter(
     if (!ip && !warned) {
       warned = true;
       logger.warn(
-        "[opentrail] The rate limit found no client IP, so requests without one share a count. Mount the handler with toNodeHandler or toFastifyHandler, or set rateLimit.clientIp to the header your proxy sets.",
+        "[opentrail] The rate limit found no client IP, so requests without one share a count. Mount the handler with toNodeHandler or toFastifyHandler, add opentrailHono before it, or set rateLimit.clientIp to the header your proxy sets.",
       );
     }
     const client = ip ?? "unknown";
