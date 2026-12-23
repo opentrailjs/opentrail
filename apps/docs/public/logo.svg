@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <title>Opentrail</title>
+  <style>
+    path { stroke: #000 }
+    circle { fill: #000 }
+    @media (prefers-color-scheme: dark) { path { stroke: #fff } circle { fill: #fff } }
+  </style>
+  <path d="M20.38 11.41A8.4 8.4 0 1 1 12.59 3.62" stroke-width="3.8" stroke-linecap="round" />
+  <circle cx="18.08" cy="5.92" r="2.75" />
+</svg>
