@@ -34,7 +34,7 @@ With Better Auth's `twoFactor()` plugin, list `opentrailAudit` after it: `plugin
 | Action                             | When                                                             |
 | ---------------------------------- | ---------------------------------------------------------------- |
 | `user.signed_up`                   | An account is created, by any method                             |
-| `user.signed_in`                   | A sign-in by any method, with the `method`: a password, a provider, SSO, a passkey, another device's code, or a plugin of your own that starts a session. For SSO, with the `provider`. Failed password and two-factor code sign-ins too, as `failure` |
+| `user.signed_in`                   | A sign-in by any method, with the `method`: a password, a provider, SSO, a passkey, another device's code, or a plugin of your own that starts a session. For SSO, with the `provider`. Failed sign-ins with a password or a code too, as `failure` |
 | `user.signed_out`                  | A signed-in user signs out                                       |
 | `user.password_changed`            | The user changes their password                                  |
 | `user.password_reset`              | A password is reset with a link, or a code by email or phone     |
@@ -79,7 +79,7 @@ A sign-in is a request that ends with a new session for someone who wasn't signe
 - **Renewing a session isn't a sign-in.** Someone signed in who turns two-factor on, confirms a new email or verifies their email gets a fresh session from Better Auth. That records `user.two_factor_enabled`, `user.email_changed` or `user.email_verified`, not a sign-in. A wrong code while turning two-factor on isn't a failed sign-in either.
 - **Verifying an email while signed out**, with `autoSignInAfterVerification`, is a sign-in, with `method: "email-verification"`.
 
-Passwords and tokens are never recorded. A failed sign-in for an email with no account is stored without the email, so a typo doesn't put someone else's address in your log. Pass `logUnknownEmails: true` to keep it.
+Passwords and tokens are never recorded. A failed sign-in for an email, username or phone number with no account is stored without it, so a typo doesn't put someone else's address in your log. Pass `logUnknownEmails: true` to keep the email.
 
 ## Options
 

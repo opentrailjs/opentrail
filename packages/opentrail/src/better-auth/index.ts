@@ -469,14 +469,27 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
     }
   }
 
-  /** The person a request without a session names, by the email or phone number in its body. */
-  async function userByLogin(ctx: Ctx, body: { email?: unknown; phoneNumber?: unknown }): Promise<UserLike | null> {
+  /** The person a request without a session names, by the email, username or phone number in its body. */
+  async function userByLogin(
+    ctx: Ctx,
+    body: { email?: unknown; username?: unknown; phoneNumber?: unknown },
+  ): Promise<UserLike | null> {
     try {
       if (typeof body.email === "string") {
         return (await ctx.context.internalAdapter.findUserByEmail(body.email.toLowerCase()))?.user ?? null;
       }
-      if (typeof body.phoneNumber !== "string") return null;
-      const where = [{ field: "phoneNumber", value: body.phoneNumber }];
+      const field = typeof body.username === "string" ? "username" : "phoneNumber";
+      let value = body[field];
+      if (typeof value !== "string") return null;
+      if (field === "username") {
+        // As the username() plugin stores it: in lower case, or as its own option says.
+        const plugins: { id?: unknown; options?: { usernameNormalization?: unknown } }[] =
+          ctx.context.options?.plugins ?? [];
+        const normalize = plugins.find((p) => p?.id === "username")?.options?.usernameNormalization;
+        if (typeof normalize === "function") value = normalize(value);
+        else if (normalize !== false) value = value.toLowerCase();
+      }
+      const where = [{ field, value }];
       return (await ctx.context.adapter.findOne({ model: "user", where })) ?? null;
     } catch {
       return null;
@@ -875,12 +888,13 @@ export function opentrailAudit<const O extends OpentrailAuditOptions>(options: O
               return;
             }
             // Only sign-in forms fail in a way worth recording; failed OAuth callbacks redirect.
-            if (!ctx.path.startsWith("/sign-in/") && !ctx.path.startsWith("/two-factor/")) return;
-            // A wrong code from someone signed in, turning two-factor on, isn't a failed sign-in.
+            const form = ctx.path.startsWith("/sign-in/") || ctx.path.startsWith("/two-factor/");
+            if (!form && ctx.path !== "/phone-number/verify") return;
+            // A wrong code from someone signed in, for two-factor or a new number, isn't a failed sign-in.
             if (before?.signedInAs) return;
-            const body = (ctx.body ?? {}) as { email?: unknown };
+            const body = (ctx.body ?? {}) as { email?: unknown; username?: unknown; phoneNumber?: unknown };
             const email = typeof body.email === "string" ? body.email : undefined;
-            const user = before?.signingIn ?? (email ? await userByLogin(ctx, { email }) : null);
+            const user = before?.signingIn ?? (await userByLogin(ctx, body));
             // No password or other secret from the body is ever recorded.
             await record(ctx, "user.signed_in", {
               outcome: "failure",
