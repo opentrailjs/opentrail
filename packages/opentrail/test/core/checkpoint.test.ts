@@ -615,6 +615,45 @@ describe("checkpoints", () => {
     ).toThrow(/delay/);
   });
 
+  it("names the plugin column it can't read, instead of calling every event changed", async () => {
+    const { audit, database, checkpointRows } = setup();
+    await logEvents(audit, 3);
+    await audit.checkpoint();
+    // The plugin is taken out, or an auditor's copy never had it.
+    const without = opentrail({ database, secret: SECRET, checkpoints: { delay: 0 } });
+    const { ok, problem } = await without.verify();
+    expect(ok).toBe(false);
+    expect(problem).toMatchObject({ kind: "checkpoint", checkpoint: 1 });
+    expect(problem?.message).toMatch(/values in a plugin column this instance doesn't read: region\./);
+    // A plugin with only the column is enough.
+    const declared = definePlugin({ id: "old-region", schema: { region: { type: "string" } } });
+    const reader = opentrail({ database, secret: SECRET, plugins: [declared], checkpoints: { delay: 0 } });
+    expect(await reader.verify()).toMatchObject({ ok: true, events: 3 });
+
+    // Events without plugin columns verify with or without the plugin.
+    await logEvents(without, 2, 3);
+    await without.checkpoint();
+    expect(await audit.verify()).toMatchObject({ ok: true, checkpoints: 2, events: 5 });
+    const [first, second] = [...checkpointRows().values()] as [AdapterRow, AdapterRow];
+    expect([first.version, second.version]).toEqual([2, 1]);
+
+    // The list is part of what is signed.
+    first.digests = { ...(first.digests as object), columns: undefined };
+    expect((await without.verify()).problem?.message).toMatch(/was changed after it was made/);
+  });
+
+  it("says the retention option is missing when events retention removed look deleted", async () => {
+    const database = memoryAdapter();
+    const app = opentrail({ database, secret: SECRET, retention: { keep: "30d" }, checkpoints: { delay: 0 } });
+    await database.insert(oldEvents(3, 400));
+    await app.checkpoint();
+    expect((await app.prune()).removed).toBe(3);
+    const auditor = opentrail({ database, secret: SECRET, checkpoints: { delay: 0 } });
+    const { problem } = await auditor.verify();
+    expect(problem?.kind).toBe("deleted");
+    expect(problem?.message).toMatch(/needs the retention option/);
+  });
+
   it("refuses an adapter that can't read plugin tables", async () => {
     const base = memoryAdapter();
     const { readRows: _r, insertRow: _i, ...rest } = base;

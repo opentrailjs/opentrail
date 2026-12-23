@@ -73,11 +73,13 @@ export const audit = opentrail({
 });
 ```
 
-An auditor's copy has only the public key. It runs `verify()` and `opentrail verify`, and can't make a checkpoint:
+An auditor's copy has only the public key. It runs `verify()` and `opentrail verify`, and can't make a checkpoint. Give it the same plugins and the same `retention` as your app, so it reads every column and knows which events retention removed:
 
 ```ts title="auditor.ts"
 export const audit = opentrail({
   database: drizzleAdapter(readOnlyDb),
+  plugins, // the ones your app has, when they add columns
+  retention: { keep: "400d" }, // when your app has it
   checkpoints: { publicKey: process.env.OPENTRAIL_CHECKPOINT_PUBLIC_KEY },
 });
 ```
@@ -172,10 +174,19 @@ Each event is hashed (SHA-256) over all its columns, plugin columns included, in
 - the range of events it covers, by id, and how many there are;
 - a hash over the hashes of those events;
 - the first 8 bytes of each event's hash, so `verify` can name the one that changed;
+- the plugin columns the events have values in, so `verify` can name one your setup no longer reads;
 - the hash of the previous checkpoint, which links them into a chain;
 - a signature of all of it: HMAC-SHA256 with your secret, or Ed25519 with your private key.
 
 To change an event without being caught, someone would have to rebuild every checkpoint after it, and they can't sign them without the secret or the private key. Events newer than the last checkpoint aren't covered yet, so run `checkpoint()` often enough for your needs.
+
+### After you take a plugin out
+
+An event's hash covers its plugin columns, so `verify` has to read them. When you take out a plugin that added a column, `verify` fails with `checkpoint` and names the column. Keep the column in your table and declare it with a plugin of its own:
+
+```ts
+const region = definePlugin({ id: "region", schema: { region: { type: "string" } } });
+```
 
 ## The append-only guard
 

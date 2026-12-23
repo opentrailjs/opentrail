@@ -13,6 +13,8 @@ export {
 
 /** The version of the hashing below. A change to it needs a new version, so old checkpoints still verify. */
 export const CHECKPOINT_VERSION = 1;
+/** A checkpoint over events with plugin columns lists those columns too. */
+const COLUMNS_VERSION = 2;
 
 /** Bytes of each event's hash kept in a checkpoint, so `verify()` can name the event that changed. */
 const DIGEST_BYTES = 8;
@@ -259,10 +261,18 @@ async function hashEvents(events: readonly StoredEvent[]): Promise<Hashed> {
   return { root: toBase64Url(await sha256(all)), hashes, digests, digestData: toBase64Url(short) };
 }
 
-/** The checkpoint's own hash: its fields, the digests and the previous hash. */
-async function checkpointHash(cp: Omit<Checkpoint, "hash" | "signature">, digestData: string): Promise<string> {
+const versionOf = (columns: readonly string[]) => (columns.length > 0 ? COLUMNS_VERSION : CHECKPOINT_VERSION);
+
+/** The checkpoint's own hash: its fields, the digests, the plugin columns and the previous hash. */
+async function checkpointHash(
+  cp: Omit<Checkpoint, "hash" | "signature">,
+  digestData: string,
+  columns: readonly string[],
+): Promise<string> {
+  const v = versionOf(columns);
   const body = {
-    v: CHECKPOINT_VERSION,
+    v,
+    columns: columns.length > 0 ? columns : undefined,
     seq: cp.seq,
     afterId: cp.afterId,
     toId: cp.toId,
@@ -272,7 +282,7 @@ async function checkpointHash(cp: Omit<Checkpoint, "hash" | "signature">, digest
     previousHash: cp.previousHash,
     createdAt: cp.createdAt.toISOString(),
   };
-  return toBase64Url(await sha256(`opentrail.checkpoint.v${CHECKPOINT_VERSION}\n${canonicalJson(body)}`));
+  return toBase64Url(await sha256(`opentrail.checkpoint.v${v}\n${canonicalJson(body)}`));
 }
 
 const rowKey = (seq: number) => String(seq).padStart(KEY_WIDTH, "0");
@@ -282,6 +292,8 @@ interface ParsedRow {
   checkpoint: Checkpoint;
   version: number;
   digestData: string;
+  /** The plugin columns its events hold values in, by field name. */
+  columns: string[];
 }
 
 function asDate(v: unknown): Date | null {
@@ -306,7 +318,7 @@ function parseRow(row: Record<string, unknown>): ParsedRow | null {
       return null;
     }
   }
-  const data = (digests as { data?: unknown } | null)?.data;
+  const { data, columns = [] } = (digests ?? {}) as { data?: unknown; columns?: unknown };
   const seq = Number(row.seq);
   const count = Number(row.count);
   const version = Number(row.version);
@@ -316,6 +328,8 @@ function parseRow(row: Record<string, unknown>): ParsedRow | null {
   const strings = [row.id, row.toId, row.root, row.hash, row.signature];
   if (
     typeof data !== "string" ||
+    !Array.isArray(columns) ||
+    !columns.every((c) => typeof c === "string") ||
     !Number.isSafeInteger(seq) ||
     !Number.isSafeInteger(count) ||
     !Number.isSafeInteger(version) ||
@@ -330,6 +344,7 @@ function parseRow(row: Record<string, unknown>): ParsedRow | null {
     key: row.id as string,
     version,
     digestData: data,
+    columns,
     checkpoint: {
       seq,
       afterId,
@@ -344,7 +359,7 @@ function parseRow(row: Record<string, unknown>): ParsedRow | null {
   };
 }
 
-function toRow(cp: Checkpoint, digestData: string): Record<string, unknown> {
+function toRow(cp: Checkpoint, digestData: string, columns: string[]): Record<string, unknown> {
   return {
     id: rowKey(cp.seq),
     seq: cp.seq,
@@ -352,11 +367,11 @@ function toRow(cp: Checkpoint, digestData: string): Record<string, unknown> {
     toId: cp.toId,
     count: cp.count,
     root: cp.root,
-    digests: { size: DIGEST_BYTES, data: digestData },
+    digests: { size: DIGEST_BYTES, data: digestData, ...(columns.length > 0 ? { columns } : {}) },
     previousHash: cp.previousHash,
     hash: cp.hash,
     signature: cp.signature,
-    version: CHECKPOINT_VERSION,
+    version: versionOf(columns),
     createdAt: cp.createdAt,
   };
 }
@@ -692,6 +707,8 @@ interface Deps {
   }): Promise<unknown>;
   /** The retention record table, when retention is on. */
   retentionTable?: string;
+  /** The plugins' columns this instance reads, by field name. */
+  columns: readonly string[];
 }
 
 /** The ids an `audit_log.late_accepted` event says were accepted. */
@@ -829,9 +846,10 @@ export function createCheckpoints(deps: Deps) {
       previousHash: head?.hash ?? null,
       createdAt: new Date(),
     };
-    const hash = await checkpointHash(body, hashed.digestData);
+    const columns = [...new Set(events.flatMap((e) => Object.keys(eventBody(e).fields ?? {})))].sort();
+    const hash = await checkpointHash(body, hashed.digestData, columns);
     const checkpoint: Checkpoint = { ...body, hash, signature: await sign(hash) };
-    return { checkpoint, digestData: hashed.digestData };
+    return { checkpoint, digestData: hashed.digestData, columns };
   }
 
   /**
@@ -866,8 +884,8 @@ export function createCheckpoints(deps: Deps) {
     while (created.length < max) {
       const events = await nextEvents(adapter, head?.toId, cutoff);
       if (events.length === 0) break;
-      const { checkpoint: cp, digestData } = await build(head, events);
-      await adapter.insertRow(tableName, toRow(cp, digestData));
+      const { checkpoint: cp, digestData, columns } = await build(head, events);
+      await adapter.insertRow(tableName, toRow(cp, digestData, columns));
       const row = await adapter.getRow(tableName, rowKey(cp.seq));
       const stored = row ? parseRow(row) : null;
       if (!stored) throw new OpentrailError("WRITE_FAILED", `Checkpoint ${cp.seq} wasn't stored in ${tableName}.`);
@@ -973,13 +991,14 @@ export function createCheckpoints(deps: Deps) {
     if (cp.seq !== expected || parsed.key !== rowKey(cp.seq)) {
       return bad(`Checkpoint ${expected} was changed: its number doesn't match its place.`);
     }
-    if (parsed.version !== CHECKPOINT_VERSION) {
+    if (parsed.version !== CHECKPOINT_VERSION && parsed.version !== COLUMNS_VERSION) {
       return bad(`Checkpoint ${cp.seq} has version ${parsed.version}, which this Opentrail can't check.`);
     }
     if (cp.afterId !== (prev?.toId ?? null) || cp.previousHash !== (prev?.hash ?? null)) {
       return bad(`Checkpoint ${cp.seq} doesn't follow on from checkpoint ${cp.seq - 1}.`);
     }
-    if ((await checkpointHash(cp, parsed.digestData)) !== cp.hash) {
+    if (parsed.version !== versionOf(parsed.columns)) return bad(`Checkpoint ${cp.seq} was changed after it was made.`);
+    if ((await checkpointHash(cp, parsed.digestData, parsed.columns)) !== cp.hash) {
       return bad(`Checkpoint ${cp.seq} was changed after it was made.`);
     }
     const wrongKind = keyPair ? secretProblem(cp, prev) : undefined;
@@ -987,6 +1006,13 @@ export function createCheckpoints(deps: Deps) {
     if (!(await signedByUs(cp.hash, cp.signature, true))) {
       return bad(
         `Checkpoint ${cp.seq} wasn't signed with any of the checkpoint keys. Check the secret and checkpoints.publicKey; otherwise it was forged.`,
+      );
+    }
+    const unread = parsed.columns.filter((c) => !deps.columns.includes(c));
+    if (unread.length > 0) {
+      return bad(
+        `Checkpoint ${cp.seq} covers events with values in ${unread.length === 1 ? "a plugin column" : "plugin columns"} this instance doesn't read: ${unread.join(", ")}. ` +
+          "Add the plugin that declares it back, or a plugin with only that schema.",
       );
     }
     const digests = splitDigests(parsed.digestData);
@@ -1123,6 +1149,10 @@ export function createCheckpoints(deps: Deps) {
       const result = await checkRange(covered, record, range);
       if (!("problem" in result)) return { record, range, matched: result.matched };
       const table = deps.retentionTable;
+      if (!table && result.problem.kind === "deleted") {
+        result.problem.message +=
+          " If retention removes old events here, this instance needs the retention option too, to read its signed records.";
+      }
       const row = table ? await adapter.getRow(table, recordKey(cp.seq, (record?.run ?? 0) + 1)) : null;
       if (!row) return result;
       const parsed = parseRecord(row);
