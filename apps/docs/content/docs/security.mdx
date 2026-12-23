@@ -100,6 +100,10 @@ Redaction works on key names. A secret stored under an ordinary name (a `notes` 
 
 For values that should be hidden but still show that they changed, use `{ key, mode: "hash" }`. With [the secret](#the-secret) set, the hash is keyed, so nobody can guess a short value by hashing candidates.
 
+## Text a database refuses
+
+Postgres refuses a NUL character, and half an emoji inside JSON. Opentrail stores each as `�` (U+FFFD), so nobody can keep what they did out of the log by putting one in a title.
+
 ## The secret
 
 One secret serves every feature that needs a key: `secret` in `opentrail()`, or `OPENTRAIL_SECRET` from the environment when the option isn't set. It is at least 32 characters; `opentrail secret` prints a new one. Keep it out of the database and out of git.

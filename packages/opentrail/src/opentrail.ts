@@ -76,6 +76,7 @@ import {
 import { MAX_SEARCH_LENGTH } from "./search";
 import { missingSecret, refuseReplacedSecrets, resolveSecret } from "./secret";
 import { fromStoredEvent, toStoredEvent } from "./stored";
+import { storableValue } from "./text";
 import type {
   Actor,
   ActorType,
@@ -767,6 +768,8 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       }
       event.fields = fields;
     }
+    // Last, so text a plugin added is storable too.
+    event = storableValue(event);
     validate(event, options);
     const fieldError = checkFieldValues(event.fields, schema.fields);
     if (fieldError) throw new OpentrailError("VALIDATION", fieldError);
@@ -951,7 +954,8 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       out[key] = d;
     }
     if (q.cursor !== undefined) out.cursor = decodeCursor(q.cursor);
-    return out;
+    // The same text as it was stored, so the filter finds it and the database takes it.
+    return storableValue(out);
   }
 
   const deliveryTable = options.delivery?.tableName ?? DEFAULT_DELIVERY_TABLE;
