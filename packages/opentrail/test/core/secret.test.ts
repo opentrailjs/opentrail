@@ -123,9 +123,11 @@ describe("one secret", () => {
     expect(() => opentrail({ database, personalData: {} })).toThrow(/secret option or OPENTRAIL_SECRET/);
     expect(() => opentrail({ database, checkpoints: {} })).toThrow(/secret option or OPENTRAIL_SECRET/);
     await expect(opentrail({ database }).contextHeaders()).rejects.toThrow(/secret option or OPENTRAIL_SECRET/);
-    // Hash mode without a secret stays plain SHA-256, and says so in the value.
-    const plain = opentrail({ database, redact: { keys: [{ key: "salary", mode: "hash" }] } });
-    expect((await plain.log({ action: "a.b", metadata: { salary: 1 } }))?.metadata?.salary).toMatch(/^sha256:/);
+    // A hash made without a key is found by trying every salary, and the log can't be put right afterwards.
+    expect(() => opentrail({ database, redact: { keys: ["taxId", { key: "salary", mode: "hash" }] } })).toThrow(
+      /secret option or OPENTRAIL_SECRET/,
+    );
+    opentrail({ database, redact: { keys: ["salary"], tables: { user: ["phone"] } } });
     expect(() => opentrail({ database, secret: "short" })).toThrow(/secret must be at least 32 characters/);
     vi.stubEnv("OPENTRAIL_SECRET", "short");
     expect(() => opentrail({ database })).toThrow(/OPENTRAIL_SECRET must be at least 32 characters/);

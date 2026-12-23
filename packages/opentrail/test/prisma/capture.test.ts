@@ -409,13 +409,16 @@ for (const target of testDatabases) {
     });
 
     it("applies redact.tables rules listed under the table name", async () => {
-      const strict = makeAudit({ redact: { tables: { invoices: ["customer", { key: "amount", mode: "hash" }] } } });
+      const strict = makeAudit({
+        secret: "an-app-secret-of-at-least-32-chars!!",
+        redact: { tables: { invoices: ["customer", { key: "amount", mode: "hash" }] } },
+      });
       const strictDb = extend(strict, { models: { Invoice: true } });
       await strictDb.invoice.create({ data: newInvoice() });
       const [event] = (await strict.query({ limit: 10 })).events;
       expect(event?.target?.type).toBe("invoice");
       expect(event?.changes?.customer).toEqual({ before: "[REDACTED]", after: "[REDACTED]" });
-      expect(event?.changes?.amount?.after).toMatch(/^sha256:/);
+      expect(event?.changes?.amount?.after).toMatch(/^hmac-sha256:/);
     });
 
     it("tells rows apart by a unique field when the model has no @id", async () => {

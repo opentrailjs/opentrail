@@ -4,6 +4,7 @@ import { createRedactor, REDACTED } from "../../src/redact";
 import { tableNameRedactor } from "../../src/redact-table";
 
 describe("redaction", () => {
+  const SECRET = "an-app-secret-of-at-least-32-chars!!";
   const r = createRedactor();
 
   it.each([
@@ -242,22 +243,25 @@ describe("redaction", () => {
   });
 
   it("matches app keys by word, as it matches the default keys", async () => {
-    const custom = createRedactor({
-      keys: ["salary", { key: "email", mode: "hash" }],
-      tables: { employee: [{ key: "phone", mode: "hash" }] },
-    });
+    const custom = createRedactor(
+      {
+        keys: ["salary", { key: "email", mode: "hash" }],
+        tables: { employee: [{ key: "phone", mode: "hash" }] },
+      },
+      SECRET,
+    );
     expect(
       await custom.redactValue({ baseSalary: 1, salary_amount: 2, basesalary: 3, salaried: true, salesTotal: 4 }),
     ).toEqual({ baseSalary: REDACTED, salary_amount: REDACTED, basesalary: REDACTED, salaried: true, salesTotal: 4 });
     const hashed = await custom.redactValue({ workEmail: "a@x.com", mobilePhone: "555", emailed: true }, "employee");
-    expect(hashed.workEmail).toMatch(/^sha256:/);
-    expect(hashed.mobilePhone).toMatch(/^sha256:/);
+    expect(hashed.workEmail).toMatch(/^hmac-sha256:/);
+    expect(hashed.mobilePhone).toMatch(/^hmac-sha256:/);
     expect(hashed.emailed).toBe(true);
     expect(await custom.redactValue({ mobilePhone: "555" }, "invoice")).toEqual({ mobilePhone: "555" });
   });
 
   it("redacts a key two app keys match, one to hash and one to redact", async () => {
-    const custom = createRedactor({ keys: [{ key: "email", mode: "hash" }, "workEmail"] });
+    const custom = createRedactor({ keys: [{ key: "email", mode: "hash" }, "workEmail"] }, SECRET);
     expect(await custom.redactValue({ workEmail: "a@x.com" })).toEqual({ workEmail: REDACTED });
   });
 
@@ -268,34 +272,33 @@ describe("redaction", () => {
   });
 
   it("stores hash-mode keys as a hash, so a change still shows", async () => {
-    const custom = createRedactor({ keys: [{ key: "email", mode: "hash" }] });
+    const custom = createRedactor({ keys: [{ key: "email", mode: "hash" }] }, SECRET);
     const out = await custom.redactChanges({ email: { before: "a@x.com", after: "b@x.com" } });
-    expect(out.email?.before).toMatch(/^sha256:[0-9a-f]{64}$/);
-    expect(out.email?.after).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(out.email?.before).toMatch(/^hmac-sha256:[0-9a-f]{64}$/);
+    expect(out.email?.after).toMatch(/^hmac-sha256:[0-9a-f]{64}$/);
     expect(out.email?.before).not.toBe(out.email?.after);
     const same = await custom.redactChanges({ email: { before: "a@x.com", after: "a@x.com" } });
     expect(same.email?.before).toBe(same.email?.after);
   });
 
   it("uses HMAC with a key from the app's secret, so a short value can't be guessed from its hash", async () => {
-    const plain = createRedactor({ keys: [{ key: "salary", mode: "hash" }] });
-    const keyed = createRedactor({ keys: [{ key: "salary", mode: "hash" }] }, "an-app-secret-of-at-least-32-chars!!");
+    const keyed = createRedactor({ keys: [{ key: "salary", mode: "hash" }] }, SECRET);
     const other = createRedactor({ keys: [{ key: "salary", mode: "hash" }] }, "another-app-secret-of-32-chars-long!");
     const a = await keyed.redactValue({ salary: 5000 });
     expect(a.salary).toMatch(/^hmac-sha256:[0-9a-f]{64}$/);
     expect((await keyed.redactValue({ salary: 5000 })).salary).toBe(a.salary);
     expect((await other.redactValue({ salary: 5000 })).salary).not.toBe(a.salary);
-    expect((await plain.redactValue({ salary: 5000 })).salary).not.toBe(a.salary);
+    expect(() => createRedactor({ keys: [{ key: "salary", mode: "hash" }] })).toThrow(/OPENTRAIL_SECRET/);
   });
 
   it("keeps empty values empty in hash mode", async () => {
-    const custom = createRedactor({ keys: [{ key: "email", mode: "hash" }] });
+    const custom = createRedactor({ keys: [{ key: "email", mode: "hash" }] }, SECRET);
     const out = await custom.redactChanges({ email: { before: null, after: "b@x.com" } });
     expect(out.email?.before).toBeNull();
   });
 
   it("never lets an app downgrade a default key to hash", async () => {
-    const custom = createRedactor({ keys: [{ key: "password", mode: "hash" }] });
+    const custom = createRedactor({ keys: [{ key: "password", mode: "hash" }] }, SECRET);
     expect(await custom.redactValue({ password: "p" })).toEqual({ password: REDACTED });
   });
 });

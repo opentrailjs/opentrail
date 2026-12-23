@@ -1,5 +1,6 @@
 import { OpentrailError } from "./errors";
-import { hmacKey } from "./secret";
+import { unlessBuilding } from "./given";
+import { hmacKey, missingSecret } from "./secret";
 import type { Changes } from "./types";
 import { plainCopy, put } from "./values";
 
@@ -158,14 +159,11 @@ function toHex(buffer: ArrayBuffer): string {
 /**
  * `hash` mode: HMAC-SHA-256 with a key derived from the app's secret, so
  * nobody can guess a short value (a salary, a phone number) by hashing
- * candidates. Without a secret, plain SHA-256, marked `sha256:`.
+ * candidates.
  */
-function hasher(secret: string | undefined): (value: unknown) => Promise<string> {
+function hasher(secret: string): (value: unknown) => Promise<string> {
   const encoder = new TextEncoder();
   const encode = (value: unknown) => encoder.encode(JSON.stringify(value) ?? "undefined");
-  if (secret === undefined) {
-    return async (value) => `sha256:${toHex(await crypto.subtle.digest("SHA-256", encode(value)))}`;
-  }
   const key = hmacKey(secret, "redact", ["sign"]);
   return async (value) => `hmac-sha256:${toHex(await crypto.subtle.sign("HMAC", await key, encode(value)))}`;
 }
@@ -173,13 +171,22 @@ function hasher(secret: string | undefined): (value: unknown) => Promise<string>
 /**
  * Builds the redaction step. It always runs, as the last step before an event
  * is written. Default keys are always replaced with `"[REDACTED]"`; app keys
- * can use `hash` mode instead.
+ * can use `hash` mode instead, which needs the secret.
  */
 export function createRedactor(options: RedactOptions = {}, secret?: string): Redactor {
-  const hash = hasher(secret);
+  return unlessBuilding(
+    () => create(options, secret),
+    (error) => ({ redactChanges: () => Promise.reject(error), redactValue: () => Promise.reject(error) }),
+  );
+}
+
+function create(options: RedactOptions, secret: string | undefined): Redactor {
   const global = toMatchers(options.keys);
   const tables = new Map<string, Matcher[]>();
   for (const [table, keys] of Object.entries(options.tables ?? {})) tables.set(table, toMatchers(keys));
+  const hashes = [options.keys, ...Object.values(options.tables ?? {})].flat().some((k) => typeof k === "object");
+  if (hashes && secret === undefined) throw missingSecret('redact with mode "hash"');
+  const hash = secret === undefined ? undefined : hasher(secret);
 
   // App keys match by word, as the defaults do. A table's own keys come first.
   function modeFor(key: string, value: unknown, table: string | undefined): Mode | undefined {
@@ -189,7 +196,7 @@ export function createRedactor(options: RedactOptions = {}, secret?: string): Re
   }
 
   async function apply(mode: Mode, value: unknown): Promise<unknown> {
-    if (mode === "redact") return REDACTED;
+    if (mode === "redact" || !hash) return REDACTED;
     if (value === null || value === undefined) return value;
     return hash(value);
   }
