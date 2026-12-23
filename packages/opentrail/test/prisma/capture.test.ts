@@ -598,7 +598,7 @@ for (const target of testDatabases) {
       });
     });
 
-    it("warns instead of throwing when the event write fails outside a transaction", async () => {
+    it("keeps no create whose event can't be written, unless transaction is off", async () => {
       const down = makeAudit({
         database: {
           ...prismaAdapter(raw),
@@ -608,7 +608,11 @@ for (const target of testDatabases) {
         },
       });
       const downDb = extend(down, { models: { Invoice: true } });
-      await downDb.invoice.create({ data: newInvoice() });
+      await expect(downDb.invoice.create({ data: newInvoice() })).rejects.toThrow(/Failed to write audit event/);
+      await expect(downDb.invoice.createMany({ data: [newInvoice()] })).rejects.toThrow(/Failed to write audit event/);
+      expect(await raw.invoice.findMany()).toEqual([]);
+      const looseDb = extend(down, { models: { Invoice: true }, transaction: false });
+      await looseDb.invoice.create({ data: newInvoice() });
       expect(await raw.invoice.findMany()).toHaveLength(1);
       expect(warn).toHaveBeenCalled();
     });
