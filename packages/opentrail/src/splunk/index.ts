@@ -343,6 +343,8 @@ export function splunkSink(options: SplunkSinkOptions): OpentrailPlugin {
     id: options.id ?? "splunk",
     sink: {
       batchSize,
+      // Every request has its own limit, `timeout`.
+      timeout: 0,
       startFrom: options.startFrom ?? "beginning",
       retry: options.retry,
       async send(events) {

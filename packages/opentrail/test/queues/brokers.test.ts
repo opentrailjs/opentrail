@@ -254,7 +254,10 @@ describe.skipIf(!KAFKA_BROKERS)("Kafka refusals", () => {
     const producer = kafka.producer();
     await producer.connect();
     cleanups.push(() => producer.disconnect());
-    const send = kafkaSink({ producer, topic }).sink?.send(await bigEvent(), { attempt: 1 });
+    const send = kafkaSink({ producer, topic }).sink?.send(await bigEvent(), {
+      attempt: 1,
+      signal: new AbortController().signal,
+    });
     await expect(send).rejects.toMatchObject({
       permanent: true,
       message: expect.stringContaining("MESSAGE_TOO_LARGE"),
@@ -274,7 +277,10 @@ describe.skipIf(!KAFKA_BROKERS)("Kafka refusals", () => {
     const producer = kafka.producer();
     await producer.connect();
     cleanups.push(() => producer.disconnect());
-    const send = kafkaSink({ producer, topic }).sink?.send(await bigEvent(), { attempt: 1 });
+    const send = kafkaSink({ producer, topic }).sink?.send(await bigEvent(), {
+      attempt: 1,
+      signal: new AbortController().signal,
+    });
     await expect(send).rejects.toMatchObject({ permanent: true });
   });
 });

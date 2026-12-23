@@ -320,6 +320,8 @@ export function rabbitSink(options: RabbitSinkOptions): OpentrailPlugin {
     id: options.id ?? "rabbitmq",
     sink: {
       batchSize: options.batchSize ?? 100,
+      // Every request has its own limit, `timeout`.
+      timeout: 0,
       startFrom: options.startFrom,
       retry: options.retry,
       async send(events) {

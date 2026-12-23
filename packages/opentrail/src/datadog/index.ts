@@ -173,6 +173,8 @@ export function datadogSink(options: DatadogSinkOptions): OpentrailPlugin {
     id: options.id ?? "datadog",
     sink: {
       batchSize,
+      // Every request has its own limit, `timeout`.
+      timeout: 0,
       startFrom: options.startFrom ?? "now",
       retry: options.retry,
       async send(events) {

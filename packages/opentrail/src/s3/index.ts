@@ -199,6 +199,8 @@ export function s3Sink(options: S3SinkOptions): OpentrailPlugin {
     id: options.id ?? "s3",
     sink: {
       batchSize: options.batchSize ?? 1000,
+      // Every request has its own limit, `timeout`.
+      timeout: 0,
       maxWait: options.maxWait ?? "5m",
       startFrom: options.startFrom,
       retry: options.retry,
