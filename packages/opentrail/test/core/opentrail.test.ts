@@ -604,6 +604,19 @@ describe("query", () => {
     expect((await audit.query({ limit: 500 })).events).toHaveLength(100);
   });
 
+  it("refuses an organizationId that is undefined, which would read every organization", async () => {
+    const audit = await seeded(1);
+    const session: { activeOrganizationId?: string } = {};
+    const query = { organizationId: session.activeOrganizationId };
+    await expect(audit.query(query)).rejects.toMatchObject({
+      code: "INVALID_QUERY",
+      message: expect.stringContaining("leave organizationId out to read every organization"),
+    });
+    await expect(audit.query({ organizationId: null as never })).rejects.toMatchObject({ code: "INVALID_QUERY" });
+    await expect(audit.query({ organizationId: "" })).rejects.toMatchObject({ code: "INVALID_QUERY" });
+    expect((await audit.query({})).events).toHaveLength(1);
+  });
+
   it("rejects a bad limit or cursor", async () => {
     const audit = await seeded(1);
     await expect(audit.query({ limit: 0 })).rejects.toThrow(OpentrailError);

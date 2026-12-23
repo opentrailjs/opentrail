@@ -280,6 +280,7 @@ export interface QueryInput<A extends string = string> {
   /** What actors did for this person: events with it as `actor.onBehalfOf`. */
   onBehalfOf?: Id;
   action?: A | A[];
+  /** One tenant's events. Leave it out to read every tenant's: `undefined` throws, so a missing id never does. */
   organizationId?: Id;
   /** Every event of one piece of work: an API call and the queue jobs it started. */
   traceId?: string;
@@ -977,7 +978,16 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     if (q.actor?.includeOnBehalfOf !== undefined && typeof q.actor.includeOnBehalfOf !== "boolean") {
       bad("actor.includeOnBehalfOf must be true or false.");
     }
-    if (q.organizationId !== undefined) out.organizationId = asId(q.organizationId);
+    if ("organizationId" in q) {
+      const id = asId(q.organizationId);
+      // Often a session with no active organization. Read as "no filter", it would give one tenant every other's events.
+      if (!isNonEmptyString(id)) {
+        bad(
+          `organizationId is ${id === "" ? "empty" : String(id)}. Pass one, or leave organizationId out to read every organization.`,
+        );
+      }
+      out.organizationId = id;
+    }
     if (q.traceId !== undefined) {
       if (!isNonEmptyString(q.traceId)) bad("traceId must be a non-empty string.");
       out.traceId = q.traceId;
