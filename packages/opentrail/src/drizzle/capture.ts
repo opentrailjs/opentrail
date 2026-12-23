@@ -471,12 +471,56 @@ function* selectRows(
   return (yield { read: q }) as Row[];
 }
 
-function* rowsByPk(shared: Shared, scope: Scope, info: TableInfo, keys: unknown[][]): Capture<Map<string, Row>> {
+function* rowsByPk(
+  shared: Shared,
+  scope: Scope,
+  info: TableInfo,
+  keys: unknown[][],
+  lock?: Lock,
+): Capture<Map<string, Row>> {
   const map = new Map<string, Row>();
   if (keys.length === 0) return map;
-  const rows = yield* selectRows(shared, scope, info.table, pkFilter(info, keys));
+  const rows = yield* selectRows(shared, scope, info.table, pkFilter(info, keys), { lock });
   for (const row of rows) map.set(pkString(pkValues(info, row)), row);
   return map;
+}
+
+/**
+ * The lock for reading back rows a statement may have changed. In MySQL's
+ * REPEATABLE READ a plain read gives the transaction's snapshot, older than
+ * the row Opentrail locked, when the statement had nothing to change in it. A
+ * locking read gives the row as it is, and the transaction holds that lock already.
+ */
+function rereadLock(shared: Shared): Lock | undefined {
+  return shared.provider === "mysql" ? "update" : undefined;
+}
+
+/**
+ * The rows an upsert will find, locked. In MySQL's REPEATABLE READ, locking a
+ * key that isn't there locks the gap around it, and two transactions that
+ * hold the same gap each wait for the other to insert in it. So there it
+ * reads first, and locks only the rows that are there, by primary key.
+ */
+function* conflictingRows(
+  shared: Shared,
+  scope: Scope,
+  info: TableInfo,
+  matches: SQL[],
+  lock: Lock | undefined,
+): Capture<Row[]> {
+  if (matches.length === 0) return [];
+  if (shared.provider !== "mysql" || !lock || !scope.inTx || info.pk.length === 0) {
+    return yield* selectRows(shared, scope, info.table, or(...matches), { lock });
+  }
+  const found = yield* selectRows(shared, scope, info.table, or(...matches));
+  const locked = yield* rowsByPk(
+    shared,
+    scope,
+    info,
+    found.map((row) => pkValues(info, row)),
+    lock,
+  );
+  return [...locked.values()];
 }
 
 /**
@@ -719,12 +763,11 @@ function* writeCascade(shared: Shared, scope: Scope, from: string, cascade: Casc
   };
   for (const { info, rows } of cascade.rows.values()) {
     const before = [...rows.values()];
-    const after = yield* rowsByPk(
-      shared,
-      scope,
-      info,
-      before.map(({ row }) => pkValues(info, row)),
-    );
+    const keysOf = (verb: Verb) => before.filter((r) => r.verb === verb).map((r) => pkValues(info, r.row));
+    const after = new Map([
+      ...(yield* rowsByPk(shared, scope, info, keysOf("deleted"))),
+      ...(yield* rowsByPk(shared, scope, info, keysOf("updated"), rereadLock(shared))),
+    ]);
     const events: LogInput<AnyDrizzle, string>[] = [];
     let lost = 0;
     for (const { row, verb } of before) {
@@ -816,6 +859,7 @@ function* captureChange(
       scope,
       info,
       before.map((r) => pkValues(info, r)),
+      rereadLock(shared),
     );
     let missing = 0;
     for (const row of before) {
@@ -1049,7 +1093,7 @@ function* captureInsert(shared: Shared, scope: Scope, info: TableInfo, builder: 
     // An insert that leaves the rows it conflicts with alone (`onConflictDoNothing`, `ignore`) locks none of them.
     const set: Set<string> | undefined = cfg[UPSERT_SET];
     const lock = set && lockFor(shared, info, "updated", set, refs);
-    const beforeRows = matches.length > 0 ? yield* selectRows(shared, scope, info.table, or(...matches), { lock }) : [];
+    const beforeRows = yield* conflictingRows(shared, scope, info, matches, lock);
     const before = new Map(beforeRows.map((r) => [pkString(pkValues(info, r)), r]));
     const cascade =
       beforeRows.length > 0 && refs.length > 0
@@ -1060,10 +1104,21 @@ function* captureInsert(shared: Shared, scope: Scope, info: TableInfo, builder: 
     const returnedKeys = keysFromReturning(info, cfg, result);
     const touched = returnedKeys ?? [...(keys ?? []), ...beforeRows.map((r) => pkValues(info, r))];
     const after = yield* rowsForKeys(shared, scope, info, touched);
+    const reread = rereadLock(shared);
+    if (reread && set && scope.inTx) {
+      const now = yield* rowsByPk(
+        shared,
+        scope,
+        info,
+        beforeRows.map((r) => pkValues(info, r)),
+        reread,
+      );
+      for (const [id, row] of after) after.set(id, now.get(pkString(pkValues(info, row))) ?? row);
+    }
     const fresh = new Set((keys ?? []).map(pkString));
     const events: LogInput<AnyDrizzle, string>[] = [];
     const seen = new Set<string>();
-    let created = 0;
+    const created: LogInput<AnyDrizzle, string>[] = [];
     let unknown = 0;
     for (const key of touched) {
       const id = pkString(key);
@@ -1078,15 +1133,19 @@ function* captureInsert(shared: Shared, scope: Scope, info: TableInfo, builder: 
         const changes = diff(info.ignore, b, a);
         if (Object.keys(changes).length > 0) events.push(rowEvent(info, "updated", a, changes));
       } else if (!keys || fresh.has(id)) {
-        created++;
-        events.push(rowEvent(info, "created", a, diff(info.ignore, null, a)));
+        created.push(rowEvent(info, "created", a, diff(info.ignore, null, a)));
       } else unknown++;
     }
     // Rows that were neither created nor found before conflicted on something Opentrail can't see,
     // such as a unique index the Drizzle schema doesn't declare.
-    if (!returnedKeys) unknown = Math.max(0, values.length - created - beforeRows.length);
-    const unseen = unknown > 0 && (affectedRows(result) ?? 1) > 0;
-    if (unseen) events.push(summaryEvent(info, "updated", unknown, undefined, "upserted rows not identified"));
+    if (!returnedKeys) unknown = Math.max(0, values.length - created.length - beforeRows.length);
+    const added = addedMeanwhile(shared, affectedRows(result), values.length, created.length);
+    // When only some were there already, the database doesn't say which: every created event stays.
+    if (added < created.length) events.push(...created);
+    if (added > 0) events.push(summaryEvent(info, "updated", added, undefined, UNREAD));
+    const missed = unknown > 0 && (affectedRows(result) ?? 1) > 0;
+    if (missed) events.push(summaryEvent(info, "updated", unknown, undefined, "upserted rows not identified"));
+    const unseen = missed || added > 0;
     if (info.captured) yield* emit(info, events);
     if (cascade) yield* writeCascade(shared, scope, info.name, cascade);
     // Rows it updated that Opentrail couldn't name may have changed others through foreign keys too.
@@ -1140,6 +1199,16 @@ const UNREAD = "changed, but not there when Opentrail read the rows first: anoth
 /** How many rows the statement changed beyond those Opentrail read first, when the database says. */
 function unreadRows(changed: number | undefined, read: number): number {
   return changed !== undefined && changed > read ? changed - read : 0;
+}
+
+/**
+ * How many of the rows an upsert seems to have created it updated instead:
+ * another transaction added them after Opentrail looked. MySQL counts 1 for a
+ * row it inserts and 2 for one it updates, so a higher count than that says so.
+ */
+function addedMeanwhile(shared: Shared, affected: number | undefined, given: number, created: number): number {
+  if (shared.provider !== "mysql" || affected === undefined) return 0;
+  return Math.min(created, Math.max(0, affected - (created + 2 * (given - created))));
 }
 
 // ---------- a transaction of its own ----------

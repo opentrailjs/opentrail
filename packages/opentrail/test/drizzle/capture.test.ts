@@ -835,7 +835,7 @@ for (const target of testDatabases) {
       let rdb: RacingDb | undefined;
       beforeAll(async () => {
         rdb = await racingDb(target.name);
-        if (rdb && provider === "pg") await tdb.createTables(cascadeSchema("pg"));
+        if (rdb) await tdb.createTables(cascadeSchema(provider));
       });
       afterAll(async () => {
         await rdb?.close();
@@ -982,6 +982,82 @@ for (const target of testDatabases) {
           await captured(r).insert(c.teams).values({ id: "t1", code: "red", name: "Red" }).onConflictDoNothing();
           expect(await race.other).toBe("done");
           expect(race.blocked).toBe(false);
+        });
+      });
+
+      // REPEATABLE READ is what a MySQL transaction gets unless the app asks for another level.
+      describe.skipIf(provider !== "mysql")("in MySQL's REPEATABLE READ", () => {
+        const c = cascadeSchema("mysql") as Any;
+        const upsert = (db: Any, id: string, amount: number) =>
+          db
+            .insert(schema.invoices)
+            .values({ id, ...newInvoice({ amount }) })
+            .onDuplicateKeyUpdate({ set: { amount } });
+
+        it("doesn't deadlock transactions that upsert different new rows", async ({ skip }) => {
+          const r = await ready(skip);
+          const race = r.arm("invoices", () => raw.insert(schema.invoices).values({ id: "inv_y", ...newInvoice() }));
+          await withAudit(r.db, audit, { tables: invoices }).transaction((tx: Any) => upsert(tx, "inv_x", 120));
+          expect(await race.other).toBe("done");
+          expect(race.blocked).toBe(false);
+          expect((await all()).map((e) => `${e.action} ${e.target?.id}`)).toEqual(["invoice.created inv_x"]);
+        });
+
+        it("doesn't take a row another transaction just added for one the upsert created", async ({ skip }) => {
+          const r = await ready(skip);
+          const cdb = withAudit(r.db, audit, { tables: invoices });
+          for (const run of [(fn: Any) => cdb.transaction(fn), (fn: Any) => fn(cdb)]) {
+            const id = `inv_${Math.random()}`;
+            const race = r.arm("invoices", () => raw.insert(schema.invoices).values({ id, ...newInvoice() }));
+            await run((tx: Any) => upsert(tx, id, 120));
+            expect(await race.other).toBe("done");
+            const [event] = (await all()).slice(-1);
+            expect(event?.action).toBe("invoice.updated");
+            expect(event?.metadata).toMatchObject({ summary: true, rows: 1 });
+          }
+          expect(await all()).toHaveLength(2);
+        });
+
+        it("records what an upsert changed in a row another transaction changed first", async ({ skip }) => {
+          const r = await ready(skip);
+          await withAudit(r.db, audit, { tables: invoices }).transaction(async (tx: Any) => {
+            await tx.select().from(schema.invoices);
+            await setCustomer();
+            await upsert(tx, "inv_r", 120);
+            await upsert(tx, "inv_r", 120);
+          });
+          expect((await all()).map((e) => e.changes)).toEqual([{ amount: { before: 100, after: 120 } }]);
+        });
+
+        it("records nothing for an update that changes nothing, whatever the transaction read before", async ({
+          skip,
+        }) => {
+          const r = await ready(skip);
+          await withAudit(r.db, audit, { tables: invoices }).transaction(async (tx: Any) => {
+            await tx.select().from(schema.invoices);
+            await setCustomer();
+            await tx.update(schema.invoices).set({ customer: "Sara" }).where(byId);
+            await tx.update(schema.invoices).set({ amount: 120 }).where(byId);
+          });
+          // The first update found the customer set already: not "Sara" changed back to "Abebe".
+          expect((await all()).map((e) => e.changes)).toEqual([{ amount: { before: 100, after: 120 } }]);
+        });
+
+        it("records nothing for a foreign key that changes nothing", async ({ skip }) => {
+          const r = await ready(skip);
+          await tdb.truncate(Object.values(c));
+          await raw.insert(c.teams).values([
+            { id: "t1", code: "red", name: "Red" },
+            { id: "t2", code: "blue", name: "Blue" },
+          ]);
+          await raw.insert(c.labels).values({ id: "l1", teamCode: "red" });
+          const cdb = withAudit(r.db, audit, { tables: { teams: true, labels: true }, schema: c });
+          await cdb.transaction(async (tx: Any) => {
+            await tx.select().from(c.labels);
+            await raw.update(c.labels).set({ teamCode: "blue" }).where(eq(c.labels.id, "l1"));
+            await tx.update(c.teams).set({ code: "blue" }).where(eq(c.teams.id, "t2"));
+          });
+          expect(await all()).toEqual([]);
         });
       });
 

@@ -452,6 +452,9 @@ function uniqueMatch(shared: Shared, model: string, where: unknown): Row | undef
  * The row a unique `where` finds. Inside a transaction it is locked first,
  * so no other write changes it before the write and the read after it.
  * Locking before reading also keeps MySQL from reading an older snapshot.
+ * A row that `mayBeMissing`, an upsert's, is read first on MySQL: locking a
+ * key that isn't there locks the gap around it, and two transactions that
+ * hold the same gap each wait for the other to insert in it.
  */
 async function findLocked(
   shared: Shared,
@@ -459,9 +462,10 @@ async function findLocked(
   info: ModelInfo,
   where: unknown,
   lock: Lock,
+  mayBeMissing = false,
 ): Promise<Row | null> {
   if (!canLock(shared, scope)) return findUnique(scope, info, where);
-  const match = uniqueMatch(shared, info.model, where);
+  const match = mayBeMissing && shared.provider === "mysql" ? undefined : uniqueMatch(shared, info.model, where);
   if (match) {
     await lockRows(shared, scope, info.model, [match], lock);
     return findUnique(scope, info, where);
@@ -803,7 +807,9 @@ async function followOnly(shared: Shared, scope: Scope, info: ModelInfo, operati
   const single = operation === "delete" || operation === "update" || operation === "upsert";
   // Locked, so no other transaction adds a row that points at them before the write.
   let before: Row[] = single
-    ? [await findLocked(shared, scope, info, args.where, lock)].filter((r): r is Row => Boolean(r))
+    ? [await findLocked(shared, scope, info, args.where, lock, operation === "upsert")].filter((r): r is Row =>
+        Boolean(r),
+      )
     : await delegate(scope.reader, info).findMany({ where: args.where ?? {}, take: shared.maxRows + 1 });
   if (before.length > shared.maxRows) {
     const result = await run(args);
@@ -1297,7 +1303,7 @@ async function captureUpdate(shared: Shared, scope: Scope, info: ModelInfo, args
 async function captureUpsert(shared: Shared, scope: Scope, info: ModelInfo, args: Row, run: Run) {
   warnWithoutSchema(shared);
   const lock = lockFor(shared, info.model, "update", fieldsOf(args.update));
-  const before = await findLocked(shared, scope, info, args.where, lock);
+  const before = await findLocked(shared, scope, info, args.where, lock, true);
   // An upsert that updates sets off the foreign keys on the fields its update changes.
   const refs = before ? followed(shared, info.model, "update", args.update) : [];
   const cascade = before && refs.length > 0 ? await readCascade(shared, scope, "update", [before], refs) : undefined;
