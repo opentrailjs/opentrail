@@ -1441,8 +1441,14 @@ interface QueryParams {
   model?: string;
   operation: string;
   args: Row;
-  query: Run;
-  __internalParams?: { transaction?: { kind?: string } };
+  query: (args: Row, internalParams?: InternalParams) => Promise<unknown>;
+  __internalParams?: InternalParams;
+}
+
+interface InternalParams {
+  transaction?: { kind?: string };
+  /** Where the caller's result is in the call's, for a relation read from a write: `["select", "team"]`. */
+  dataPath?: string[];
 }
 
 function scopeFor(shared: Shared, transaction: { kind?: string } | undefined): Scope {
@@ -1551,19 +1557,27 @@ export function opentrailExtension(audit: Opentrail<AnyPrisma>, options: Opentra
               return captureNested(shared, scope, model, operation, a, nested.levels, nested.followed, one);
             };
             const transaction = __internalParams?.transaction;
+            // `db.member.update(...).team()` gives the team: Prisma takes it out of the result. Opentrail needs
+            // the whole result, for the key of the row written, and takes it out itself afterwards.
+            const path = (__internalParams?.dataPath ?? []).filter((step) => step !== "select" && step !== "include");
+            const pick = (result: unknown) =>
+              path.reduce<unknown>((at, step) => (at as Row | null | undefined)?.[step] ?? null, result);
             if (transaction || !shared.transaction || !(READS_FIRST.has(operation) || nested)) {
-              return capture(scopeFor(shared, transaction), query);
+              const run: Run = path.length > 0 ? (x) => query(x, { ...__internalParams, dataPath: [] }) : query;
+              return capture(scopeFor(shared, transaction), run).then(pick);
             }
             // Outside a transaction: open one, on the client under this extension, so the extensions
             // before it still run. The rows are locked before they are read, and the event commits with the change.
-            return shared.client.$transaction(
-              (tx: AnyPrisma) => capture({ reader: tx, tx }, (x: Row) => tx[delegateName(model)][operation](x)),
-              {
-                ...shared.transaction,
-                // MySQL's REPEATABLE READ would read a snapshot from before the lock.
-                ...(shared.provider === "mysql" ? { isolationLevel: "ReadCommitted" } : {}),
-              },
-            );
+            return shared.client
+              .$transaction(
+                (tx: AnyPrisma) => capture({ reader: tx, tx }, (x: Row) => tx[delegateName(model)][operation](x)),
+                {
+                  ...shared.transaction,
+                  // MySQL's REPEATABLE READ would read a snapshot from before the lock.
+                  ...(shared.provider === "mysql" ? { isolationLevel: "ReadCommitted" } : {}),
+                },
+              )
+              .then(pick);
           },
         },
       },
