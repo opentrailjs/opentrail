@@ -190,11 +190,17 @@ function serverOnlyAlias(file: string): Record<string, string> {
  * Imports a config, TypeScript or JavaScript, with jiti: path aliases from
  * the tsconfig, imports without an extension, and `server-only` all work.
  * Read fresh each time, so a changed file is never served from a cache.
+ *
+ * Nothing is kept on disk either. jiti's cache is one folder for every tool that uses it, often in the
+ * system's temporary files. Better Auth's CLI failed on a file it found there from us, with `@/db` in it
+ * where it puts a real path. And this command holds the signing key: it shouldn't run code that anyone
+ * else on the machine may have put in a shared folder.
  */
 export async function importConfig(file: string, cwd: string): Promise<Record<string, unknown>> {
   const { createJiti } = await import("jiti");
   const jiti = createJiti(pathToFileURL(file).href, {
     alias: { ...pathAliases(cwd), ...serverOnlyAlias(file) },
+    fsCache: false,
     moduleCache: false,
   });
   return (await jiti.import(file)) as Record<string, unknown>;
