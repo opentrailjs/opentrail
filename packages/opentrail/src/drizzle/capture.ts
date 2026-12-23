@@ -23,7 +23,7 @@ import { diff, normalize, stableString } from "../capture-values";
 import { type Changes, type LogInput, type Opentrail, OpentrailError } from "../index";
 import { tableNameRedactor } from "../redact-table";
 import { resolveSecret } from "../secret";
-import { type AnyDrizzle, detectProvider } from "./dialect";
+import { type AnyDrizzle, detectProvider, primaryOf } from "./dialect";
 import type { DrizzleProvider } from "./schema";
 
 type Row = Record<string, unknown>;
@@ -1683,10 +1683,11 @@ function wrapBuilder(
 
 /** Wraps anything that can start insert, update and delete queries: a db, a transaction, or `db.with(...)`. */
 function wrapSource<T extends object>(shared: Shared, raw: T, inTx: boolean): T {
-  const scope: Scope = { raw, inTx };
+  const scope: Scope = { raw: primaryOf(raw), inTx };
   return new Proxy(raw, {
     get(target: AnyDrizzle, prop) {
       const value = Reflect.get(target, prop, target);
+      if (prop === "$primary" && value) return wrapSource(shared, value, inTx);
       if (typeof value !== "function") return value;
       if (prop === "insert" || prop === "update" || prop === "delete") {
         return (table: Table, ...rest: unknown[]) => {

@@ -13,7 +13,7 @@ import {
   SEARCH_FIELDS,
   searchPattern,
 } from "../index";
-import { type AnyDrizzle, detectProvider } from "./dialect";
+import { type AnyDrizzle, detectProvider, primaryOf } from "./dialect";
 import { pluginTable } from "./fields";
 import { generateDrizzleSchema } from "./generate";
 import { auditTable, type DrizzleProvider } from "./schema";
@@ -52,7 +52,8 @@ const MAX_PARAMETERS: Record<DrizzleProvider, number> = { pg: 65535, mysql: 6553
  * export const audit = opentrail({ database: drizzleAdapter(db, { provider: "pg" }) });
  * ```
  */
-export function drizzleAdapter(db: AnyDrizzle, options: DrizzleAdapterOptions = {}): OpentrailAdapter {
+export function drizzleAdapter(database: AnyDrizzle, options: DrizzleAdapterOptions = {}): OpentrailAdapter {
+  const db = primaryOf(database);
   const provider = detectProvider(db, options.provider);
   const tableName = options.tableName ?? "audit_event";
   if (!TABLE_NAME_PATTERN.test(tableName)) {
