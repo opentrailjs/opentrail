@@ -1,18 +1,16 @@
 ---
 title: Log explorer
-description: A searchable audit log for your admins and your customers.
+description: A searchable audit log page for your admins and your customers.
 icon: Search
 ---
 
-The log explorer is the page people open to answer "who did this, and when?". It searches people, records and actions, filters by action, result, dates, person, record and trace, opens the full detail of one event, and downloads what matches as a CSV file.
+The log explorer is the page people open to answer "who did this, and when?". They can search, filter, open one event with all its details, and download what they found as CSV.
 
-It reads from the [feed endpoint](/docs/feed), so `authorize` decides what each person sees, exactly as it does for the activity feed.
+It reads from [the feed](/docs/feed), so set that up first. `authorize` decides what each person sees.
 
-<Install packages="opentrail react" />
+## Show it
 
-## Render it
-
-```tsx title="app/activity/audit-log.tsx"
+```tsx title="components/audit-log.tsx"
 "use client";
 import { LogExplorer } from "opentrail/explorer";
 import { createOpentrailClient } from "opentrail/react";
@@ -25,31 +23,27 @@ export function AuditLog() {
 }
 ```
 
-`LogExplorer` has no styles of its own. Every part has a `data-opentrail` name, such as `explorer-filters`, `explorer-table`, `explorer-row` and `explorer-detail`, to style from your CSS. For a styled copy, use the [shadcn/ui component](#shadcnui).
+### With shadcn/ui
+
+`LogExplorer` has no styles of its own. This copies a styled one into `components/log-explorer.tsx`, where you can change anything:
+
+<Run download command="shadcn@latest add https://opentrail.dev/r/log-explorer.json" />
+
+To style `LogExplorer` yourself, use the `data-opentrail` name each part has, such as `explorer-filters`, `explorer-table` and `explorer-detail`.
 
 ## For your customers
 
-Give each customer their own organization's log. `authorize` returns `{ organizationId }`, and the server adds it to every read. A request for another organization gets 403:
+Return `{ organizationId }` from `authorize`, as [the feed](/docs/feed#set-it-up) shows, and each customer sees only their own organization. Changing the URL doesn't get them more: searches, filters and downloads all go through the same check.
 
-```ts title="lib/audit.ts"
-export const audit = opentrail({
-  database: drizzleAdapter(db),
-  authorize: async (request) => {
-    const member = await auth.api.getActiveMember({ headers: request.headers }).catch(() => null);
-    return member ? { organizationId: member.organizationId } : false;
-  },
-});
-```
+## For your own team
 
-A customer can't see another organization's events by editing the URL, because the filter comes from Better Auth, not from the page. `getActiveMember` looks them up among the organization's members, so someone you removed gets 403 even while they are still signed in. Searches, the action list and downloads all go through the same check.
-
-## For your own admins
-
-Your support or security team may need every organization. Mount a second handler for them, with its own `authorize` that returns `{ all: true }` only for admins, and show the organization field:
+Your support team may need to see every organization. Give them an endpoint of their own, with its own check:
 
 ```ts title="lib/admin-audit.ts"
 import { opentrail } from "opentrail";
 import { drizzleAdapter } from "opentrail/drizzle";
+import { auth } from "./auth";
+import { db } from "./db";
 
 export const adminAudit = opentrail({
   database: drizzleAdapter(db),
@@ -61,75 +55,78 @@ export const adminAudit = opentrail({
 });
 ```
 
-```tsx
+Mount it at `/api/admin/audit`, [the same way](/docs/feed#set-it-up). Then show the organization too:
+
+```tsx title="components/admin-audit-log.tsx"
 const adminClient = createOpentrailClient({ baseURL: "/api/admin/audit" });
 
-<LogExplorer client={adminClient} showOrganization />
+export function AdminAuditLog() {
+  return <LogExplorer client={adminClient} showOrganization />;
+}
 ```
 
-The second argument of `authorize` has `endpoint`, which is `"feed"`, `"event"`, `"export"` or `"actions"`, so you can, for example, let an admin search but not download.
+## What people can do with it
 
-## What it does
+| Part             | What it does                                                                                 |
+| ---------------- | -------------------------------------------------------------------------------------------- |
+| Search           | Finds text in the action, the person's name and id, and the record's name, type and id       |
+| Action           | Every action from `defineActions`, and any others on the loaded pages                        |
+| Result           | Succeeded or failed                                                                          |
+| From and To      | Whole days, in the reader's time zone                                                        |
+| Detail           | Who, when, what changed, the IP address, browser, request, trace and metadata                |
+| Only this person, Only this record, Whole trace | In the detail. Each narrows the list to related events        |
+| Done for this person | For an event an agent or an admin did for someone: everything others did for them        |
+| Download CSV     | What matches, up to 10,000 events in one file. When there are more, it offers the next part  |
 
-| Part | What it does |
-| --- | --- |
-| Search | Looks for text in the action, the person's id and name, and the record's type, id and name. It waits until typing stops. |
-| Action | Every action from `defineActions`, read from `GET /actions`, plus any others on the loaded pages. |
-| Result | Succeeded or failed. |
-| From and To | Whole days in the viewer's time zone. To includes its last day. |
-| Person, record, trace | Open an event and press "Only this person", "Only this record" or "Whole trace". Each shows as a filter you can remove. |
-| Done for someone | On an event an agent or an admin did for someone, "Done for this person" shows everything done for them (`onBehalfOf`). |
-| Detail | Time, person, record, organization, IP address, browser, request and trace ids, the changed fields and the metadata. Opening an event moves focus to its detail, which the row's button names in `aria-controls`; closing it gives focus back to that button. |
-| Download CSV | The events that match, up to 10,000 in one file, from `GET /export`. When more match, it says so and offers the next part. Use `audit.export()` on the server for one file of any size. |
+## Build your own
+
+`useLogExplorer` does everything `LogExplorer` does, without the markup:
+
+```tsx
+import { useLogExplorer } from "opentrail/explorer";
+
+const explorer = useLogExplorer({
+  client: opentrailClient,
+  defaultFilters: { outcome: "failure" },
+});
+// explorer.filters, setFilters, clearFilters, feed, actionOptions, selected, select, download
+```
+
+To keep the filters in the URL, read them into `defaultFilters` and save them in `onFiltersChange`.
 
 ## Search
 
-`audit.query({ search })` and `?search=` on the feed look for text, ignoring case, in six fields: `action`, `actorId`, `actorName`, `targetType`, `targetId` and `targetName`. They don't look inside `changes`, `metadata` or `context`, because each database stores JSON differently. `%` and `_` are plain characters, not wildcards.
+The same search is in `audit.query()` and the feed:
 
 ```ts
 await audit.query({ search: "abebe", outcome: "failure", organizationId });
 ```
 
-A search reads every row that the other filters leave, so keep it inside an organization or a date range on a large table. On Postgres, a trigram index makes it fast:
+It ignores case, and looks in the action, and in the names, ids and types of people and records. It doesn't look inside `changes`, `metadata` or the request's context.
+
+A search reads every event that the other filters leave. On a large log, use it with an organization or a date range. On Postgres, an index makes it fast:
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
-CREATE INDEX audit_event_actor_name_trgm ON audit_event USING gin (lower(actor_name) gin_trgm_ops);
+CREATE INDEX audit_event_actor_name_trgm
+  ON audit_event USING gin (lower(actor_name) gin_trgm_ops);
 ```
+
+## Details
+
+- **From code**, `explorerParams(filters)` turns the explorer's filters into the feed's.
+- **`%` and `_`** in a search are plain characters.
+- **Keyboard and screen readers:** opening an event moves the focus to its detail, and closing it gives the focus back.
 
 ### How each database compares letters
 
-A search always finds the text as it was stored, and ignores the case of A to Z. Past that, Opentrail leaves the comparison to the database, so a search keeps its indexes and its rules for your language. They differ:
+A search always finds the text as it was stored, and ignores the case of A to Z. For other letters, your database decides:
 
-| Database   | Case of other letters, such as É and é                                           | Accents: does "emile" find "Émile"?                                                                                                  | Also                                |
-| ---------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------- |
-| Postgres   | Ignored with a UTF-8 locale, such as `en_US.utf8`. With the `C` locale, it counts | No                                                                                                                                   |                                     |
-| MySQL      | Ignored                                                                          | In names, yes, with the default `utf8mb4_0900_ai_ci`. In the action, types and ids, no: Opentrail compares them exactly. With Prisma, yes there too | |
-| SQL Server | Ignored                                                                          | No, with the default `SQL_Latin1_General_CP1_CI_AS`                                                                                  | In names, "strasse" finds "Straße" |
-| SQLite     | Counts: "É" finds "É", not "é"                                                   | No                                                                                                                                   |                                     |
-| Memory     | Ignored                                                                          | No                                                                                                                                   |                                     |
+| Database   | É and é are the same       | "emile" finds "Émile"                                           |
+| ---------- | -------------------------- | --------------------------------------------------------------- |
+| Postgres   | Yes, with a UTF-8 locale. No, with the `C` locale | No                                       |
+| MySQL      | Yes                        | In names. With Prisma, in actions, types and ids too            |
+| SQL Server | Yes                        | No. But in names, "strasse" finds "Straße"                      |
+| SQLite     | No                         | No                                                              |
 
-To change how names compare, change their columns' collation in your database.
-
-## Your own design
-
-`useLogExplorer` is everything `LogExplorer` does, without the markup:
-
-```tsx
-import { useLogExplorer } from "opentrail/explorer";
-
-const { filters, setFilters, clearFilters, feed, actionOptions, selected, select, download } = useLogExplorer({
-  client: opentrailClient,
-  defaultFilters: { outcome: "failure" },
-});
-```
-
-To keep the filters in the URL, start from `defaultFilters` and save them in `onFiltersChange`. `explorerParams(filters)` turns them into the feed query.
-
-## shadcn/ui
-
-The styled explorer is in the Opentrail registry. It copies into `components/log-explorer.tsx`, where you can change anything:
-
-<Run download command="shadcn@latest add https://opentrail.dev/r/log-explorer.json" />
-
-The [Next.js example](https://github.com/opentrailjs/opentrail/tree/main/examples/next-drizzle-better-auth) uses it on its Audit log page.
+This is for each database's default settings. To change it for names, change the collation of their columns.
