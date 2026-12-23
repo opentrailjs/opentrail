@@ -63,11 +63,12 @@ This writes the table to `./audit-schema.ts`. Add it to your Drizzle schema and 
 ### Swap in the real adapter
 
 ```ts title="lib/audit.ts"
+import { defineActions, opentrail } from "opentrail";
 import { drizzleAdapter } from "opentrail/drizzle";
 
 export const audit = opentrail({
   database: drizzleAdapter(db), // was memoryAdapter()
-  actions,
+  actions: defineActions({ "invoice.updated": { target: "invoice" } }),
 });
 ```
 
@@ -83,7 +84,7 @@ Next, [Installation](/docs/installation) builds a working activity feed in a Nex
 
 - **Events in your database.** Postgres, MySQL or SQLite through Drizzle, Prisma or Kysely, and SQL Server through Kysely. No separate service, no per-event bill, nothing sent anywhere unless you add a sink.
 - **Before and after values without writing them.** `withAudit` for Drizzle and `opentrailExtension` for Prisma record inserts, updates and deletes with the fields that changed.
-- **Sign-ins and team changes.** The Better Auth plugin records sign-ups, sign-ins (failed ones too), password and email changes, two-factor, impersonation, invitations and role changes.
+- **Sign-ins and team changes.** The Better Auth plugin records sign-ups, sign-ins (failed ones too), password and email changes, two-factor, sessions, passkeys, API keys, linked accounts, impersonation, bans and roles, and organizations with their members and invitations.
 - **A feed your users can read.** `audit.handler` serves it, refusing every request until you say who may read what. `opentrail/react` renders it ("Abebe changed amount from 100 to 120"), and `opentrail/explorer` lets people search, filter and download.
 - **Secrets stay out.** Keys like `password`, `token`, `apiKey` and `cardNumber` become `"[REDACTED]"` at any depth, always.
 - **Typed.** Declared actions autocomplete, and an action logged with the wrong target fails to compile.
@@ -99,15 +100,16 @@ Everything ships in `opentrail`. Import what you use, and the rest stays out of 
 | `opentrail/drizzle`     | `drizzleAdapter`, `withAudit` and the `pgAuditTable`, `mysqlAuditTable` and `sqliteAuditTable` schemas |
 | `opentrail/prisma`      | `prismaAdapter` and `opentrailExtension` for Prisma 7                                    |
 | `opentrail/kysely`      | `kyselyAdapter` for Postgres, MySQL, SQLite and SQL Server                               |
-| `opentrail/better-auth` | `opentrailAudit`, `authActions`, `betterAuthContext` and `ownActivity`                   |
+| `opentrail/better-auth` | `opentrailAudit`, `authActions`, `betterAuthContext`, `ownActivity` and `accessByRole`   |
 | `opentrail/better-auth/client` | `opentrailAuditClient`, the auth client's plugin for the feed Better Auth serves  |
 | `opentrail/client`      | `createOpentrailClient`, typed from your server, with client plugins. No React           |
 | `opentrail/react`       | `ActivityFeed`, `ActivityItem`, `ChangeList` and `useActivity`, and the client           |
 | `opentrail/explorer`    | `LogExplorer` and `useLogExplorer`                                                       |
-| `opentrail/next`        | `withOpentrail` for route handlers                                                       |
+| `opentrail/next`        | `withOpentrail` for route handlers, and `toNextJsHandler` to serve the feed              |
+| `opentrail/node`        | `toNodeHandler`, to serve the feed with `node:http`, Express or NestJS                   |
 | `opentrail/hono`        | `opentrailHono` middleware                                                               |
 | `opentrail/express`     | `opentrailExpress` middleware                                                            |
-| `opentrail/fastify`     | the `opentrailFastify` plugin                                                            |
+| `opentrail/fastify`     | the `opentrailFastify` plugin and `toFastifyHandler`                                     |
 | `opentrail/nestjs`      | `OpentrailInterceptor`                                                                   |
 | `opentrail/trpc`        | `opentrailTrpc` middleware                                                               |
 | `opentrail/kafka`       | `kafkaSource`, `kafkaProducer` and `kafkaSink` for KafkaJS and Confluent's client        |

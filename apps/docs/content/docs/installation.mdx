@@ -14,9 +14,9 @@ You need Node 22 or later.
 
 ### Install
 
-<Install packages="opentrail drizzle-orm" />
+<Install packages="opentrail drizzle-orm @libsql/client" />
 
-Drizzle users also need `drizzle-kit`, as a dev dependency, to create migrations:
+`@libsql/client` is the SQLite driver this guide uses: with Postgres, install `pg` or `postgres`, and with MySQL, `mysql2`. Drizzle also needs `drizzle-kit`, as a dev dependency, to create migrations:
 
 <Install packages="drizzle-kit" dev />
 
@@ -44,15 +44,43 @@ OPENTRAIL_SECRET=...
 
 ### Add the table
 
-Add the audit table to your Drizzle schema:
+Add the audit table to your Drizzle schema, next to your own tables, such as `invoices` here:
 
 ```ts title="db/schema.ts"
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { sqliteAuditTable } from "opentrail/drizzle";
 
 export const auditEvent = sqliteAuditTable(); // pgAuditTable(), mysqlAuditTable()
+
+export const invoices = sqliteTable("invoices", {
+  id: text("id").primaryKey(),
+  number: text("number").notNull(),
+  amount: integer("amount").notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }),
+});
 ```
 
-Then create it the way you create your other tables, for example:
+Connect to the database with the schema, and point `drizzle-kit` at it:
+
+```ts title="lib/db.ts"
+import { createClient } from "@libsql/client";
+import { drizzle } from "drizzle-orm/libsql";
+import * as schema from "@/db/schema";
+
+export const db = drizzle(createClient({ url: process.env.DATABASE_URL ?? "file:local.db" }), { schema });
+```
+
+```ts title="drizzle.config.ts"
+import { defineConfig } from "drizzle-kit";
+
+export default defineConfig({
+  dialect: "turso", // libSQL: a local file or Turso. "postgresql" or "mysql" for those databases
+  schema: "./db/schema.ts",
+  dbCredentials: { url: process.env.DATABASE_URL ?? "file:local.db" },
+});
+```
+
+Then create the tables the way you create your other tables, for example:
 
 <Run command="drizzle-kit generate" />
 
@@ -70,6 +98,7 @@ Then create it the way you create your other tables, for example:
 import { defineActions, opentrail } from "opentrail";
 import { drizzleAdapter, withAudit } from "opentrail/drizzle";
 import { db as rawDb } from "./db";
+import { getUser } from "./session"; // your session lookup
 
 export const audit = opentrail({
   database: drizzleAdapter(rawDb),
@@ -80,7 +109,7 @@ export const audit = opentrail({
   }),
   // Who may read the feed. Without this, every read gets 403.
   authorize: async (request) => {
-    const user = await getUser(request); // your session lookup
+    const user = await getUser(request);
     return user ? { organizationId: user.organizationId } : false;
   },
 });
@@ -103,9 +132,12 @@ Wrap the work of each request in `audit.withContext`, so every event knows the u
 
 ```ts title="app/actions.ts"
 "use server";
-import { headersContext } from "opentrail";
+import { eq } from "drizzle-orm";
 import { headers } from "next/headers";
+import { headersContext } from "opentrail";
+import { invoices } from "@/db/schema";
 import { audit, db } from "@/lib/audit";
+import { requireUser } from "@/lib/session"; // your session lookup
 
 export async function updateInvoice(id: string, amount: number) {
   const user = await requireUser();
@@ -120,7 +152,7 @@ export async function updateInvoice(id: string, amount: number) {
 }
 ```
 
-In route handlers, `withOpentrail` from `opentrail/next` does this for you. See [Frameworks](/docs/frameworks).
+The callback can return the query as it is: `withContext` waits for it inside the context. In route handlers, `withOpentrail` from `opentrail/next` does this for you. See [Frameworks](/docs/frameworks).
 
 </Step>
 
@@ -169,6 +201,14 @@ It lands in `components/activity-feed.tsx` and takes the same props as `Activity
 </Step>
 
 </Steps>
+
+## Next steps
+
+- [Better Auth](/docs/better-auth): record sign-ins, sessions and team changes without code, and let Better Auth serve the feed.
+- [The feed endpoint](/docs/feed): who can read what, and reading on the server with `audit.api`.
+- [Log explorer](/docs/explorer): search, filter and download, for admins and your customers.
+- [Tamper-evident log](/docs/tamper-evident) and [Retention](/docs/retention): prove nobody edited the log, and keep it as long as you must.
+- [Security](/docs/security): what Opentrail protects by default, and what is up to you.
 
 ## Set up with an AI assistant
 
