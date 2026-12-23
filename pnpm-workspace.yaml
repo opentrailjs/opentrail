@@ -20,5 +20,3 @@ overrides:
   effect@<3.22.1: ^3.22.1
   # prisma's development server
   mysql2@<3.25.0: ^3.27.0
-  # @confluentinc/kafka-javascript, through node-pre-gyp
-  tar@<8.0.2: ^8.1.12
