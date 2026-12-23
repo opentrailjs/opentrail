@@ -73,7 +73,7 @@ import { drizzleAdapter } from "opentrail/drizzle";
 export const audit = opentrail({ database: drizzleAdapter(db), actions });
 ```
 
-With Prisma use `prismaAdapter(prisma)` from `opentrail/prisma`, and with Kysely `kyselyAdapter(db)` from `opentrail/kysely`. The [installation guide](https://opentrail.dev/docs/installation) goes from here to a working activity feed in a Next.js app.
+With Prisma use `prismaAdapter(prisma)` from `opentrail/prisma`, and with Kysely `kyselyAdapter(db)` from `opentrail/kysely`. The [installation guide](https://opentrail.dev/docs/installation) sets it up in your app step by step, with tabs for each ORM and framework.
 
 ## Usage
 
@@ -205,7 +205,7 @@ The `opentrail` CLI writes the audit table (`generate`), runs Kysely migrations 
 
 The full documentation is at **[opentrail.dev](https://opentrail.dev/docs)**:
 
-- [Installation](https://opentrail.dev/docs/installation) and [Concepts](https://opentrail.dev/docs/concepts)
+- [Installation](https://opentrail.dev/docs/installation), [Basic usage](https://opentrail.dev/docs/basic-usage) and [Concepts](https://opentrail.dev/docs/concepts)
 - [Drizzle](https://opentrail.dev/docs/drizzle), [Prisma](https://opentrail.dev/docs/prisma), [Kysely](https://opentrail.dev/docs/kysely) and [Better Auth](https://opentrail.dev/docs/better-auth)
 - [Frameworks](https://opentrail.dev/docs/frameworks), [Queues](https://opentrail.dev/docs/queues) and [Sinks and delivery](https://opentrail.dev/docs/delivery)
 - [Tamper-evident log](https://opentrail.dev/docs/tamper-evident), [Retention](https://opentrail.dev/docs/retention) and [Personal data](https://opentrail.dev/docs/personal-data)
