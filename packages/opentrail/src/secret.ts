@@ -1,4 +1,5 @@
 import { OpentrailError } from "./errors";
+import { givenSecrets } from "./given";
 
 /** The environment variable read when the `secret` option isn't set. */
 export const SECRET_ENV = "OPENTRAIL_SECRET";
@@ -18,12 +19,12 @@ function envSecret(): string | undefined {
  * The app's secrets, newest first: the `secret` option, or else
  * `OPENTRAIL_SECRET` from the environment. `undefined` when neither is set.
  */
-export function resolveSecret(option: string | readonly string[] | undefined): string[] | undefined {
+export function resolveSecret(option: string | readonly (string | undefined)[] | undefined): string[] | undefined {
   const fromEnv = option === undefined;
   const value = fromEnv ? envSecret() : option;
   if (value === undefined) return undefined;
   const name = fromEnv ? SECRET_ENV : "secret";
-  const list = typeof value === "string" ? [value] : [...value];
+  const list = typeof value === "string" ? [value] : givenSecrets(value, name);
   if (list.length === 0) throw new OpentrailError("CONFIG", `${name} is an empty list.`);
   for (const s of list) {
     if (typeof s !== "string" || s.length < MIN_SECRET_LENGTH) {

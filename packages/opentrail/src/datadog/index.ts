@@ -1,5 +1,6 @@
 import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
+import { notSet } from "../given";
 import { answered, httpError, NO_REDIRECT } from "../http-sink";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import type { AuditEvent } from "../types";
@@ -11,7 +12,7 @@ export const DATADOG_MAX_BYTES = 5_000_000;
 
 export interface DatadogSinkOptions {
   /** A Datadog API key (not an application key). */
-  apiKey: string;
+  apiKey: string | undefined;
   /**
    * Your Datadog site, as in the address you sign in at: `"datadoghq.com"`
    * (US1), `"us3.datadoghq.com"`, `"us5.datadoghq.com"`, `"datadoghq.eu"`,
@@ -148,13 +149,15 @@ const SITE = /^[a-z0-9]+([.-][a-z0-9]+)*\.[a-z]{2,}$/;
  * ```ts
  * const audit = opentrail({
  *   database: drizzleAdapter(db),
- *   plugins: [datadogSink({ apiKey: process.env.DD_API_KEY!, site: "datadoghq.eu", tags: ["env:prod"] })],
+ *   plugins: [datadogSink({ apiKey: process.env.DD_API_KEY, site: "datadoghq.eu", tags: ["env:prod"] })],
  * });
  * audit.startDelivery();
  * ```
  */
 export function datadogSink(options: DatadogSinkOptions): OpentrailPlugin {
-  if (typeof options.apiKey !== "string" || options.apiKey.length === 0) {
+  const { apiKey } = options;
+  if ("apiKey" in options && apiKey === undefined) throw notSet("datadogSink() apiKey");
+  if (typeof apiKey !== "string" || apiKey.length === 0) {
     throw new OpentrailError("CONFIG", "datadogSink() needs an apiKey.");
   }
   const site = options.site ?? "datadoghq.com";
@@ -189,7 +192,7 @@ export function datadogSink(options: DatadogSinkOptions): OpentrailPlugin {
         for (const body of bodies(logs, DATADOG_MAX_BYTES)) {
           const headers: Record<string, string> = {
             "content-type": "application/json",
-            "dd-api-key": options.apiKey,
+            "dd-api-key": apiKey,
           };
           if (compress) headers["content-encoding"] = "gzip";
           const response = await send(url, {
