@@ -26,6 +26,8 @@ const opentrailClient = createOpentrailClient<typeof audit>({ baseURL: "/api/aud
 <ActivityFeed client={opentrailClient} organizationId={org.id} limit={20} refreshInterval={30_000} />
 ```
 
+Pass `organizationId` when people can switch organization. The feed then loads again when they do; without it, the events on screen stay until the next refresh.
+
 The sentence comes from the `message` in `defineActions` when there is one (`"{actor} sent invoice {target}"`, also `{targetType}` and `{metadata.key}`), then built-in wording for the Better Auth events, then a sentence built from the action name. Hidden values read "hidden". A person with no name reads by their id ("User u_1"), and an actor with `onBehalfOf`, such as an admin impersonating someone, reads "Sara (on behalf of Abebe)": named when that person is the event's target, else by id. To change the wording for one action:
 
 ```tsx
