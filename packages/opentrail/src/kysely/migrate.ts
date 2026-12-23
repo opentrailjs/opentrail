@@ -1,3 +1,4 @@
+import { OpentrailError } from "../errors";
 import type { ColumnNames } from "../schema";
 import type { OpentrailSchema } from "../types";
 import { type KyselyProvider, kyselySchemaPlan } from "./sql";
@@ -15,32 +16,55 @@ export interface MigrationPlan {
   run(): Promise<void>;
 }
 
-/** Tables in the database, with their column names. */
-async function existingTables(db: AnyKysely): Promise<Map<string, Set<string>>> {
-  const tables = (await db.introspection.getTables()) as {
-    name: string;
-    schema?: string;
-    isView?: boolean;
-    columns: { name: string }[];
-  }[];
+/**
+ * The columns of the tables a bare name reaches, on the databases where
+ * another schema can have a table of the same name: Postgres looks through
+ * its search_path, SQL Server in the login's default schema and then in dbo.
+ * The databases say themselves which table that is.
+ */
+const COLUMN_QUERIES: Partial<Record<KyselyProvider, string>> = {
+  pg:
+    "SELECT c.relname AS table_name, a.attname AS name FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid " +
+    "WHERE c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped AND pg_table_is_visible(c.oid)",
+  mssql:
+    "SELECT t.name AS table_name, c.name AS name FROM sys.tables t JOIN sys.columns c ON c.object_id = t.object_id " +
+    "WHERE t.object_id = OBJECT_ID(QUOTENAME(t.name))",
+};
+
+/** Names by table, from rows with a `table_name` and a `name`. */
+function byTable(rows: { table_name: string; name: string }[]): Map<string, Set<string>> {
   const out = new Map<string, Set<string>>();
-  // Postgres lists every schema: let the default one win when two share a name.
-  const ordered = [...tables].sort((a, b) => Number(a.schema === "public") - Number(b.schema === "public"));
-  for (const t of ordered) {
-    if (t.isView) continue;
-    out.set(t.name, new Set(t.columns.map((c) => c.name)));
+  for (const row of rows) {
+    const names = out.get(row.table_name) ?? new Set<string>();
+    names.add(row.name);
+    out.set(row.table_name, names);
   }
   return out;
 }
 
+/** Tables in the database, with their column names. */
+async function existingTables(
+  db: AnyKysely,
+  provider: KyselyProvider,
+  sql: AnyKysely,
+): Promise<Map<string, Set<string>>> {
+  const query = COLUMN_QUERIES[provider];
+  if (query) return byTable((await sql.raw(query).execute(db)).rows);
+  const tables: { name: string; isView?: boolean; columns: { name: string }[] }[] = await db.introspection.getTables();
+  return new Map(tables.filter((t) => !t.isView).map((t) => [t.name, new Set(t.columns.map((c) => c.name))]));
+}
+
 /** What each database calls its index list, as table and index names. */
 const INDEX_QUERIES: Record<KyselyProvider, string> = {
-  pg: "SELECT tablename AS table_name, indexname AS index_name FROM pg_indexes WHERE schemaname = current_schema()",
+  pg:
+    "SELECT t.relname AS table_name, i.relname AS name FROM pg_index x JOIN pg_class t ON t.oid = x.indrelid " +
+    "JOIN pg_class i ON i.oid = x.indexrelid WHERE pg_table_is_visible(t.oid)",
   mysql:
-    "SELECT TABLE_NAME AS table_name, INDEX_NAME AS index_name FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()",
-  sqlite: "SELECT tbl_name AS table_name, name AS index_name FROM sqlite_master WHERE type = 'index'",
+    "SELECT TABLE_NAME AS table_name, INDEX_NAME AS name FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()",
+  sqlite: "SELECT tbl_name AS table_name, name FROM sqlite_master WHERE type = 'index'",
   mssql:
-    "SELECT t.name AS table_name, i.name AS index_name FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id WHERE i.name IS NOT NULL",
+    "SELECT t.name AS table_name, i.name AS name FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id " +
+    "WHERE i.name IS NOT NULL AND t.object_id = OBJECT_ID(QUOTENAME(t.name))",
 };
 
 /** Index names in the database, by table. Kysely's introspection lists columns only. */
@@ -49,16 +73,12 @@ async function existingIndexes(
   provider: KyselyProvider,
   sql: AnyKysely,
 ): Promise<Map<string, Set<string>>> {
-  const { rows } = (await sql.raw(INDEX_QUERIES[provider]).execute(db)) as {
-    rows: { table_name: string; index_name: string }[];
-  };
-  const out = new Map<string, Set<string>>();
-  for (const row of rows) {
-    const names = out.get(row.table_name) ?? new Set<string>();
-    names.add(row.index_name);
-    out.set(row.table_name, names);
-  }
-  return out;
+  return byTable((await sql.raw(INDEX_QUERIES[provider]).execute(db)).rows);
+}
+
+/** The schema `db.withSchema()` puts before every table, if the app's db has one. */
+function ownSchema(db: AnyKysely): string | undefined {
+  return db.selectFrom("t").selectAll().compile().query.from?.froms?.[0]?.table?.schema?.name;
 }
 
 /**
@@ -67,7 +87,7 @@ async function existingIndexes(
  * there. It never drops or changes a column.
  */
 export async function migrationPlan(
-  db: AnyKysely,
+  appDb: AnyKysely,
   options: {
     provider: KyselyProvider;
     tableName: string;
@@ -76,7 +96,17 @@ export async function migrationPlan(
     fields?: ColumnNames | undefined;
   },
 ): Promise<MigrationPlan> {
-  const existing = await existingTables(db);
+  const schemaName = ownSchema(appDb);
+  if (schemaName) {
+    throw new OpentrailError(
+      "CONFIG",
+      `migrate can't make tables for a db with .withSchema("${schemaName}"): it makes them where the connection ` +
+        "looks by itself. Give kyselyAdapter a db without it. On Postgres, set the connection's search_path to use another schema.",
+    );
+  }
+  // The app's plugins are for its own queries: CamelCasePlugin renames what these return.
+  const db = appDb.withoutPlugins();
+  const existing = await existingTables(db, options.provider, options.sql);
   const { statements, notes } = kyselySchemaPlan({
     provider: options.provider,
     tableName: options.tableName,

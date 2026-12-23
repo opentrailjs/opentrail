@@ -172,6 +172,14 @@ describe("idempotency key", () => {
         target: { type: "invoice", id: "i2" },
         idempotencyKey: "job_1",
       },
+      {
+        action: "invoice.charged",
+        organizationId: "org_a",
+        actor: { type: "agent" as const, id: mine?.actor.id ?? "" },
+        idempotencyKey: "job_1",
+      },
+      // A first try that failed isn't the one that worked.
+      { action: "invoice.charged", organizationId: "org_a", outcome: "failure" as const, idempotencyKey: "job_1" },
     ]) {
       await expect(audit.log(other)).rejects.toThrow(/idempotencyKey already used for a different event/);
     }
@@ -183,6 +191,28 @@ describe("idempotency key", () => {
       ]),
     ).rejects.toThrow(/different event/);
     expect(db.events.map((e) => e.id)).toEqual([mine?.id]);
+  });
+
+  it("tells targets of another type with the same id apart", async () => {
+    const audit = opentrail({ database: memoryAdapter() });
+    const log = (type: string) =>
+      audit.log({ action: "file.shared", target: { type, id: "1" }, idempotencyKey: "job_1" });
+    await log("document");
+    await expect(log("folder")).rejects.toThrow(/different event/);
+  });
+
+  it("stores nothing of a batch when one of its keys was used for a different event", async () => {
+    const db = memoryAdapter();
+    const audit = opentrail({ database: db });
+    await audit.log({ action: "invoice.charged", idempotencyKey: "a" });
+    const batch = [
+      { action: "invoice.sent" },
+      { action: "invoice.sent", idempotencyKey: "b" },
+      { action: "invoice.refunded", idempotencyKey: "a" },
+    ];
+    // So the app can fix the key and run it again without storing the others twice.
+    await expect(audit.logMany(batch)).rejects.toThrow(/different event/);
+    expect(db.events.map((e) => e.action)).toEqual(["invoice.charged"]);
   });
 
   it("rejects a bad key", async () => {

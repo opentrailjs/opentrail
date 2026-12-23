@@ -37,6 +37,7 @@ interface AuditEvent {
 Names (`actor.name`, `target.name`) are kept as they were when the event happened, so the log still reads right after someone renames an invoice or a user changes their name.
 
 - `action`, `actor.id`, `actor.onBehalfOf`, `target.type`, `target.id` and `organizationId` can be up to 255 characters. Numeric ids are stored as text.
+- `changes` and `metadata` are stored as JSON. Dates, decimals and URLs are stored as they write themselves with `toJSON`, a `bigint` as text, a `Map` as an object, a `Set` as a list, bytes as base64, and an error as its name and message.
 - `fields` holds the values of extra columns that [plugins](/docs/plugins) add.
 - `erased` is set when [personal data](/docs/personal-data) is on and a person the event names was erased. Ids stay; names, IP and user agent, or the target's details, are gone.
 - `context.contextHeader` says how a [context header](/docs/queues) from another process checked out, for events logged inside `audit.withHeaders`.
@@ -71,7 +72,7 @@ await audit.logMany([event1, event2]); // one insert
 
 Fields you leave out come from the current context. The actor defaults to the context actor, then to `{ type: "system", id: "system" }`.
 
-Pass an `idempotencyKey` when the same work can run twice, like a queue message delivered again. The first event with a key is stored, and every later `log()` with that key returns the stored event instead of adding a second one. Keys are unique across the whole table, up to 255 characters. Reusing a key for different work (another organization, action, actor or target) throws a `VALIDATION` error, so one tenant never gets another's event back. Keys compare exactly, case included. A database that ignores case or trailing spaces, such as MySQL or SQL Server without a binary collation, may count `inv_abc` and `inv_ABC` as one key: then the second `log()` throws a `VALIDATION` error instead of returning an event that wasn't stored. See [the duplicate guard](/docs/queues#the-duplicate-guard).
+Pass an `idempotencyKey` when the same work can run twice, like a queue message delivered again. The first event with a key is stored, and every later `log()` with that key returns the stored event instead of adding a second one. Keys are unique across the whole table, up to 255 characters. Reusing a key for different work (another organization, action, actor, target or outcome) throws a `VALIDATION` error, so one tenant never gets another's event back. Keys compare exactly, case included. A database that ignores case or trailing spaces, such as MySQL or SQL Server without a binary collation, may count `inv_abc` and `inv_ABC` as one key: then the second `log()` throws a `VALIDATION` error instead of returning an event that wasn't stored. See [the duplicate guard](/docs/queues#the-duplicate-guard).
 
 ```ts
 await audit.log({ action: "invoice.paid", target, idempotencyKey: `payment:${payment.id}` });

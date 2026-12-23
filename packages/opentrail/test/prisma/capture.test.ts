@@ -140,6 +140,70 @@ for (const target of testDatabases) {
       }
     });
 
+    it("records a write whose row it can't read back, by its id", async () => {
+      // As behind row-level security, or with reads that go to a replica that lags.
+      const blind = raw.$extends({
+        query: {
+          team: { findMany: async () => [] },
+        },
+      });
+      const cdb = blind.$extends(opentrailExtension(audit, { models: { Team: true } }));
+      const team = { id: "t1", code: "red", name: "Red" };
+      expect(await cdb.team.create({ data: team })).toEqual(team);
+      await cdb.team.upsert({ where: { id: "t2" }, create: { ...team, id: "t2", code: "blue" }, update: {} });
+      await cdb.team.update({ where: { id: "t1" }, data: { name: "Crimson" } });
+      const events = await all();
+      expect(events.map((e) => `${e.action} ${e.target?.id}`)).toEqual([
+        "team.created t1",
+        "team.created t2",
+        "team.updated t1",
+      ]);
+      for (const event of events) {
+        expect(event.changes).toBeUndefined();
+        expect(event.metadata).toMatchObject({ model: "Team", reason: "the row couldn't be read back" });
+      }
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("couldn't be read back"));
+    });
+
+    it("gives a relation read from a write what Prisma gives, and names the row written", async () => {
+      await raw.team.createMany({
+        data: [
+          { id: "t1", code: "red", name: "Red" },
+          { id: "t2", code: "blue", name: "Blue" },
+        ],
+      });
+      const cdb = extend(audit, { models: { Member: true, Badge: true } });
+      const red = { id: "t1", code: "red", name: "Red" };
+      const write = (c: Any, id: string) => [
+        () => c.member.create({ data: { id, teamId: "t1", name: "Sara" } }).team(),
+        () => c.member.update({ where: { id }, data: { name: "Almaz" } }).team({ select: { code: true } }),
+        () => c.member.update({ where: { id }, data: { name: "Abebe" } }).badges(),
+        () => c.member.upsert({ where: { id }, create: { id, teamId: "t2", name: "x" }, update: { name: "y" } }).team(),
+        () =>
+          c.member.update({ where: { id }, data: { badges: { create: { id: `b_${id}`, label: "Lead" } } } }).badges(),
+        () => c.badge.create({ data: { id: `c_${id}`, label: "New" } }).member(),
+        () => c.member.delete({ where: { id } }).team().members(),
+      ];
+      const plain = [];
+      for (const run of write(raw, "m1")) plain.push(await run());
+      await raw.badge.deleteMany();
+      expect(plain[0]).toEqual(red);
+      const audited = [];
+      for (const run of write(cdb, "m1")) audited.push(await run());
+      expect(audited).toEqual(plain);
+      expect((await all()).map((e) => `${e.action} ${e.target?.id}`)).toEqual([
+        "member.created m1",
+        "member.updated m1",
+        "member.updated m1",
+        "member.updated m1",
+        "badge.created b_m1",
+        "badge.created c_m1",
+        "member.deleted m1",
+        // Its key to the member is set to null.
+        "badge.updated b_m1",
+      ]);
+    });
+
     describe("fields the client leaves out of every result", () => {
       let hiding: Any;
       let cdb: Any;
@@ -1023,6 +1087,26 @@ for (const target of testDatabases) {
           expect(events[1]?.metadata).toMatchObject({ summary: true, rows: 1 });
         });
       }
+
+      // On MySQL, Prisma reads and then inserts, and the insert fails on the row that is there.
+      it.skipIf(provider !== "pg")(
+        "doesn't take a row another connection just added for one an upsert created",
+        async () => {
+          for (const inApp of [true, false]) {
+            const id = `t_${inApp}`;
+            const race = interleave("Team", () => raw.team.create({ data: { id, code: id, name: "Theirs" } }));
+            const cdb = race.extend({ models: { Team: true } });
+            const upsert = (c: Any) =>
+              c.team.upsert({ where: { id }, create: { id, code: id, name: "Ours" }, update: { name: "Ours" } });
+            await (inApp ? cdb.$transaction(upsert) : upsert(cdb));
+            expect(await race.state.other).toBe("done");
+            const [event] = (await all()).slice(-1);
+            expect(`${event?.action} ${event?.target?.id}`).toBe(`team.updated ${id}`);
+            expect(event?.changes).toBeUndefined();
+            expect(event?.metadata?.reason).toMatch(/another transaction added/);
+          }
+        },
+      );
 
       it.skipIf(provider !== "mysql")("doesn't deadlock transactions that upsert different new rows", async () => {
         const upsert = (c: Any, id: string) =>
