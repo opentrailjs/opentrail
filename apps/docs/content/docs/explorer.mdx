@@ -105,13 +105,59 @@ await audit.query({ search: "abebe", outcome: "failure", organizationId });
 
 It ignores case, and looks in the action, and in the names, ids and types of people and records. It doesn't look inside `changes`, `metadata` or the request's context.
 
-A search reads every event that the other filters leave. On a large log, use it with an organization or a date range. On Postgres, an index makes it fast:
+### Search a large log
+
+Without an index, a search reads every event that the other filters leave. That is fine for an organization with thousands of events. With hundreds of thousands, it takes half a second or more.
+
+On Postgres, one index makes it fast. It has to cover every column a search looks in:
+
+<Tabs groupId="orm" persist items={["Drizzle", "Prisma", "Kysely"]}>
+<Tab value="Drizzle">
+
+Make an empty migration with `npx drizzle-kit generate --custom`, and put this in it:
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
-CREATE INDEX audit_event_actor_name_trgm
-  ON audit_event USING gin (lower(actor_name) gin_trgm_ops);
+CREATE INDEX audit_event_search_idx ON audit_event USING gin (
+  lower(action) gin_trgm_ops, lower(actor_id) gin_trgm_ops, lower(actor_name) gin_trgm_ops,
+  lower(target_type) gin_trgm_ops, lower(target_id) gin_trgm_ops, lower(target_name) gin_trgm_ops
+);
 ```
+
+</Tab>
+<Tab value="Prisma">
+
+Add the index to the `AuditEvent` model, on one line:
+
+```prisma title="prisma/schema.prisma"
+@@index([action(ops: raw("gin_trgm_ops")), actorId(ops: raw("gin_trgm_ops")), actorName(ops: raw("gin_trgm_ops")), targetType(ops: raw("gin_trgm_ops")), targetId(ops: raw("gin_trgm_ops")), targetName(ops: raw("gin_trgm_ops"))], type: Gin, map: "audit_event_search_idx")
+```
+
+Make the migration with `npx prisma migrate dev --create-only --name audit_search`. Put this line at the top of it, and run `npx prisma migrate dev`:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+```
+
+</Tab>
+<Tab value="Kysely">
+
+Add a migration with this SQL:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX audit_event_search_idx ON audit_event USING gin (
+  lower(action) gin_trgm_ops, lower(actor_id) gin_trgm_ops, lower(actor_name) gin_trgm_ops,
+  lower(target_type) gin_trgm_ops, lower(target_id) gin_trgm_ops, lower(target_name) gin_trgm_ops
+);
+```
+
+</Tab>
+</Tabs>
+
+In a test with a million events, 250,000 of them in one organization, a search that finds nothing went from 560 ms to 5 ms. The index took 150 MB, and each write has a little more to do. If your table is large already, `CREATE INDEX CONCURRENTLY` lets your app go on writing. It can't run inside a transaction.
+
+On MySQL, SQLite and SQL Server, search within an organization or a date range.
 
 ## Details
 
