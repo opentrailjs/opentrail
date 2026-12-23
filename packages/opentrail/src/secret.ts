@@ -1,5 +1,5 @@
 import { OpentrailError } from "./errors";
-import { givenSecrets } from "./given";
+import { asUnset, givenSecrets, notSet } from "./given";
 
 /** The environment variable read when the `secret` option isn't set. */
 export const SECRET_ENV = "OPENTRAIL_SECRET";
@@ -24,6 +24,7 @@ export function resolveSecret(option: string | readonly (string | undefined)[] |
   const value = fromEnv ? envSecret() : option;
   if (value === undefined) return undefined;
   const name = fromEnv ? SECRET_ENV : "secret";
+  if (value === "") throw notSet(name);
   const list = typeof value === "string" ? [value] : givenSecrets(value, name);
   if (list.length === 0) throw new OpentrailError("CONFIG", `${name} is an empty list.`);
   for (const s of list) {
@@ -39,9 +40,11 @@ export function resolveSecret(option: string | readonly (string | undefined)[] |
 
 /** The error for a feature that needs the secret when none is set. */
 export function missingSecret(what: string): OpentrailError {
-  return new OpentrailError(
-    "CONFIG",
-    `${what} needs the secret option or ${SECRET_ENV}. Make one with \`npx opentrail secret\`.`,
+  return asUnset(
+    new OpentrailError(
+      "CONFIG",
+      `${what} needs the secret option or ${SECRET_ENV}. Make one with \`npx opentrail secret\`.`,
+    ),
   );
 }
 

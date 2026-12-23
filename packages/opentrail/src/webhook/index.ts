@@ -1,6 +1,6 @@
 import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
-import { givenSecrets, notSet } from "../given";
+import { givenSecrets, notSet, refuseUnset, sinkUnlessBuilding } from "../given";
 import { answered, httpError, NO_REDIRECT } from "../http-sink";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import type { AuditEvent, JsonObject } from "../types";
@@ -150,7 +150,7 @@ function secretKeys(
   secret: string | readonly (string | undefined)[] | undefined,
   where: string,
 ): Uint8Array<ArrayBuffer>[] {
-  if (secret === undefined) throw notSet(`${where} secret`);
+  if (secret === undefined || secret === "") throw notSet(`${where} secret`);
   const list: unknown[] =
     typeof secret === "string" ? [secret] : Array.isArray(secret) ? givenSecrets(secret, where) : [];
   if (list.length === 0) throw new OpentrailError("CONFIG", `${where} needs a secret.`);
@@ -229,6 +229,11 @@ function toWire(event: AuditEvent): WebhookEvent {
  * ```
  */
 export function webhookSink(options: WebhookSinkOptions): OpentrailPlugin {
+  return sinkUnlessBuilding(options.id ?? "webhook", () => createSink(options));
+}
+
+function createSink(options: WebhookSinkOptions): OpentrailPlugin {
+  refuseUnset(options, ["url"], "webhookSink()");
   const url = String(options.url);
   if (!/^https?:\/\//.test(url)) throw new OpentrailError("CONFIG", `webhookSink() needs an http or https URL.`);
   const keys = "secret" in options ? secretKeys(options.secret, "webhookSink()") : undefined;

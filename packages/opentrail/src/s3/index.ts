@@ -1,7 +1,7 @@
 import type { Checkpoint } from "../checkpoint";
 import { parseDuration } from "../duration";
 import { OpentrailError } from "../errors";
-import { notSet } from "../given";
+import { notSet, refuseUnset, unlessBuilding } from "../given";
 import { httpError, isRedirect, NO_REDIRECT } from "../http-sink";
 import type { Duration, EventFormat, OpentrailPlugin } from "../plugin";
 import type { AuditEvent } from "../types";
@@ -102,6 +102,14 @@ function checked(credentials: S3Credentials): S3Credentials {
 
 /** Makes a writer for one bucket. `s3Sink` and `archiveCheckpoints` use it; you can too. */
 export function s3Writer(options: S3Options): S3Writer {
+  return unlessBuilding(
+    () => createWriter(options),
+    (error) => ({ key: (name) => name, put: () => Promise.reject(error) }),
+  );
+}
+
+function createWriter(options: S3Options): S3Writer {
+  refuseUnset(options, ["bucket", "region"], "S3");
   if (typeof options.bucket !== "string" || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(options.bucket)) {
     throw new OpentrailError("CONFIG", "S3 needs a valid bucket name.");
   }

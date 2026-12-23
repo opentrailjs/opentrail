@@ -12,7 +12,12 @@ import { BASE_ERROR_CODES } from "./error-codes";
 
 type CheckpointPrune = Pick<ReturnType<typeof import("./checkpoint").createCheckpoints>, "prune">;
 
-import { type CheckpointOptions, LATE_ACTION, resolveCheckpointOptions } from "./checkpoint-config";
+import {
+  type CheckpointConfig,
+  type CheckpointOptions,
+  LATE_ACTION,
+  resolveCheckpointOptions,
+} from "./checkpoint-config";
 import { asId, createContextStore, toActor } from "./context";
 import { decodeCursor, encodeCursor } from "./cursor";
 import {
@@ -32,12 +37,18 @@ import { parseDuration } from "./duration";
 import { failureReason, OpentrailError } from "./errors";
 import { withExactQuery } from "./exact";
 import type { ExportFormat } from "./export";
+import { unlessBuilding } from "./given";
 import type { ApiCall, Authorize, Handler } from "./handler";
 import { hideFields } from "./hide";
 import { generateId, idTimestamp, isEventId } from "./id";
 import { checkTrustedOrigins, type TrustedOrigins } from "./origins-config";
 import type { EraseOptions, EraseResult, RewrapResult } from "./personal-data";
-import { ERASE_ACTION, type PersonalDataOptions, resolvePersonalDataOptions } from "./personal-data-config";
+import {
+  ERASE_ACTION,
+  type PersonalDataConfig,
+  type PersonalDataOptions,
+  resolvePersonalDataOptions,
+} from "./personal-data-config";
 import type {
   Duration,
   InferPluginErrorCodes,
@@ -684,7 +695,10 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   checkTrustedOrigins(options.trustedOrigins);
   checkRateLimitOptions(options.rateLimit);
   checkPluginRateLimits(options.plugins ?? []);
-  const secrets = resolveSecret(options.secret);
+  const secrets = unlessBuilding(
+    () => resolveSecret(options.secret),
+    () => undefined,
+  );
   const redactor = createRedactor(options.redact, secrets?.[0]);
   const ipMode = options.ip ?? "full";
   const contextAudience = (() => {
@@ -853,7 +867,8 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
       if (event) prepared.push(event);
     }
     if (prepared.length === 0) return [];
-    const pd = personalDataConfig ? await requirePersonalData("log()") : undefined;
+    // The option and not its config: in a build without the secret there is none, and nothing may be stored readable.
+    const pd = options.personalData ? await requirePersonalData("log()") : undefined;
     const rows = (pd ? await pd.encrypt(prepared, opts?.tx) : prepared).map(toStoredEvent);
 
     const fresh: StoredEvent[] = [];
@@ -1039,7 +1054,12 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   });
 
   // The options are checked now; the code that hashes and verifies loads on first use.
-  const checkpointConfig = options.checkpoints ? resolveCheckpointOptions(options.checkpoints, secrets) : undefined;
+  const checkpointConfig = options.checkpoints
+    ? unlessBuilding<CheckpointConfig | undefined>(
+        () => resolveCheckpointOptions(options.checkpoints as CheckpointOptions, secrets),
+        () => undefined,
+      )
+    : undefined;
   let checkpoints: Promise<ReturnType<typeof import("./checkpoint").createCheckpoints>> | undefined;
   function requireCheckpoints(method: string) {
     if (!checkpointConfig) {
@@ -1065,7 +1085,10 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
 
   // The options are checked now; the code that encrypts and erases loads on first use.
   const personalDataConfig = options.personalData
-    ? resolvePersonalDataOptions(options.personalData, secrets)
+    ? unlessBuilding<PersonalDataConfig | undefined>(
+        () => resolvePersonalDataOptions(options.personalData as PersonalDataOptions, secrets),
+        () => undefined,
+      )
     : undefined;
   let personalData: Promise<import("./personal-data").PersonalData> | undefined;
   function requirePersonalData(method: string) {
@@ -1089,7 +1112,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
   }
   /** Readable events: decrypted when personal data is on. */
   async function readable<A extends string>(events: AuditEvent<A>[]): Promise<AuditEvent<A>[]> {
-    return personalDataConfig ? (await requirePersonalData("query()")).decrypt(events) : events;
+    return options.personalData ? (await requirePersonalData("query()")).decrypt(events) : events;
   }
   /** Events for sinks and retention.archive: readable, unless encryptCopies is on. */
   async function copies(rows: StoredEvent[]): Promise<AuditEvent[]> {

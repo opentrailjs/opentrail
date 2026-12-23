@@ -130,11 +130,11 @@ export function resolveCheckpointOptions(
   secret: readonly string[] | undefined,
 ): CheckpointConfig {
   const secrets = secret ?? [];
-  const privateKey = options.privateKey === undefined ? undefined : keyOption(options.privateKey, "privateKey");
   // A key that was meant to be there: going on with only the secret would sign, or accept, less than was asked for.
   for (const name of ["privateKey", "publicKey"] as const) {
-    if (name in options && options[name] === undefined) throw notSet(`checkpoints.${name}`);
+    if (name in options && !options[name]) throw notSet(`checkpoints.${name}`);
   }
+  const privateKey = options.privateKey === undefined ? undefined : keyOption(options.privateKey, "privateKey");
   const { publicKey = [] } = options;
   const publicKeys = (
     typeof publicKey === "string" ? [publicKey] : givenSecrets(publicKey, "checkpoints.publicKey")

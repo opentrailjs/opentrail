@@ -42,6 +42,12 @@ Put it in `OPENTRAIL_SECRET`, or pass it as `secret`. It has at least 32 charact
 
 A feature that needs it doesn't start without it. The same goes for any other secret you pass, such as a webhook's: when its environment variable is missing, your app doesn't start, instead of running with less protection.
 
+### Build without your secrets
+
+A build in Docker or CI often has no secrets, and Next.js imports your routes while it builds. So during `next build` a missing value is a warning in the output, and the build goes on. The running app still needs the value, and says which one.
+
+If another framework runs your server code while it builds, give the build any values of the right form, such as a secret from `opentrail secret`.
+
 ### Change the secret
 
 Pass a list, with the new one first. New signatures and keys use the first, and reading tries them all:
