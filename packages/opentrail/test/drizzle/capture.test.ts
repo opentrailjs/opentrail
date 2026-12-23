@@ -831,6 +831,104 @@ for (const target of testDatabases) {
       });
     });
 
+    // Biome doesn't take describe.skipIf for a describe, and calls hooks in it duplicates.
+    if (provider === "pg")
+      describe("tables in schemas, and aliases", () => {
+        const users = pg.pgTable("users", { id: pg.integer("id").primaryKey(), email: pg.text("email") });
+        const crmUsers = pg
+          .pgSchema("crm")
+          .table("users", { id: pg.text("code").primaryKey(), email: pg.text("email") });
+        const crmNotes = pg.pgSchema("crm").table("notes", {
+          id: pg.integer("id").primaryKey(),
+          userId: pg.text("user_id").references(() => crmUsers.id, { onDelete: "cascade" }),
+        });
+        const both = { users, crmUsers, crmNotes };
+        const list = async () =>
+          (await all()).map((e) => {
+            const changes = Object.entries(e.changes ?? {}).map(([k, c]) => `${k}: ${c.before} -> ${c.after}`);
+            return `${e.action} ${e.target?.id} (${changes.sort().join(", ")})`;
+          });
+
+        beforeEach(async () => {
+          for (const statement of [
+            "DROP SCHEMA IF EXISTS crm CASCADE",
+            "DROP TABLE IF EXISTS users",
+            "CREATE SCHEMA crm",
+            "CREATE TABLE users (id int PRIMARY KEY, email text)",
+            "CREATE TABLE crm.users (code text PRIMARY KEY, email text)",
+            "CREATE TABLE crm.notes (id int PRIMARY KEY, user_id text REFERENCES crm.users ON DELETE CASCADE)",
+            "INSERT INTO users VALUES (1, 'old')",
+            "INSERT INTO crm.users VALUES ('a', 'old')",
+            "INSERT INTO crm.notes VALUES (7, 'a')",
+          ])
+            await tdb.exec(statement);
+        });
+        afterAll(async () => {
+          await tdb.exec("DROP SCHEMA IF EXISTS crm CASCADE");
+          await tdb.exec("DROP TABLE IF EXISTS users");
+        });
+
+        it("records only the listed one of two tables with the same name", async () => {
+          const cdb = withAudit(raw, audit, { tables: { users: true }, schema: both });
+          // Whichever is written first.
+          await cdb.update(crmUsers).set({ email: "new" }).where(eq(crmUsers.id, "a"));
+          await cdb.insert(crmUsers).values({ id: "b", email: "b" });
+          await cdb.update(users).set({ email: "new" }).where(eq(users.id, 1));
+          await cdb.delete(crmUsers);
+          expect(await list()).toEqual(["user.updated 1 (email: old -> new)"]);
+          expect(await raw.select().from(crmUsers)).toEqual([]);
+        });
+
+        it("records a table in a schema by its full name, with what its foreign keys change", async () => {
+          const cdb = withAudit(raw, audit, {
+            tables: { users: true, "crm.users": { target: "contact" }, "crm.notes": true },
+            schema: both,
+          });
+          await cdb.update(crmUsers).set({ email: "new" }).where(eq(crmUsers.id, "a"));
+          await cdb.update(users).set({ email: "new" }).where(eq(users.id, 1));
+          await cdb.delete(crmUsers).where(eq(crmUsers.id, "a"));
+          expect(await list()).toEqual([
+            "contact.updated a (email: old -> new)",
+            "user.updated 1 (email: old -> new)",
+            "contact.deleted a (email: new -> null, id: a -> null)",
+            "note.deleted 7 (id: 7 -> null, userId: a -> null)",
+          ]);
+          expect((await all())[3]?.metadata).toEqual({ cascadeFrom: "crm.users" });
+        });
+
+        it("records a table in a schema by its short name when no other table has it", async () => {
+          const cdb = withAudit(raw, audit, { tables: { users: true }, schema: { crmUsers, crmNotes } });
+          await cdb.update(crmUsers).set({ email: "new" }).where(eq(crmUsers.id, "a"));
+          expect(await list()).toEqual(["user.updated a (email: old -> new)"]);
+        });
+
+        it("applies redact.tables rules listed by either name of a table in a schema", async () => {
+          for (const listed of ["crm.users", "users"]) {
+            const redacting = makeAudit({ redact: { tables: { [listed]: ["email"] } } });
+            const cdb = withAudit(raw, redacting, {
+              tables: { "crm.users": { target: "contact" } },
+              schema: { crmUsers },
+            });
+            await cdb.update(crmUsers).set({ email: listed }).where(eq(crmUsers.id, "a"));
+          }
+          expect(await list()).toEqual([
+            "contact.updated a (email: [REDACTED] -> [REDACTED])",
+            "contact.updated a (email: [REDACTED] -> [REDACTED])",
+          ]);
+        });
+
+        it("records an update through an alias", async () => {
+          const cdb = withAudit(raw, audit, { tables: { users: true }, schema: both });
+          const u = pg.alias(users, "u");
+          await cdb.update(users).set({ email: "first" }).where(eq(users.id, 1));
+          await cdb.update(u).set({ email: "new" }).where(eq(u.id, 1));
+          expect(await list()).toEqual([
+            "user.updated 1 (email: old -> first)",
+            "user.updated 1 (email: first -> new)",
+          ]);
+        });
+      });
+
     describe("writes at the same time", () => {
       let rdb: RacingDb | undefined;
       beforeAll(async () => {
