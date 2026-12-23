@@ -215,6 +215,8 @@ export function kafkaSink(options: KafkaSinkOptions): OpentrailPlugin {
     id: options.id ?? "kafka",
     sink: {
       batchSize: options.batchSize ?? 100,
+      // Every request has its own limit, `timeout`.
+      timeout: 0,
       startFrom: options.startFrom,
       retry: options.retry,
       async send(events) {

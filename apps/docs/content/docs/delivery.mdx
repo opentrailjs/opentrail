@@ -27,13 +27,13 @@ The file now has the `audit_delivery` table next to `audit_event`. Run your migr
 
 ## Run delivery
 
-In a long-running process, start a worker. Each run sends up to 50 batches per sink. When a sink still has events waiting after that, the next run starts at once; once every sink has caught up, or is waiting to retry after a failure, the worker waits `every` before looking again:
+In a long-running process, start a worker. Each sink runs at its own pace, so one that is slow or hangs never holds up the others. A run sends up to 50 batches. When events are still waiting after that, the sink's next run starts at once; once it has caught up, or while it waits to retry after a failure, it waits `every` before looking again:
 
 ```ts title="worker.ts"
 const worker = audit.startDelivery({ every: "5s" });
 
 process.on("SIGTERM", async () => {
-  await worker.stop(); // waits for the batch in flight
+  await worker.stop(); // waits for the batches in flight
 });
 ```
 
@@ -108,7 +108,7 @@ audit.startDelivery({ onReport: delivery.record });
 | `opentrail.delivery.errors`     | counter | Failed tries, from `record`             |
 | `opentrail.delivery.skipped`    | counter | Events a sink passed over, from `record` |
 
-Without OpenTelemetry, `startDelivery({ onReport })` gets each run's report, with what every sink sent and whether it failed. Send those numbers wherever you keep yours.
+Without OpenTelemetry, `startDelivery({ onReport })` gets the report of each sink's run, with what it sent and whether it failed. Send those numbers wherever you keep yours.
 
 ### Traces
 
@@ -152,7 +152,7 @@ You can run `startDelivery()` on every server, or call `deliver()` from a cron j
 
 The worker doesn't treat a busy sink as behind: it waits `every` and looks again.
 
-When a process stops answering in the middle of a run, another one takes the sink over once `lease` has passed, 1 minute by default. If the first process then wakes up, it finds the sink taken, logs a warning and stops without saving its mark, so the events it sent since its last save may arrive twice. Make the lease longer than the longest your sink's `send` can take:
+When a process stops in the middle of a run, another one takes the sink over once `lease` has passed, 1 minute by default. A process that is still sending keeps the sink however long a send takes, because it renews the lease meanwhile. If a process that froze wakes up after that, it finds the sink taken, logs a warning and stops without saving its mark, so the events it sent since its last save may arrive twice.
 
 ```ts
 opentrail({ database, plugins, delivery: { lease: "5m" } });
@@ -255,6 +255,7 @@ export const warehouseSink = definePlugin({
 ```
 
 - Throw `rejected(message)` when the receiver refused the events for good, so sending them again won't help. Delivery then sends the batch again in halves, and halves of those, to find the refused events: one bad event in 1,000 takes about 20 sends, and the others go.
+- `timeout` is how long one `send` may take, 2 minutes by default. After that the batch counts as failed and goes again later. The `signal` that `send` gets aborts then: pass it on, as `fetch` takes it, so the request stops too. `0` sets no limit, for a `send` that limits its own requests, as the built-in sinks do.
 - `maxWait` holds a batch smaller than `batchSize` until its oldest event is that old, so a quiet time sends a few full batches instead of many small ones. The report counts the events held in `held`. The default, `0`, sends at once.
 - `onRejected` says what happens to that event. `"stop"`, the default, keeps trying it and the sink waits on it. `"skip"` logs a warning, keeps a [dead letter](#dead-letters), goes past it and counts it in the report's `skipped`.
 - Set `retryAfter` (milliseconds) on any other error you throw to wait at least that long before the next try.
