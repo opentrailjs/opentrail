@@ -935,6 +935,17 @@ for (const target of testDatabases) {
         });
       }
 
+      it.skipIf(provider !== "mysql")("doesn't deadlock transactions that upsert different new rows", async () => {
+        const upsert = (c: Any, id: string) =>
+          c.team.upsert({ where: { id }, create: { id, code: id, name: "New" }, update: { name: "Known" } });
+        // MySQL's default REPEATABLE READ: a lock on a row that isn't there holds back every insert around it.
+        const race = interleave("Team", () => raw.team.create({ data: { id: "t9", code: "t9", name: "Other" } }));
+        await race.extend({ models: { Team: true } }).$transaction((tx: Any) => upsert(tx, "t8"));
+        expect(await race.state.other).toBe("done");
+        expect(race.state.blocked).toBe(false);
+        expect((await all()).map((e) => `${e.action} ${e.target?.id}`)).toEqual(["team.created t8"]);
+      });
+
       describe.skipIf(provider !== "pg")("rows that point at the row", () => {
         const teams = { Team: true, Member: true } as const;
         const addMember = (c: Any, id: string) => c.member.create({ data: { id, teamId: "t1", name: "Sara" } });
