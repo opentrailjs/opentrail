@@ -108,6 +108,7 @@ Everything before it checked out: 16 checkpoints and 15,904 events.
 | `changed`      | An event's values differ from when it was covered                     |
 | `added`        | An event appeared inside a range a checkpoint already covers          |
 | `late`         | Like `added`, but the event's id is from shortly before the checkpoint, so most likely its transaction committed late or its server's clock is slow. Raise `delay`. It still fails, because someone could have added it: [accept it](#accept-a-late-event) once you've checked |
+| `misdated`     | An event says it happened at another time than its id. Opentrail always writes the same time in both, so someone wrote the row another way, most likely to make it look older. No checkpoint covers it: keep a copy, remove the row, and `verify` passes again |
 | `deleted`      | An event a checkpoint covers is gone. `after` and `before` name its neighbours |
 | `checkpoint`   | A checkpoint is missing, was changed, or wasn't signed with your secret |
 | `retention`    | A record of events [retention](/docs/retention) removed was changed or wasn't signed with your secret |

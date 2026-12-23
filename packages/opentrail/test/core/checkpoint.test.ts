@@ -174,7 +174,8 @@ describe("checkpoints", () => {
     await logEvents(audit, 3);
     await audit.checkpoint();
     // An id from long before the checkpoint can't be a late commit.
-    const forged = { ...structuredClone(rows()[0] as AdapterRow), id: idAt(Date.now() - 2 * 3_600_000) };
+    const at = Date.now() - 2 * 3_600_000;
+    const forged = { ...structuredClone(rows()[0] as AdapterRow), id: idAt(at), occurredAt: new Date(at) };
     rows().unshift(forged);
     expect((await audit.verify()).problem).toMatchObject({ kind: "added", checkpoint: 1, eventId: forged.id });
   });
@@ -195,6 +196,59 @@ describe("checkpoints", () => {
     // A late event next to a change is still reported as the change.
     (rows().find((r) => r.id !== late.id) as AdapterRow).action = "invoice.deleted";
     expect((await audit.verify()).problem?.kind).not.toBe("late");
+  });
+
+  describe("an event whose time isn't the one in its id", () => {
+    const DAYS_90 = 90 * 86_400_000;
+    /** Written by a role that may only insert: a new id, so it sorts among today's events, and an old date. */
+    const backdate = (row: AdapterRow): AdapterRow => ({
+      ...structuredClone(row),
+      action: "user.role_changed",
+      occurredAt: new Date(Number(row.occurredAt) - DAYS_90),
+    });
+    const insert = (rows: AdapterRow[], row: AdapterRow) => {
+      rows.push(row);
+      rows.sort((a, b) => (a.id < b.id ? -1 : 1));
+    };
+
+    it("is named when it was added to a covered range", async () => {
+      const { audit, rows } = setup();
+      await logEvents(audit, 3);
+      await audit.checkpoint();
+      const first = rows()[0] as AdapterRow;
+      const forged = { ...backdate(first), id: minIdAt(idTimestamp(first.id)) };
+      insert(rows(), forged);
+      const { ok, problem } = await audit.verify();
+      expect(ok).toBe(false);
+      expect(problem).toMatchObject({ kind: "misdated", checkpoint: 1, eventId: forged.id });
+      expect(problem?.message).toMatch(/isn't the time in its id/);
+      // Nobody can take it in by mistake as a transaction that committed late.
+      await expect(audit.acceptLate({ events: [forged.id], reason: "x" })).rejects.toThrow(/isn't the time in its id/);
+      // A change next to it is still reported as the change.
+      (rows().find((r) => r.id !== forged.id) as AdapterRow).action = "invoice.deleted";
+      expect((await audit.verify()).problem?.kind).toBe("changed");
+    });
+
+    it("isn't signed by the next checkpoint, and verify passes again once it's removed", async () => {
+      const { audit, rows } = setup({ maxEvents: 3 });
+      await logEvents(audit, 2);
+      // More of them than fit in one checkpoint, so skipping them can't stop checkpoints either.
+      const forged = Array.from({ length: 7 }, (_, i) => {
+        const last = rows()[1] as AdapterRow;
+        return { ...backdate(last), id: `${last.id.slice(0, -1)}${i}` };
+      }).filter((r) => r.id !== rows()[1]?.id);
+      for (const row of forged) insert(rows(), row);
+      await logEvents(audit, 2, 10);
+      const { created } = await audit.checkpoint();
+      expect(created.reduce((n, c) => n + c.count, 0)).toBe(4);
+      const { problem } = await audit.verify();
+      expect(problem).toMatchObject({ kind: "misdated" });
+      expect(forged.map((r) => r.id)).toContain((problem as { eventId: string }).eventId);
+
+      const ids = new Set(forged.map((r) => r.id));
+      for (let i = rows().length - 1; i >= 0; i--) if (ids.has((rows()[i] as AdapterRow).id)) rows().splice(i, 1);
+      expect(await audit.verify()).toMatchObject({ ok: true, events: 4 });
+    });
   });
 
   describe("accepting a late event", () => {
@@ -272,28 +326,18 @@ describe("checkpoints", () => {
   it("waits five minutes by default before covering events", async () => {
     const database = memoryAdapter();
     const audit = opentrail({ database, secret: SECRET, checkpoints: {} });
-    await database.insert([
-      {
-        ...toStoredEvent({
-          id: idAt(Date.now() - 4 * 60_000),
-          occurredAt: new Date(),
-          action: "a.b",
-          outcome: "success",
-          actor: { type: "user", id: "u" },
-          schemaVersion: 1,
-        }),
-      },
-      {
-        ...toStoredEvent({
-          id: idAt(Date.now() - 6 * 60_000),
-          occurredAt: new Date(),
-          action: "a.b",
-          outcome: "success",
-          actor: { type: "user", id: "u" },
-          schemaVersion: 1,
-        }),
-      },
-    ]);
+    const minutesAgo = (minutes: number) => {
+      const at = Date.now() - minutes * 60_000;
+      return toStoredEvent({
+        id: idAt(at),
+        occurredAt: new Date(at),
+        action: "a.b",
+        outcome: "success",
+        actor: { type: "user", id: "u" },
+        schemaVersion: 1,
+      });
+    };
+    await database.insert([minutesAgo(4), minutesAgo(6)]);
     expect((await audit.checkpoint()).created.map((c) => c.count)).toEqual([1]);
   });
 

@@ -86,7 +86,7 @@ Plugins can add columns to the event table and tables of their own. `createAdapt
 
 | Method                     | What it does                                                   |
 | -------------------------- | -------------------------------------------------------------- |
-| `readAfter({ after, limit })` | Rows with an id above `after`, oldest first                 |
+| `readAfter({ after, limit })` | Rows with an id above `after`, oldest first. Compare the id alone: with a time bound, `verify()` would miss a row whose time was made up |
 | `getRow(table, key)`       | One row of a plugin table, by primary key                      |
 | `upsertRow(table, row)`    | Inserts or replaces one row of a plugin table. A `null` value stores NULL, in a `json` field too |
 
