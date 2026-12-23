@@ -32,7 +32,7 @@ export const PATCH = withOpentrail(
 );
 ```
 
-With Better Auth, `betterAuthContext(auth)` gives you `getActor` and `getOrganizationId`: `withOpentrail(audit, handler, betterAuthContext(auth))`.
+With Better Auth, `betterAuthContext(auth)` gives you `getActor` and `getOrganizationId`, here and in the Hono, Express, Fastify and NestJS helpers below: `withOpentrail(audit, handler, betterAuthContext(auth))`.
 
 ### Server actions
 
