@@ -333,6 +333,23 @@ function summaryEvent(
   return { action: `${info.target}.${verb}`, metadata };
 }
 
+/** An event for a row whose values Opentrail couldn't read: it names the row and says why, never nothing. */
+function unreadEvent(info: ModelInfo, verb: Verb, key: unknown[], reason: string): Event {
+  return {
+    action: `${info.target}.${verb}`,
+    target: { type: info.target, id: keyString(key) },
+    metadata: { table: info.table, model: info.model, reason },
+  };
+}
+
+/** The same, for a row that can't be read back after the write, for example behind row-level security. */
+function unreadable(shared: Shared, info: ModelInfo, verb: Verb, key: unknown[]): Event {
+  (shared.audit.options.logger ?? console).warn(
+    `[opentrail] A row ${verb} in "${info.model}" couldn't be read back, so its event has no values.`,
+  );
+  return unreadEvent(info, verb, key, "the row couldn't be read back");
+}
+
 async function write(shared: Shared, scope: Scope, info: ModelInfo, events: Event[]): Promise<void> {
   if (events.length === 0) return;
   if (info.redact) {
@@ -413,7 +430,31 @@ function fieldsOf(data: unknown): string[] {
  * for it, so the table and column names come from its runtime data model.
  */
 async function lockRows(shared: Shared, scope: Scope, model: string, matches: Row[], lock: Lock): Promise<void> {
-  if (!canLock(shared, scope)) return;
+  if (canLock(shared, scope)) await selectRaw(shared, scope, model, matches, "1", lock);
+}
+
+/**
+ * Whether this transaction updated a row, not inserted it. Postgres puts the
+ * transaction that locked a row to update it in the new version's `xmax`; an
+ * inserted one has 0. `ON CONFLICT DO UPDATE`, which Prisma upserts with, locks it.
+ */
+async function updatedHere(shared: Shared, scope: Scope, info: ModelInfo, key: unknown[]): Promise<boolean> {
+  if (!scope.tx || shared.provider !== "pg") return false;
+  const match = Object.fromEntries(info.id.map((field, i) => [field, key[i]]));
+  const [row] = await selectRaw(shared, scope, info.model, [match], "xmax <> 0 AS updated", "");
+  return row?.updated === true;
+}
+
+/** `SELECT <what>` of the rows that match any of `matches`, a chunk at a time, for what Prisma's API can't ask. */
+async function selectRaw(
+  shared: Shared,
+  scope: Scope,
+  model: string,
+  matches: Row[],
+  what: string,
+  lock: Lock | "",
+): Promise<Row[]> {
+  const out: Row[] = [];
   const provider = shared.provider;
   const runtime = shared.runtime[model];
   const column = (field: string) =>
@@ -439,8 +480,9 @@ async function lockRows(shared: Shared, scope: Scope, model: string, matches: Ro
             .join(" AND ")})`,
       )
       .join(" OR ");
-    await scope.tx.$queryRawUnsafe(`SELECT 1 FROM ${table} WHERE ${where} ${lock}`, ...params);
+    out.push(...(await scope.tx.$queryRawUnsafe(`SELECT ${what} FROM ${table} WHERE ${where} ${lock}`, ...params)));
   }
+  return out;
 }
 
 /**
@@ -1228,7 +1270,9 @@ async function captureCreate(shared: Shared, scope: Scope, info: ModelInfo, args
     return result;
   }
   const row = (await rowsByKey(scope, info, [key])).get(keyString(key));
-  if (row) await write(shared, scope, info, [rowEvent(info, "created", row, null, row)]);
+  await write(shared, scope, info, [
+    row ? rowEvent(info, "created", row, null, row) : unreadable(shared, info, "created", key),
+  ]);
   return result;
 }
 
@@ -1315,10 +1359,10 @@ async function captureUpdate(shared: Shared, scope: Scope, info: ModelInfo, args
   const beforeKey = keyOf(info, before) as unknown[];
   let after = (await rowsByKey(scope, info, [beforeKey])).get(keyString(beforeKey));
   if (!after && resultKey) after = (await rowsByKey(scope, info, [resultKey])).get(keyString(resultKey));
-  if (after) {
-    const event = rowEvent(info, "updated", after, before, after);
-    if (Object.keys(event.changes ?? {}).length > 0) await write(shared, scope, info, [event]);
-  }
+  const event = after
+    ? rowEvent(info, "updated", after, before, after)
+    : unreadable(shared, info, "updated", resultKey ?? beforeKey);
+  if (!after || Object.keys(event.changes ?? {}).length > 0) await write(shared, scope, info, [event]);
   if (cascade) await writeCascade(shared, scope, info.model, cascade);
   return result;
 }
@@ -1347,8 +1391,13 @@ async function upsertEvents(shared: Shared, scope: Scope, info: ModelInfo, args:
     return result;
   }
   const after = (await rowsByKey(scope, info, [key])).get(keyString(key));
-  if (!after) return result;
-  if (!before) {
+  if (!before && (await updatedHere(shared, scope, info, key))) {
+    await write(shared, scope, info, [
+      unreadEvent(info, "updated", key, "old values not read: another transaction added the row meanwhile"),
+    ]);
+  } else if (!after) {
+    await write(shared, scope, info, [unreadable(shared, info, before ? "updated" : "created", key)]);
+  } else if (!before) {
     await write(shared, scope, info, [rowEvent(info, "created", after, null, after)]);
   } else {
     const event = rowEvent(info, "updated", after, before, after);
