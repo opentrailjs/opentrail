@@ -10,3 +10,15 @@ onlyBuiltDependencies:
   - better-sqlite3
   - esbuild
   - prisma
+
+# Newer versions, without known security problems, of packages our development tools bring in.
+# None of them is in what we publish: opentrail's only dependency is jiti.
+overrides:
+  # drizzle-kit, through @esbuild-kit/core-utils
+  esbuild@<0.25.0: ^0.25.12
+  # prisma, through @prisma/config
+  effect@<3.22.1: ^3.22.1
+  # prisma's development server
+  mysql2@<3.25.0: ^3.27.0
+  # @confluentinc/kafka-javascript, through node-pre-gyp
+  tar@<8.0.2: ^8.1.12
