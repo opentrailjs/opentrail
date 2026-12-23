@@ -8,6 +8,7 @@ export type {
   Checkpoint,
   CheckpointReport,
   CheckpointRunOptions,
+  VerifyOptions,
   VerifyProblem,
   VerifyReport,
 } from "./checkpoint";

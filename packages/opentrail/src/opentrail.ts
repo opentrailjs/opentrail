@@ -5,6 +5,7 @@ import type {
   AcceptLateRequest,
   CheckpointReport,
   CheckpointRunOptions,
+  VerifyOptions,
   VerifyReport,
 } from "./checkpoint";
 import { BASE_ERROR_CODES } from "./error-codes";
@@ -437,9 +438,11 @@ export interface Opentrail<O extends OpentrailOptions = OpentrailOptions> {
   checkpoint(opts?: CheckpointRunOptions): Promise<CheckpointReport>;
   /**
    * Checks every checkpoint and every event it covers, and names the first
-   * event that was changed, deleted or added since. Also run by `opentrail verify`.
+   * event that was changed, deleted or added since. Pass `expect`, a hash you
+   * kept outside the database, to also find checkpoints deleted from the end.
+   * Also run by `opentrail verify`.
    */
-  verify(): Promise<VerifyReport>;
+  verify(opts?: VerifyOptions): Promise<VerifyReport>;
   /**
    * Covers events that `verify()` reports as `late` or `added`, once you
    * have checked they are genuine: signs a revision of their checkpoint's
@@ -1263,7 +1266,7 @@ export function opentrail<const O extends OpentrailOptions>(options: O): Opentra
     deadLetters: (opts) => delivery.deadLetters(opts),
     redeliver: (req) => delivery.redeliver(req),
     checkpoint: async (opts) => (await requireCheckpoints("checkpoint()")).checkpoint(opts),
-    verify: async () => (await requireCheckpoints("verify()")).verify(),
+    verify: async (opts) => (await requireCheckpoints("verify()")).verify(opts),
     acceptLate: async (req) => (await requireCheckpoints("acceptLate()")).acceptLate(req),
     prune: async (opts) => (await requireRetention("prune()")).prune(opts),
     holds: {
