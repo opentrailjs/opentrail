@@ -67,7 +67,10 @@ export function idTimestamp(id: string): number {
 }
 
 function msHex(ms: number): string {
-  const hex = Math.max(0, Math.floor(ms)).toString(16).padStart(12, "0").slice(-12);
+  // An id has 48 bits for its time: a later date, such as the last one a Date can hold, is after every id.
+  const hex = Math.min(0xffff_ffff_ffff, Math.max(0, Math.floor(ms)))
+    .toString(16)
+    .padStart(12, "0");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}`;
 }
 

@@ -85,12 +85,12 @@ export function pgAuditTable(
     },
     (t) => [
       ...fieldIndexes("pg", tableName, fields, t, c),
-      pgIndex(idx.organization).on(t.organizationId, t.occurredAt.desc()),
-      pgIndex(idx.target).on(t.targetType, t.targetId, t.occurredAt.desc()),
-      pgIndex(idx.actor).on(t.actorId, t.occurredAt.desc()),
-      pgIndex(idx.action).on(t.action, t.occurredAt.desc()),
-      pgIndex(idx.trace).on(t.traceId, t.occurredAt.desc()),
-      pgIndex(idx.onBehalf).on(t.onBehalfOf, t.occurredAt.desc()),
+      pgIndex(idx.organization).on(t.organizationId, t.occurredAt.desc().nullsLast()),
+      pgIndex(idx.target).on(t.targetType, t.targetId, t.occurredAt.desc().nullsLast()),
+      pgIndex(idx.actor).on(t.actorId, t.occurredAt.desc().nullsLast()),
+      pgIndex(idx.action).on(t.action, t.occurredAt.desc().nullsLast()),
+      pgIndex(idx.trace).on(t.traceId, t.occurredAt.desc().nullsLast()),
+      pgIndex(idx.onBehalf).on(t.onBehalfOf, t.occurredAt.desc().nullsLast()),
       pgUniqueIndex(idx.idempotencyKey).on(t.idempotencyKey),
     ],
   );
