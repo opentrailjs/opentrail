@@ -36,6 +36,14 @@ function toError(err: unknown): OpentrailClientError {
 
 const isAbort = (err: unknown) => err instanceof Error && err.name === "AbortError";
 
+/** Both lists as one, newest first like the feed. An event that committed late can sort below ones already shown. */
+function merge<A extends string>(shown: AuditEvent<A>[], more: AuditEvent<A>[]): AuditEvent<A>[] {
+  const seen = new Set(shown.map((e) => e.id));
+  return [...shown, ...more.filter((e) => !seen.has(e.id))].sort(
+    (a, b) => b.occurredAt.getTime() - a.occurredAt.getTime() || (a.id < b.id ? 1 : -1),
+  );
+}
+
 /**
  * The headless feed: events newest first, paged by cursor.
  *
@@ -64,6 +72,8 @@ export function useActivity<A extends string = string>(options: UseActivityOptio
   eventsRef.current = events;
   const controller = useRef<AbortController | null>(null);
   const generation = useRef(0);
+  // Counts the lists started: on new filters, and when a refresh starts again. A page belongs to the list it was asked for.
+  const list = useRef(0);
   // The refresh under way, so polls never overlap.
   const polling = useRef<{ gen: number; done: Promise<void> } | null>(null);
 
@@ -76,6 +86,8 @@ export function useActivity<A extends string = string>(options: UseActivityOptio
     const gen = ++generation.current;
     const ac = new AbortController();
     controller.current = ac;
+    list.current++;
+    setLoadingMore(false);
     setStatus("loading");
     setEvents([]);
     setError(null);
@@ -99,25 +111,22 @@ export function useActivity<A extends string = string>(options: UseActivityOptio
 
   const loadMore = useCallback(async () => {
     if (!cursor || loadingMore) return;
-    const gen = generation.current;
+    const current = list.current;
     setLoadingMore(true);
     try {
       const page = await clientRef.current.feed(
         { ...query, cursor },
         controller.current ? { signal: controller.current.signal } : {},
       );
-      if (gen !== generation.current) return;
-      setEvents((prev) => {
-        const seen = new Set(prev.map((e) => e.id));
-        return [...prev, ...page.events.filter((e) => !seen.has(e.id))];
-      });
+      if (current !== list.current) return;
+      setEvents((prev) => merge(prev, page.events));
       setActions((prev) => ({ ...prev, ...page.actions }));
       setCursor(page.nextCursor);
       setError(null);
     } catch (err) {
-      if (gen === generation.current && !isAbort(err)) setError(toError(err));
+      if (current === list.current && !isAbort(err)) setError(toError(err));
     } finally {
-      if (gen === generation.current) setLoadingMore(false);
+      if (current === list.current) setLoadingMore(false);
     }
   }, [cursor, loadingMore, query]);
 
@@ -138,13 +147,12 @@ export function useActivity<A extends string = string>(options: UseActivityOptio
         if (prev.length === 0 || (page.nextCursor && fresh.length === page.events.length)) {
           // Nothing yet, or more new events than one page: start again from this
           // page, so no gap is left between it and the old list.
+          list.current++;
+          setLoadingMore(false);
           setEvents(page.events);
           setCursor(page.nextCursor);
         } else if (fresh.length > 0) {
-          setEvents((current) => {
-            const shown = new Set(current.map((e) => e.id));
-            return [...page.events.filter((e) => !shown.has(e.id)), ...current];
-          });
+          setEvents((shown) => merge(shown, page.events));
         }
         setActions((p) => ({ ...p, ...page.actions }));
         setError(null);
