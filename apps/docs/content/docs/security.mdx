@@ -135,7 +135,7 @@ opentrailHono(audit, { clientIp: { header: "cf-connecting-ip" } }); // Cloudflar
 opentrailHono(audit, { clientIp: (headers) => headers.get("fly-client-ip") }); // your own
 ```
 
-Express, Fastify and NestJS use `req.ip`, which follows their trust proxy setting.
+Express, Fastify and NestJS use `req.ip`, which follows their trust proxy setting. For an app with no proxy in front, see [Client IP](/docs/frameworks#client-ip).
 
 ## Personal data
 

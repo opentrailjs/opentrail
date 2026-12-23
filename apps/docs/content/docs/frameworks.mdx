@@ -221,7 +221,12 @@ opentrailHono(audit, { getActor, clientIp: { header: "cf-connecting-ip" } });
 
 // Your own rule
 opentrailHono(audit, { getActor, clientIp: (headers) => headers.get("fly-client-ip") });
+
+// No proxy at all: read no header, so nobody can make one up
+opentrailHono(audit, { getActor, clientIp: () => undefined });
 ```
+
+When the headers give no address, Hono's helper takes the one the connection came from, on Node, Bun and Deno.
 
 Express, Fastify and NestJS use the framework's `req.ip`, which follows its trust proxy setting, unless you set `clientIp`. `requestContext(request, { clientIp })` and `headersContext(headers, { clientIp })` take it too.
 
