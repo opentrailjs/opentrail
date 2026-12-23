@@ -1,10 +1,11 @@
 import { sql } from "kysely";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { DEFAULT_REDACT_KEYS, definePlugin, type OpentrailOptions, opentrail } from "../../src/index";
 import { kyselyAdapter } from "../../src/kysely/index";
 import { adapterTestSchema, makeEvent, runAdapterTests } from "../../src/test-utils/index";
 import type { AuditEvent } from "../../src/types";
 import { RENAMED_OWN_FIELDS } from "../core/column-checks";
+import { checkFeedPlans } from "../core/plan-checks";
 import { type KyselyTestDatabase, kyselyDatabases, openKysely } from "./setup/databases";
 
 const open: KyselyTestDatabase[] = [];
@@ -147,6 +148,27 @@ for (const target of kyselyDatabases) {
   });
 
   describe(`kyselyAdapter on ${target.name}`, () => {
+    if (target.provider !== "mssql")
+      it("reads the feed through an index, with or without a filter", async () => {
+        const { db } = await connect();
+        await db.deleteFrom("audit_event").execute();
+        const executor = db.getExecutor();
+        await checkFeedPlans({
+          provider: target.provider,
+          adapter: kyselyAdapter(db),
+          table: "audit_event",
+          async record(run) {
+            const spy = vi.spyOn(executor, "executeQuery");
+            await run();
+            const sent = spy.mock.calls.map(([query]) => query);
+            spy.mockRestore();
+            return sent;
+          },
+          rows: async (statement) => (await sql.raw(statement).execute(db)).rows,
+        });
+        await db.deleteFrom("audit_event").execute();
+      });
+
     it("writes inside the caller's transaction and rolls back with it", async () => {
       const { db } = await connect();
       const adapter = kyselyAdapter(db);

@@ -1254,6 +1254,9 @@ describe("opentrailExtension options", () => {
     expect(() => opentrailExtension(audit, { models: { Invoice: true }, transaction: { maxWait: 1.5 } })).toThrow(
       /transaction.maxWait/,
     );
+    expect(() =>
+      tdb.prisma.$extends(opentrailExtension(audit, { models: { Invoice: { ignore: ["updated_at"] } } })),
+    ).toThrow(/Model "Invoice" has no field "updated_at" to ignore\. It has: "id", /);
     expect(() => tdb.prisma.$extends(opentrailExtension(audit, { models: { Missing: true } }))).toThrow(
       /no model "Missing"/,
     );

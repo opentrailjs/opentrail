@@ -170,12 +170,12 @@ export const ${v} = pgTable(
     schemaVersion: integer(${q("schemaVersion")}).notNull().default(1),${extraColumns("pg", x, c)}
   },
   (t) => [
-    index("${identifier(`${t}_organization_idx`)}").on(t.organizationId, t.occurredAt.desc()),
-    index("${identifier(`${t}_target_idx`)}").on(t.targetType, t.targetId, t.occurredAt.desc()),
-    index("${identifier(`${t}_actor_idx`)}").on(t.actorId, t.occurredAt.desc()),
-    index("${identifier(`${t}_action_idx`)}").on(t.action, t.occurredAt.desc()),
-    index("${identifier(`${t}_trace_idx`)}").on(t.traceId, t.occurredAt.desc()),
-    index("${identifier(`${t}_on_behalf_idx`)}").on(t.onBehalfOf, t.occurredAt.desc()),
+    index("${identifier(`${t}_organization_idx`)}").on(t.organizationId, t.occurredAt.desc().nullsLast()),
+    index("${identifier(`${t}_target_idx`)}").on(t.targetType, t.targetId, t.occurredAt.desc().nullsLast()),
+    index("${identifier(`${t}_actor_idx`)}").on(t.actorId, t.occurredAt.desc().nullsLast()),
+    index("${identifier(`${t}_action_idx`)}").on(t.action, t.occurredAt.desc().nullsLast()),
+    index("${identifier(`${t}_trace_idx`)}").on(t.traceId, t.occurredAt.desc().nullsLast()),
+    index("${identifier(`${t}_on_behalf_idx`)}").on(t.onBehalfOf, t.occurredAt.desc().nullsLast()),
     uniqueIndex("${identifier(`${t}_idempotency_key_idx`)}").on(t.idempotencyKey),${extraIndexes(t, x, c)}
   ],
 );

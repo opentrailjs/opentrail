@@ -5,7 +5,8 @@ import { auditTable } from "../../src/drizzle/schema";
 import { DEFAULT_REDACT_KEYS, opentrail } from "../../src/index";
 import { adapterTestSchema, makeEvent, runAdapterTests } from "../../src/test-utils/index";
 import { RENAMED_OWN_FIELDS } from "../core/column-checks";
-import { openDatabase, type TestDatabase, testDatabases } from "./setup/databases";
+import { checkFeedPlans } from "../core/plan-checks";
+import { openDatabase, sql, type TestDatabase, testDatabases } from "./setup/databases";
 
 const open: TestDatabase[] = [];
 afterAll(async () => {
@@ -87,6 +88,26 @@ for (const target of testDatabases) {
   );
 
   describe(`drizzleAdapter on ${target.name}`, () => {
+    it("reads the feed through an index, with or without a filter", async () => {
+      const { db } = await ready();
+      await db.delete(table);
+      await checkFeedPlans({
+        provider: target.provider,
+        adapter: drizzleAdapter(db),
+        table: "audit_event",
+        async record(run) {
+          const spy = vi.spyOn(db.session, "prepareQuery");
+          await run();
+          const sent = spy.mock.calls.map(([query]) => query as { sql: string; params: unknown[] });
+          spy.mockRestore();
+          return sent.map((q) => ({ sql: q.sql, parameters: q.params }));
+        },
+        rows: async (statement) =>
+          target.provider === "sqlite" ? db.all(sql.raw(statement)) : db.execute(sql.raw(statement)),
+      });
+      await db.delete(table);
+    });
+
     it("writes inside the caller's transaction and rolls back with it", async (t) => {
       const { db, syncTransactions } = await ready();
       if (syncTransactions) t.skip();

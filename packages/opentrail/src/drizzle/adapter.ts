@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNull, lt, lte, or, type SQL, sql } from "drizzle-orm";
 import { checkMaxParameters, chunks } from "../adapter";
+import { readById } from "../feed-order";
 import { TABLE_NAME_PATTERN } from "../identifier";
 import {
   type AdapterOptions,
@@ -159,11 +160,17 @@ export function drizzleAdapter(database: AnyDrizzle, options: DrizzleAdapterOpti
         where.push(lte(table.occurredAt, new Date(idTimestamp(q.cursor))));
         where.push(lt(table.id, q.cursor));
       }
+      const ids = readById(q);
+      // Drizzle makes a descending Postgres index with NULLS LAST, while DESC alone means nulls first:
+      // sorted that way, the database can't use the index and sorts every event of the organization.
+      const newestFirst = provider === "pg" ? sql`${table.occurredAt} desc nulls last` : desc(table.occurredAt);
+      if (ids?.from !== undefined) where.push(gte(table.id, ids.from));
+      if (ids?.before !== undefined) where.push(lt(table.id, ids.before));
       return db
         .select(events())
         .from(table)
         .where(and(...where))
-        .orderBy(desc(table.occurredAt), desc(table.id))
+        .orderBy(...(ids ? [] : [newestFirst]), desc(table.id))
         .limit(q.limit);
     },
     async get(id) {

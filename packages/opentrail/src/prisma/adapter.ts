@@ -1,6 +1,7 @@
 // The browser runtime: it holds Prisma's null values without loading the query engine or Node modules.
 import * as prismaRuntime from "@prisma/client/runtime/index-browser";
 import { loadingForCli } from "../cli-loading";
+import { readById } from "../feed-order";
 import {
   type AdapterOptions,
   type AdapterRow,
@@ -271,9 +272,12 @@ export function prismaAdapter(client: AnyPrisma, options: PrismaAdapterOptions =
         // The id holds the event time, so this lets the database use the time indexes.
         and.push({ occurredAt: { lte: new Date(idTimestamp(q.cursor)) } }, { id: { lt: q.cursor } });
       }
+      const ids = readById(q);
+      if (ids?.from !== undefined) and.push({ id: { gte: ids.from } });
+      if (ids?.before !== undefined) and.push({ id: { lt: ids.before } });
       return delegate(prisma).findMany({
         where: and.length > 0 ? { AND: and } : {},
-        orderBy: [{ occurredAt: "desc" }, { id: "desc" }],
+        orderBy: ids ? [{ id: "desc" }] : [{ occurredAt: "desc" }, { id: "desc" }],
         take: q.limit,
       }) as Promise<AdapterRow[]>;
     },
