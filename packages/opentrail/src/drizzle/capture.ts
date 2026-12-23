@@ -1604,6 +1604,16 @@ function wrapBuilder(
       const value = Reflect.get(target, prop, target);
       const built = typeof target === "object" && "config" in target;
       if (built && typeof value === "function") {
+        // Another query asks for this one's SQL, to run it as a part of itself: db.$with("x").as(write), or sql`${write}`.
+        if (prop === "getSQL" && records(target)) {
+          return () => {
+            throw new OpentrailError(
+              "CONFIG",
+              `A change to "${info.name}" inside another query, such as db.$with(), can't be recorded. ` +
+                "Run it on its own, with the other query in the same db.transaction().",
+            );
+          };
+        }
         if (prop === "then") {
           return (onFulfilled?: AnyDrizzle, onRejected?: AnyDrizzle) =>
             capture(target, () => new Promise((resolve, reject) => value.call(target, resolve, reject))).then(
@@ -1754,8 +1764,9 @@ function wrapWith(shared: Shared, holder: object, scope: Scope): object {
  * tables (`ON DELETE CASCADE`, `SET NULL`, `ON UPDATE CASCADE`) are recorded
  * as well, with `metadata.cascadeFrom` naming the table the statement was on.
  *
- * Not recorded: raw SQL (`db.execute`), `db.batch()`, migrations and
- * changes made outside the app.
+ * Not recorded: raw SQL (`db.execute`), migrations and changes made outside
+ * the app. A captured write in `db.batch()`, or inside another query
+ * (`db.$with()`), throws.
  */
 export function withAudit<TDb extends object>(db: TDb, audit: Opentrail<AnyDrizzle>, options: WithAuditOptions): TDb {
   const maxRows = options.maxRows ?? 100;

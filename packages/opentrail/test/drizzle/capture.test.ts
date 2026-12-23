@@ -604,6 +604,20 @@ for (const target of testDatabases) {
       });
     });
 
+    it("refuses a write inside another query, which it can't record", async () => {
+      await raw.insert(schema.invoices).values({ id: "inv_a", ...newInvoice() });
+      const byId = eq(schema.invoices.id, "inv_a");
+      const update = () => db.update(schema.invoices).set({ amount: 999 }).where(byId);
+      const refused = /change to "invoices" inside another query/;
+      expect(() => db.$with("changed").as(update())).toThrow(refused);
+      expect(() => sql`explain ${update()}`.getSQL().toQuery(raw.dialect)).toThrow(refused);
+      expect(await raw.select().from(schema.invoices)).toMatchObject([{ amount: 100 }]);
+      // Its SQL can still be read, and other queries go in as before.
+      expect(update().toSQL().sql).toMatch(/update/i);
+      const cheap = db.$with("cheap").as(raw.select().from(schema.invoices));
+      expect(await db.with(cheap).select().from(cheap)).toHaveLength(1);
+    });
+
     it("warns instead of throwing when the event write fails outside a transaction", async () => {
       const down = makeAudit({
         database: {
