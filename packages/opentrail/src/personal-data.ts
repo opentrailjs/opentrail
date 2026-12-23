@@ -531,8 +531,9 @@ export function createPersonalData(deps: Deps) {
 
   /**
    * Erases one person: their key is emptied, so the personal parts of every
-   * event about them can never be read again, wherever a copy of the
-   * ciphertext is. The events stay, unchanged, so `verify()` still passes.
+   * event about them can't be read again, wherever a copy of the ciphertext
+   * is. Only a backup of the key table from before still can. The events
+   * stay, unchanged, so `verify()` still passes.
    */
   async function erase(subjectId: string, opts: EraseOptions = {}): Promise<EraseResult> {
     await deps.ensureInit();

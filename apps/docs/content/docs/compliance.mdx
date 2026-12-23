@@ -50,7 +50,7 @@ These are the audit-log questions that come up most in security questionnaires, 
 
 **What does each event contain?** The action, the result (success or failure), the actor and who they acted for, the record it happened to, the organization, the time, the IP address, the user agent, the request id and the trace id. See [The event](/docs/concepts#the-event).
 
-**Can anyone change or delete the logs?** With the [append-only guard](/docs/tamper-evident#the-append-only-guard), the database refuses `UPDATE` and `DELETE` on the audit tables, for the app's own user too. With [checkpoints](/docs/tamper-evident), `opentrail verify` finds any event that was changed, added or deleted by someone who got past the guard, and names it. Give the app's database role only `INSERT` and `SELECT` on the event table, not `UPDATE`. Only the role that runs `prune()` needs `DELETE` on it, and the delivery, legal-hold and subject-key tables, if you use those features, also need `UPDATE`. Events are never updated; they are only deleted by `prune()` under your retention policy, which leaves a signed record with checkpoints on.
+**Can anyone change or delete the logs?** With the [append-only guard](/docs/tamper-evident#the-append-only-guard), the database refuses `UPDATE` and `DELETE` on the audit tables, for the app's own user too. With [checkpoints](/docs/tamper-evident), `opentrail verify` tells you when someone got past the guard and changed, added or deleted an event, and names the first one. Keep the [newest checkpoint's hash](/docs/tamper-evident#keep-a-copy-of-the-newest-hash) somewhere else too, so that deleting the last checkpoints shows as well. Give the app's database role only `INSERT` and `SELECT` on the event table, not `UPDATE`. Only the role that runs `prune()` needs `DELETE` on it, and the delivery, legal-hold and subject-key tables, if you use those features, also need `UPDATE`. Events are never updated; they are only deleted by `prune()` under your retention policy, which leaves a signed record with checkpoints on.
 
 **Who can read the logs?** Nobody, until you pass `authorize`. Customers see only their own organization, or only their own activity. Your own staff see more only through a separate handler whose `authorize` you limit to admins. See [The feed](/docs/feed#who-can-read-what).
 
@@ -132,7 +132,7 @@ The Security Rule applies when your app creates, receives, keeps or sends electr
 - **Retention**: HIPAA requires that you keep your security documentation for six years (164.316(b)(2)(i)), but it doesn't set a period for audit logs. Choose `keep` with your compliance team, and check your state's rules.
 - **Accounting of disclosures** (164.528) needs records of disclosures to people outside your organization. Audit events can help you build it, but Opentrail doesn't produce it.
 - Sign a business associate agreement with every service that receives events containing ePHI, including your sinks' destinations such as Datadog, Splunk Cloud or an S3 provider.
-- Encrypt the database and its backups at rest, and use TLS to the database and to every sink. Opentrail doesn't encrypt events itself.
+- Encrypt the database and its backups at rest, and use TLS to the database and to every sink. Opentrail itself encrypts only the [personal details](/docs/personal-data) in events, and only when you turn that on.
 
 ## GDPR
 

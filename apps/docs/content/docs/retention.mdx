@@ -6,7 +6,7 @@ icon: Archive
 
 Most teams keep audit events for a fixed time, such as 400 days, then remove them. Opentrail does this with three parts:
 
-- **Retention** removes events older than `keep`, oldest first, from a cron job. It never removes an event a [sink](/docs/delivery) hasn't sent yet.
+- **Retention** removes events older than `keep`, oldest first, from a cron job. It waits for your [sinks](/docs/delivery): an event goes only once each of them has sent it.
 - **Legal holds** stop retention from removing the events a case or an investigation needs, until the hold is released.
 - **Export** writes events as CSV or NDJSON, for an auditor, or to copy them somewhere before they are removed.
 
