@@ -5,7 +5,8 @@
 //   npm install opentrail drizzle-orm drizzle-kit @libsql/client
 //   node raise.mts
 import assert from "node:assert/strict";
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createClient } from "@libsql/client";
 import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/libsql";
@@ -68,7 +69,12 @@ console.log(`   ${result.problem?.message}`);
 
 say("4. With the guard on, I can't even delete it.");
 await audit.log({ action: "employee.updated", actor: me, target: { type: "employee", id: "emp_7" } });
-await client.executeMultiple(execSync("npx opentrail guard --provider sqlite --output -", { encoding: "utf8" }));
+// The same as `npx opentrail guard --provider sqlite --output -`. In an app, its triggers go in a migration.
+const cli = fileURLToPath(new URL("cli.mjs", import.meta.resolve("opentrail")));
+const guard = execFileSync(process.execPath, [cli, "guard", "--provider", "sqlite", "--output", "-"], {
+  encoding: "utf8",
+});
+await client.executeMultiple(guard);
 await assert.rejects(client.execute("DELETE FROM audit_event"), (error: Error) => {
   console.log(`   ${error.message}`);
   return /append-only/.test(error.message);
