@@ -25,24 +25,27 @@ function pathPattern(key: string): RegExp {
  * Counts in memory, in a fixed window from each key's first request: a
  * client that stays under the limit is never stopped, however long it goes on.
  */
-function memoryStore(): RateLimitStorage {
+export function memoryStore(most = MEMORY_KEYS): RateLimitStorage {
   const counts = new Map<string, { count: number; until: number }>();
   let calls = 0;
   const sweep = (now: number) => {
     for (const [key, entry] of counts) if (entry.until <= now) counts.delete(key);
-    // Still full: drop the oldest windows, first in the map.
-    for (const key of counts.keys()) {
-      if (counts.size < MEMORY_KEYS) break;
-      counts.delete(key);
-    }
   };
   return {
     async consume(key, rule) {
       const now = Date.now();
-      if (++calls % 1000 === 0 || counts.size >= MEMORY_KEYS) sweep(now);
+      if (++calls % 1000 === 0) sweep(now);
       const entry = counts.get(key);
       if (!entry || entry.until <= now) {
         counts.delete(key);
+        // Full: the oldest windows go, first in the map, 1% at a time so the next clients find room.
+        // Looking through all of them for ended ones would make each new client cost more.
+        if (counts.size >= most) {
+          for (const oldest of counts.keys()) {
+            if (counts.size < most * 0.99) break;
+            counts.delete(oldest);
+          }
+        }
         counts.set(key, { count: 1, until: now + rule.window * 1000 });
         return { allowed: true, retryAfter: null };
       }
@@ -86,6 +89,7 @@ function databaseStore(adapter: CountingAdapter, table: string, logger: Logger):
   let cursor: string | undefined;
   let sweeping = false;
   let warned = false;
+  let warnedUnseen = false;
 
   /** Drops the counts of ended windows in the next rows, unless a request counted on since. */
   async function sweep(): Promise<void> {
@@ -117,14 +121,19 @@ function databaseStore(adapter: CountingAdapter, table: string, logger: Logger):
       }
       const token = () => crypto.randomUUID();
       const window = () => new Date(Date.now() + rule.window * 1000);
+      let unseen = false;
       for (let missed = 0; missed < TRIES; ) {
         const row = await adapter.getRow(table, key);
         if (!row) {
           // An empty count, counted on below like any other: when another server
           // made the row at the same moment, its row is kept and this one isn't.
-          await adapter.insertRow(table, { key, count: 0, resetAt: window(), token: token() });
+          if (!unseen) await adapter.insertRow(table, { key, count: 0, resetAt: window(), token: token() });
+          else await new Promise((resolve) => setTimeout(resolve, Math.random() * 2 * missed));
+          unseen = true;
+          missed++;
           continue;
         }
+        unseen = false;
         const now = Date.now();
         const resetAt = (row.resetAt as Date).getTime();
         const count = row.count as number;
@@ -140,7 +149,13 @@ function databaseStore(adapter: CountingAdapter, table: string, logger: Logger):
         missed++;
         await new Promise((resolve) => setTimeout(resolve, Math.random() * 2 * missed));
       }
-      // Other requests from this client still changed the count first, every time: it is sending a great many at once.
+      if (unseen && !warnedUnseen) {
+        warnedUnseen = true;
+        logger.warn(
+          `[opentrail] The rate limit couldn't read back a count it wrote to "${table}", so it refused the request. Give the adapter a connection that reads from the primary database, not from a replica.`,
+        );
+      }
+      // Or other requests from this client changed the count first, every time: it is sending a great many at once.
       return { allowed: false, retryAfter: 1 };
     },
   };
