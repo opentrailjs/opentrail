@@ -125,6 +125,6 @@ rabbitSource(
 ),
 ```
 
-If one message logs several events, add the action or a step name to each key. Reusing a key for different work (another organization, action, actor or target) throws a `VALIDATION` error. A key that comes back with no stored event is logged as usual, and an adapter without `getByIdempotencyKeys` throws a `CONFIG` error when a key is passed.
+If one message logs several events, add the action or a step name to each key. Reusing a key for different work (another organization, action, actor, target or outcome) throws a `VALIDATION` error, and `logMany()` then stores none of its events. If you log a failed try and then one that works, add the outcome to the key. A key that comes back with no stored event is logged as usual, and an adapter without `getByIdempotencyKeys` throws a `CONFIG` error when a key is passed.
 
 The [queue example](https://github.com/opentrailjs/opentrail/tree/main/examples/queue-memory) runs the whole flow in memory, including a forged message, and the [broker example](https://github.com/opentrailjs/opentrail/tree/main/examples/queue-brokers) runs it through real Kafka and RabbitMQ.
