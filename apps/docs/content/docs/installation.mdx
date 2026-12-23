@@ -166,6 +166,10 @@ This writes an `AuditEvent` model to `audit-model.prisma`. Copy it into your `sc
 
 <Run command="prisma migrate dev --name audit" />
 
+And update the client, so it has the new model. Prisma 7's `migrate dev` doesn't do it for you:
+
+<Run command="prisma generate" />
+
 On MySQL, the command prints one more line to add to that migration. See [Prisma on MySQL](/docs/prisma#mysql-compare-keys-with-case).
 
 </Tab>
