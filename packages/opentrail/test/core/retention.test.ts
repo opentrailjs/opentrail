@@ -257,6 +257,63 @@ describe("prune with checkpoints", () => {
   });
 });
 
+describe("a legal hold placed while prune runs", () => {
+  it.each([false, true])("keeps the events of a batch being archived, with checkpoints: %s", async (checkpoints) => {
+    let s: ReturnType<typeof setup>;
+    let placed = false;
+    // The upload takes a while. Meanwhile, legal places a hold.
+    const archive = async () => {
+      if (!placed) await s.audit.holds.place({ reason: "Case 1", organizationId: "org_1" });
+      placed = true;
+    };
+    s = setup({ checkpoints, archive });
+    const old = await seed(s);
+    if (checkpoints) await s.audit.checkpoint();
+    const org1 = old.filter((e) => e.organizationId === "org_1").map((e) => e.id);
+    expect(org1.length).toBeGreaterThan(0);
+
+    expect(await s.audit.prune()).toMatchObject({ ok: true, removed: old.length - org1.length, held: org1.length });
+    const ids = s.database.events.map((e) => e.id);
+    expect(old.filter((e) => ids.includes(e.id)).map((e) => e.id)).toEqual(org1);
+    if (!checkpoints) return;
+    expect(await s.audit.verify()).toMatchObject({ ok: true, removed: old.length - org1.length });
+    // The signed record says the held events stay, so losing one shows.
+    s.rows().splice(
+      s.rows().findIndex((r) => r.id === org1[0]),
+      1,
+    );
+    expect((await s.audit.verify()).problem).toMatchObject({ kind: "deleted" });
+  });
+
+  it("keeps the events not deleted yet, and signs that they stay", async () => {
+    const database = memoryAdapter();
+    const audit = opentrail({
+      database,
+      secret: SECRET,
+      retention: { keep: "365d" },
+      checkpoints: { delay: 0, maxEvents: 2000 },
+    });
+    const old = oldEvents(1200, 400, { organizationId: "org_1" });
+    await database.insert(old);
+    await audit.checkpoint();
+    const deleteEvents = must(database.deleteEvents).bind(database);
+    let calls = 0;
+    database.deleteEvents = async (ids) => {
+      const removed = await deleteEvents(ids);
+      if (++calls === 1) await audit.holds.place({ reason: "Case 1", target: { type: "invoice", id: "inv_1100" } });
+      return removed;
+    };
+    expect(await audit.prune()).toMatchObject({ ok: true, removed: 1199, held: 1 });
+    const rows = database.events as unknown as AdapterRow[];
+    const left = () => rows.findIndex((e) => e.id === old[1100]?.id);
+    expect(left()).toBeGreaterThanOrEqual(0);
+    expect(await audit.verify()).toMatchObject({ ok: true, removed: 1199 });
+    // The record signed before the deletes said it goes. The one after them says it stays.
+    rows.splice(left(), 1);
+    expect((await audit.verify()).problem).toMatchObject({ kind: "deleted" });
+  });
+});
+
 describe("prune with checkpoints, when things go wrong", () => {
   it("finishes a range whose delete failed after its record was written", async () => {
     const s = setup({ checkpoints: true });

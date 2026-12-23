@@ -642,10 +642,14 @@ export interface PruneRequest {
   /**
    * Reads the active legal holds and the sinks' delivery marks, and returns
    * why an event stays: `"hold"`, `"delivery"`, or `undefined` when it can
-   * go. Called again before each checkpoint's events are removed, so a hold
-   * placed during a long run is honoured.
+   * go. Called for each checkpoint.
    */
   keep(): Promise<(event: StoredEvent) => "hold" | "delivery" | undefined>;
+  /**
+   * Reads the active legal holds again, and says whether one covers an event.
+   * Called after `archive`, which can take minutes, and before each delete.
+   */
+  held(): Promise<(event: StoredEvent) => boolean>;
   /** Called with each batch just before it is removed. */
   archive?(events: StoredEvent[]): Promise<void>;
   /** Stop once this many events were removed. */
@@ -1226,6 +1230,36 @@ export function createCheckpoints(deps: Deps) {
   }
 
   /**
+   * Signs and stores what stays of a checkpoint's range. `false` when another
+   * prune wrote this record first: it removes these events itself.
+   */
+  async function writeRecord(
+    adapter: CheckpointAdapter,
+    table: string,
+    covered: Covered,
+    run: number,
+    keep: Matched[],
+  ) {
+    const { seq } = covered.cp;
+    const body: RecordBody = {
+      seq,
+      run,
+      checkpointHash: covered.hash,
+      kept: keep.map((m) => ({ i: m.i, id: m.event.id, hash: m.hash })).sort((a, b) => a.i - b.i),
+      removed: covered.count - keep.length,
+      createdAt: new Date(),
+    };
+    const hash = await recordHash(body);
+    const key = recordKey(seq, run);
+    const rec: RetentionRecord = { ...body, key, hash, signature: await sign(hash), version: CHECKPOINT_VERSION };
+    await adapter.insertRow(table, recordRow(rec));
+    const stored = await adapter.getRow(table, key);
+    const back = stored ? parseRecord(stored) : null;
+    if (!back) throw new OpentrailError("WRITE_FAILED", `The retention record ${key} wasn't stored in ${table}.`);
+    return back.hash === rec.hash;
+  }
+
+  /**
    * Removes the events of whole checkpoints older than the cutoff, except
    * those on legal hold. Each range is checked first, so retention never
    * removes the evidence of an edit, and a signed record of what stays is
@@ -1273,7 +1307,7 @@ export function createCheckpoints(deps: Deps) {
       if ("problem" in checkedRange) return result({ problem: checkedRange.problem });
       const reason = await req.keep();
       const keep: Matched[] = [];
-      const remove: Matched[] = [];
+      let remove: Matched[] = [];
       for (const m of checkedRange.matched) {
         const why = reason(m.event);
         if (why === "hold") held++;
@@ -1286,33 +1320,28 @@ export function createCheckpoints(deps: Deps) {
         continue;
       }
       await req.archive?.(remove.map((m) => m.event));
-      const body: RecordBody = {
-        seq: cp.seq,
-        run: (record?.run ?? 0) + 1,
-        checkpointHash: covered.hash,
-        kept: keep.map((m) => ({ i: m.i, id: m.event.id, hash: m.hash })),
-        removed: covered.count - keep.length,
-        createdAt: new Date(),
+      /** Moves the events a hold covers by now over to `keep`, and returns the others. */
+      const withoutHeld = async (events: Matched[]) => {
+        const isHeld = await req.held();
+        return events.filter((m) => {
+          if (!isHeld(m.event)) return true;
+          held++;
+          keep.push(m);
+          return false;
+        });
       };
-      const hash = await recordHash(body);
-      const rec: RetentionRecord = {
-        ...body,
-        key: recordKey(body.seq, body.run),
-        hash,
-        signature: await sign(hash),
-        version: CHECKPOINT_VERSION,
-      };
-      await adapter.insertRow(table, recordRow(rec));
-      const stored = await adapter.getRow(table, rec.key);
-      const back = stored ? parseRecord(stored) : null;
-      if (!back) throw new OpentrailError("WRITE_FAILED", `The retention record ${rec.key} wasn't stored in ${table}.`);
-      // Another prune wrote this record first, and removes these events itself.
-      if (back.hash !== rec.hash) continue;
+      remove = await withoutHeld(remove);
+      if (remove.length === 0) continue;
+      const run = (record?.run ?? 0) + 1;
+      if (!(await writeRecord(adapter, table, covered, run, keep))) continue;
+      const signed = keep.length;
       // If a delete fails, the record already says these events go: the next run sees them left and removes them.
-      const ids = remove.map((m) => m.event.id);
-      for (let k = 0; k < ids.length; k += DELETE_PAGE) {
-        removed += await adapter.deleteEvents(ids.slice(k, k + DELETE_PAGE));
+      for (let k = 0; k < remove.length; k += DELETE_PAGE) {
+        const go = await withoutHeld(remove.slice(k, k + DELETE_PAGE));
+        if (go.length > 0) removed += await adapter.deleteEvents(go.map((m) => m.event.id));
       }
+      // A hold came after the record was signed: sign that its events stay too.
+      if (keep.length > signed) await writeRecord(adapter, table, covered, run + 1, keep);
     }
     // Every checkpoint is old enough. Old events after the newest one wait for the next checkpoint.
     const [next] = await adapter.readAfter(prev ? { after: prev.toId, limit: 1 } : { limit: 1 });
