@@ -8,7 +8,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "amqplib": "^2.4.4",
+    "amqplib": "^2.4.5",
     "kafkajs": "^2.2.4",
     "opentrail": "workspace:*"
   }
